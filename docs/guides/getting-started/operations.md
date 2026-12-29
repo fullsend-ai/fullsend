@@ -37,10 +37,10 @@ fullsend github set "$OWNER/$REPO" FULLSEND_GCP_REGION global
 | `FULLSEND_OPENAI_SERVICE_ACCOUNT_ID` | Repo variable | OpenAI WIF service-account ID | `sa-example` |
 | `FULLSEND_REVIEW_CLIENT_ID` | Repo variable | OAuth client ID of the review agent's GitHub App (best-effort, auto-set by installer) | `Iv23li1nIorNLIQy6NWK` |
 | `FULLSEND_TRACE_SIGNING_KEY_ID` | Repo variable | Key ID of the last seed `repos install` confirmed writing to `FULLSEND_TRACE_SIGNING_KEY`: 16 lowercase hex characters. `repos install` deletes it before it writes a new key and sets it once the write succeeds. Not secret; do not set it by hand. `repos uninstall` deletes it | `0123456789abcdef` |
-| `FULLSEND_GCP_PROJECT_ID` | Repo secret | GCP project ID where Agent Platform is enabled | `my-gcp-project` |
-| `FULLSEND_GCP_WIF_PROVIDER` | Repo secret | Full WIF provider resource name for OIDC authentication | `projects/123456789/locations/global/...` |
-| `FULLSEND_OPENAI_API_KEY` | Repo secret | OpenAI API key for repos whose `inference.auth` is or includes `openai-api-key`, written by `repos install --openai-api-key` (exported as `OPENAI_API_KEY`; unused when the WIF trio is set) | `sk-...` |
-| `FULLSEND_INFERENCE_GATEWAY_API_KEY` | Repo secret | Inference gateway API key for repos whose `inference.gateway.auth` is `api-key`; set by the repository admin (`fullsend github set`), not by setup. `repos install` checks that it exists before any write and `repos status` reports drift when it is missing. A long-lived secret: prefer `auth: oidc` | — |
+| `FULLSEND_GCP_PROJECT_ID` | Repo or org secret | GCP project ID where Agent Platform is enabled | `my-gcp-project` |
+| `FULLSEND_GCP_WIF_PROVIDER` | Repo or org secret | Full WIF provider resource name for OIDC authentication | `projects/123456789/locations/global/...` |
+| `FULLSEND_OPENAI_API_KEY` | Repo or org secret | OpenAI API key for repos whose `inference.auth` is or includes `openai-api-key`, written by `repos install --openai-api-key` (exported as `OPENAI_API_KEY`; unused when the WIF trio is set) | `sk-...` |
+| `FULLSEND_INFERENCE_GATEWAY_API_KEY` | Repo or org secret | Inference gateway API key for repos whose `inference.gateway.auth` is `api-key`; set by the repository admin (`fullsend github set`), not by setup. `repos install` checks that it exists (as a repository secret, or an organization secret shared with the repository) before any write and `repos status` reports drift when it is missing. A long-lived secret: prefer `auth: oidc` | — |
 | `FULLSEND_JIRA_TOKEN` | Repo secret | Jira API token for polling and Jira-originated agent status updates when effective Jira discovery is enabled (`tracker.jira.poll.enabled` is `true`, or a Jira entity source has `discovery` enabled), and forwarded to the retro stage so it can file proposals when the repo opts in with `FULLSEND_TRACKER=jira`; written by `repos install --jira-token` (required on the first install unless client credentials are supplied; an omitted flag keeps the existing secret; `repos uninstall` deletes it) | (Jira API token) |
 | `FULLSEND_JIRA_EMAIL` | Repo secret | Optional Jira account email for the same poller, agent status, and retro filing calls, written by `repos install --jira-email`; an omitted flag keeps the existing secret; `repos uninstall` deletes it | `poller@example.com` |
 | `FULLSEND_JIRA_CLIENT_ID` / `FULLSEND_JIRA_CLIENT_SECRET` | Repo secret | A service account's OAuth 2.0 credential, used instead of `FULLSEND_JIRA_TOKEN` (never both). GitHub poll, Jira-originated dispatch, and retro workflows forward them to the Jira client; `repos install` writes them on GitHub and GitLab. `repos uninstall` deletes them | (OAuth client credentials) |
@@ -363,7 +363,8 @@ For organizations that separate GCP and GitHub responsibilities across teams, fu
 | Developer | `fullsend agent add <url-or-path>` | Register an agent in config (URL auto-pinned to commit SHA) |
 | Developer | `fullsend agent list` | List registered agents and their sources |
 | Developer | `fullsend agent set <name>` | Set an agent's runtime, model or effort |
-| Developer | `fullsend agent update <name> [sha]` | Re-pin a URL agent or a local harness `base:` URL to a new commit SHA |
+| Developer | `fullsend agent update <name> [sha-or-ref]` | Re-pin a URL agent or a local harness `base:` URL to a commit SHA, branch or tag |
+| Developer | `fullsend agent update --all [sha-or-ref]` | Re-pin every agent that has something to pin |
 | Developer | `fullsend agent remove <name>` | Unregister an agent from config |
 
 The typical handoff for self-managed mints: a GCP admin runs `mint deploy` + `mint enroll` + `inference provision`, then passes the mint URL and WIF provider resource name to a GitHub maintainer who runs `github setup --mint-url=... --inference-wif-provider=...`. For the hosted community mint, enrollment is automatic — install the shared Apps and use the CLI defaults.

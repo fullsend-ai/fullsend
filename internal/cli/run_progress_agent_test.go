@@ -161,6 +161,11 @@ func useClaudeTranscripts(t *testing.T) {
 // its output listing runs listing, its transcript listing names
 // SECRET-TRANSCRIPT.jsonl, and copying SECRET-OUT.json fails with
 // SECRET-DL-ERR. Everything else goes to the openshell it wraps.
+//
+// The transcript listing is NUL-separated and under the runtime's own
+// config dir, as `find -print0` produces it: ExtractTranscripts splits on
+// NUL and checks each path is contained there, so a newline-terminated
+// path outside it is skipped rather than saved.
 func wrapOpenshellExtraction(t *testing.T, listing string) {
 	t.Helper()
 	prevBin, err := exec.LookPath("openshell")
@@ -171,7 +176,8 @@ func wrapOpenshellExtraction(t *testing.T, listing string) {
 		"  'sandbox exec')\n" +
 		"    case \"$*\" in\n" +
 		"      *\"/output -type f\"*) " + listing + " ;;\n" +
-		"      *\"-name '*.jsonl'\"*) echo /sandbox/claude/projects/p/SECRET-TRANSCRIPT.jsonl; exit 0 ;;\n" +
+		"      *\"-name '*.jsonl'\"*) printf '%s\\000' " +
+		shellQuoteForTest(agentruntime.ClaudeRuntime{}.ConfigDir()+"/projects/p/SECRET-TRANSCRIPT.jsonl") + "; exit 0 ;;\n" +
 		"    esac ;;\n" +
 		"  'sandbox download')\n" +
 		"    case \"$4\" in\n" +

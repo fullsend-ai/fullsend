@@ -103,7 +103,7 @@ App registration. To change token-level permissions for dispatch, update the
 ### Role Permissions Matrix
 
 The mint enforces minimum permission sets per role. Tokens cannot exceed these scopes.
-Each role defines named privilege levels as keys. Built-in roles define **write** (the full permission set shown below) and **read** (same keys, all values `"read"`) as static table entries. Token requests accept an optional `level` field; omitting it defaults to `write` (temporary compatibility default — a future release will change to `read`). Custom roles can be registered via the standalone mint's `CUSTOM_ROLE_PERMISSIONS` env var — see the [standalone mint guide](standalone-mint.md#custom-role-permissions) for details.
+Each role defines named privilege levels as keys. Built-in roles define **write** (the full permission set shown below) and **read** (same keys, all values `"read"`, except that the `installer` role has no `workflows` key at read level) as static table entries. Token requests accept an optional `level` field; omitting it defaults to `write` (temporary compatibility default — a future release will change to `read`). Custom roles can be registered via the standalone mint's `CUSTOM_ROLE_PERMISSIONS` env var — see the [standalone mint guide](standalone-mint.md#custom-role-permissions) for details.
 
 | Role | contents | packages | pull_requests | issues | actions | checks | workflows | actions_variables | organization_projects | metadata |
 |------|----------|----------|---------------|--------|---------|--------|-----------|-------------------|-----------------------|----------|
@@ -116,8 +116,9 @@ Each role defines named privilege levels as keys. Built-in roles define **write*
 | **retro** | read | — | write | write | read | — | — | — | — | read |
 | **prioritize** | read | — | — | write | — | — | — | — | write | read |
 | **e2e** | write | — | write | write | write | — | write | write | — | read |
+| **installer** | write | — | write | — | — | — | write | write | — | read |
 
-The **e2e** role also grants: `administration` (write), `members` (write), `secrets` (write), `organization_actions_variables` (write), `organization_administration` (write). These permissions are omitted from the table above because no other role uses them.
+The **e2e** role also grants: `administration` (write), `members` (write), `secrets` (write), `organization_actions_variables` (write), `organization_administration` (write). The **installer** role also grants `secrets` (write at write level, read at read level). These permissions are omitted from the table above because no other role uses them, except `secrets`, which both roles use. At read level, the installer role has `contents`, `pull_requests`, `actions_variables`, `secrets` and `metadata` at read; it has no `workflows` key, because GitHub Apps have no read level for it.
 
 The `fix` row is retained for direct callers that request the canonical `fix`
 role. The built-in fix dispatch stage uses `coder`, so the `coder` row and coder

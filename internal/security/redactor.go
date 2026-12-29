@@ -390,6 +390,16 @@ func defaultPrefixPatterns() []secretPattern {
 // which keys are sensitive.
 const sensitiveKeyAlternation = `key|token|secret|password|credential|auth`
 
+// sensitiveKeyRe is sensitiveKeyAlternation as a matcher for one key.
+var sensitiveKeyRe = regexp.MustCompile(`(?i)(?:` + sensitiveKeyAlternation + `)`)
+
+// SensitiveKey reports whether a field name marks its value as sensitive under
+// the shared rules, so a caller that redacts JSON values without their keys
+// can apply the same rule. It matches a word anywhere in the name, as the
+// json_field pattern does: "github_token" and "aws_secret_access_key" are
+// sensitive. A caller than must keep a field readable exempts it itself.
+func SensitiveKey(name string) bool { return sensitiveKeyRe.MatchString(name) }
+
 // pemMarkerPattern is the pattern of a PEM private-key marker whose word is
 // BEGIN or END, with space as the pattern of the gap after the word and after
 // the key type. The scanner and the stream helpers (pem.go) build their

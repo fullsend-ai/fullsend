@@ -689,21 +689,21 @@ func TestSelectedCredentialContractLive_GitHub(t *testing.T) {
 	}
 	fc := newFakeClientForBatch("acme/api")
 
-	live, err := selectedCredentialContractLive(context.Background(), resolve(fc, InferenceAuthOpenAIAPIKey), fc)
+	live, err := selectedCredentialContractLive(context.Background(), resolve(fc, InferenceAuthOpenAIAPIKey), fc, false)
 	require.NoError(t, err)
 	assert.False(t, live, "a missing shim cannot forward the key")
 
 	fc.FileContents["acme/api/"+githubOpenAIConsumerPath] = []byte("name: fullsend\n")
-	live, err = selectedCredentialContractLive(context.Background(), resolve(fc, InferenceAuthOpenAIAPIKey), fc)
+	live, err = selectedCredentialContractLive(context.Background(), resolve(fc, InferenceAuthOpenAIAPIKey), fc, false)
 	require.NoError(t, err)
 	assert.False(t, live, "a legacy shim does not forward the key")
 
-	live, err = selectedCredentialContractLive(context.Background(), resolve(fc, InferenceAuthVertexWIF), fc)
+	live, err = selectedCredentialContractLive(context.Background(), resolve(fc, InferenceAuthVertexWIF), fc, false)
 	require.NoError(t, err)
 	assert.True(t, live, "only openai-api-key needs the consumer")
 
 	fc.FileContents["acme/api/"+githubOpenAIConsumerPath] = []byte("secrets:\n  " + forge.SecretOpenAIAPIKey + ": x\n")
-	live, err = selectedCredentialContractLive(context.Background(), resolve(fc, InferenceAuthOpenAIAPIKey), fc)
+	live, err = selectedCredentialContractLive(context.Background(), resolve(fc, InferenceAuthOpenAIAPIKey), fc, false)
 	require.NoError(t, err)
 	assert.True(t, live)
 
@@ -711,12 +711,12 @@ func TestSelectedCredentialContractLive_GitHub(t *testing.T) {
 	// too, even when the shim forwards it.
 	const thinCaller = "acme/api/.github/workflows/prioritize.yml"
 	fc.FileContents[thinCaller] = []byte("name: prioritize\n")
-	live, err = selectedCredentialContractLive(context.Background(), resolve(fc, InferenceAuthOpenAIAPIKey), fc)
+	live, err = selectedCredentialContractLive(context.Background(), resolve(fc, InferenceAuthOpenAIAPIKey), fc, false)
 	require.NoError(t, err)
 	assert.False(t, live, "a legacy thin caller does not forward the key")
 
 	fc.FileContents[thinCaller] = []byte("secrets:\n  " + forge.SecretOpenAIAPIKey + ": x\n")
-	live, err = selectedCredentialContractLive(context.Background(), resolve(fc, InferenceAuthOpenAIAPIKey), fc)
+	live, err = selectedCredentialContractLive(context.Background(), resolve(fc, InferenceAuthOpenAIAPIKey), fc, false)
 	require.NoError(t, err)
 	assert.True(t, live)
 }

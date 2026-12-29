@@ -5360,6 +5360,25 @@ func TestValidateMintSetupRole(t *testing.T) {
 	assert.Contains(t, err.Error(), "scribe")
 }
 
+func TestValidateMintAddRoleBrowserSupport(t *testing.T) {
+	t.Parallel()
+	err := validateMintAddRoleBrowserSupport("installer", addRoleModeBrowser)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "does not support browser-based app creation")
+
+	require.NoError(t, validateMintAddRoleBrowserSupport("installer", addRoleModeSlugPEM))
+	require.NoError(t, validateMintAddRoleBrowserSupport("installer", addRoleModeExistingSecret))
+	require.NoError(t, validateMintAddRoleBrowserSupport("coder", addRoleModeBrowser))
+}
+
+func TestMintSetupAddRoleCmd_InstallerRejectsBrowserMode(t *testing.T) {
+	cmd := newRootCmd()
+	cmd.SetArgs([]string{"mint", "add-role", "installer", "--project=my-project-id", "--org=acme"})
+	err := cmd.Execute()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "does not support browser-based app creation")
+}
+
 func TestValidateAppSlug(t *testing.T) {
 	t.Parallel()
 	require.NoError(t, validateAppSlug("fullsend-ai-review"))

@@ -531,7 +531,7 @@ func TestRemoveObsoleteInferenceSecrets_DryRunHonorsReadiness(t *testing.T) {
 					files = []forge.TreeFile{{Path: preset.OverlayPath, Content: openAIWIFConfigYAML(t, config.OpenAIWIFConfig{Audience: "aud", IdentityProviderID: "idp", ServiceAccountID: "sa"})}}
 				}
 				resolved := ResolvedConfig{Owner: "acme", Repo: "api", Forge: tc.forgeName, InferenceAuth: tc.auth, ForgeConfig: ForgeConfig{Client: client}}
-				actions := removeObsoleteInferenceSecrets(context.Background(), resolved, dryRun, len(files) > 0, files, noopProgress)
+				actions := removeObsoleteInferenceSecrets(context.Background(), resolved, false, dryRun, len(files) > 0, files, noopProgress)
 				require.NotEmpty(t, actions)
 				for _, action := range actions {
 					assert.Equal(t, "none", action.Action)

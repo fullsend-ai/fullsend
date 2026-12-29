@@ -41,13 +41,28 @@ type ManagedConfigWritebackConfig struct {
 	// OpenAIKeySupplied tells both preflights to check only the destination
 	// of a repository override. The key itself stays with the installer.
 	OpenAIKeySupplied bool
+	// VertexProjectSupplied reports that --vertex-project was given, so
+	// install writes the GCP pair as repository secrets. A declared
+	// inference.project has the same effect per repository.
+	VertexProjectSupplied bool
 }
 
 // probeInstallState keeps the auth-only checks of ProbeComponentsForAuth
-// and skips the shared key lookup when install will write a local key.
+// and skips the shared secret lookups when install will write local ones.
+// Neither preflight has applied the effective infrastructure, so a declared
+// inference.project (the managed configuration layered over the loaded
+// preset) is read here, as convergence resolves it.
 func (cfg ManagedConfigWritebackConfig) probeInstallState(ctx context.Context, resolved ResolvedConfig) ([]ComponentStatus, error) {
 	fc := resolved.ForgeConfig
-	creds := credentialProbe{gatewayOnly: resolved.InferenceAuth == "", openAIKeySupplied: cfg.OpenAIKeySupplied}
+	declared, err := config.DeclaredInfrastructureValues(resolved.Managed, resolved.ProposedBase)
+	if err != nil {
+		return nil, fmt.Errorf("reading the effective configuration: %w", err)
+	}
+	creds := credentialProbe{
+		gatewayOnly:       resolved.InferenceAuth == "",
+		openAIKeySupplied: cfg.OpenAIKeySupplied,
+		vertexSupplied:    cfg.VertexProjectSupplied || declared.InferenceProject != "",
+	}
 	return probeComponents(ctx, fc.Client, resolved.Owner, resolved.Repo, resolved.Forge, resolved.InferenceAuth, creds, fc, nil)
 }
 

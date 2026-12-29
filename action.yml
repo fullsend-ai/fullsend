@@ -512,6 +512,7 @@ runs:
         test -f /sys/fs/cgroup/cgroup.controllers || { echo "::error::cgroups v2 required"; exit 1; }
         whoami_user="$(whoami)"
         grep -q "^${whoami_user}:" /etc/subuid || sudo usermod --add-subuids 100000-165535 --add-subgids 100000-165535 "${whoami_user}"
+        "$GITHUB_ACTION_PATH/.github/scripts/configure-podman-dns.sh"
         podman system migrate
         podman info
         systemctl --user start podman.socket

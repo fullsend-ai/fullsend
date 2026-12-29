@@ -286,9 +286,10 @@ effort, sub-agent models, the trigger, harness settings and entity bindings.
   (e.g., `triage.yaml` → `triage`). Must start with an alphanumeric character
   and contain only `[a-zA-Z0-9_-]`.
 - **`ref`** — Branch or tag resolved when the agent was adopted via
-  `fullsend agent add`. A branch uses its name (`ref: main`). A tag uses
-  `tag:<name>` (`ref: tag:v1.0.0`). `fullsend agent update` resolves only
-  that branch or tag. Empty for SHA-pinned or legacy entries.
+  `fullsend agent add`, or last given to `fullsend agent update`. A branch
+  uses its name (`ref: main`). A tag uses `tag:<name>` (`ref: tag:v1.0.0`).
+  `fullsend agent update` without an argument resolves only that branch or
+  tag. Empty for SHA-pinned or legacy entries.
 - **`enabled`** — Toggle the agent without removing its entry. A
   suppression-only entry (`enabled: false`, no source) disables a built-in or
   parent-layer agent by name. The Jira poller evaluates the enabled,
@@ -751,9 +752,9 @@ fallback: `base_url` and `project` must be set, and Jira API calls fail
 without them. `project` is the default `--project` of the issues commands.
 `fullsend issues create`, `fullsend issues transition`,
 `fullsend issues add-label`, `fullsend issues remove-label`,
-`fullsend issues add-component`, `fullsend issues remove-component`, and
-`fullsend issues set-fields` refuse any other Jira project unless it is listed
-in `allowed_targets.projects`. See
+`fullsend issues add-component`, `fullsend issues remove-component`,
+`fullsend issues set-fields`, and `fullsend issues link` refuse any other Jira
+project unless it is listed in `allowed_targets.projects`. See
 [Issue commands](../guides/user/issues-commands.md#jira-connection-settings).
 
 For GitHub and GitLab the scopes are additive: a destination is allowed if it
@@ -1355,8 +1356,9 @@ of the `vault_*` fields:
   after `--tracker`) before any request is sent. `fullsend issues
   set-fields --tracker github` enforces the `github` connection's `repos`
   and `orgs` the same way. `fullsend issues add-component`,
-  `fullsend issues remove-component`, and `fullsend issues set-fields`
-  enforce the `jira` connection's `projects` the same way. `fullsend
+  `fullsend issues remove-component`, `fullsend issues set-fields`, and
+  `fullsend issues link` enforce the `jira` connection's `projects` the same
+  way. `fullsend
   issues set-fields --tracker gitlab` enforces the `gitlab` connection's
   `groups` and `repos`. See
   [Issue commands](../guides/user/issues-commands.md#allowed-destinations).

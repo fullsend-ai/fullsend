@@ -89,44 +89,59 @@ func (r PiRuntime) ExtractTranscripts(sandboxName, agentLabel, outputDir, progre
 		localPath, createErr := reserveContainedFile(root, outputDir, localName)
 		switch {
 		case createErr != nil:
-			rep.skip("Skipping the sub-agent usage file (path rejected): %s: %v", localName, createErr)
+			rep.skip("Skipping the sub-agent usage file (path rejected): %s: %v", QuoteForLog(localName), logSafeError{createErr})
 		default:
-			if dlErr := downloadSingleRegularFile(sandbox.DownloadFile, sandboxName, remotePath, localPath, nil); dlErr != nil {
-				rep.skip("Failed to copy the sub-agent usage file: %v", dlErr)
+			if dlErr := downloadRedactedTranscript(sandboxName, remotePath, localPath); dlErr != nil {
+				rep.skip("Failed to copy the sub-agent usage file: %v", logSafeError{dlErr})
 			} else {
-				rep.saved("Saved sub-agent usage: %s", localName)
+				rep.saved("Saved sub-agent usage: %s", QuoteForLog(localName))
 			}
 		}
 	}
 
+	// NUL-separated: the sessions dir is agent-writable, and a file name with
+	// a newline in it would otherwise split into two paths, either of which
+	// can name a file outside the sessions dir. Each path is then checked as
+	// codex checks its rollouts (codexValidSessionPath): under the sessions
+	// dir, no "..", no control character, since the local name and the
+	// report line are built from it.
 	stdout, _, _, err := sandbox.Exec(sandboxName,
-		fmt.Sprintf("find %s -type f -name '*.jsonl' 2>/dev/null || true", shellQuote(r.piSessionsDir())),
+		fmt.Sprintf("find %s -type f -name '*.jsonl' -print0 2>/dev/null || true", shellQuote(r.piSessionsDir())),
 		10*time.Second,
 	)
 	if err != nil {
 		return fmt.Errorf("finding transcripts: %w", err)
 	}
-	trimmed := strings.TrimSpace(stdout)
-	if trimmed == "" {
+	if strings.TrimSpace(strings.ReplaceAll(stdout, "\x00", "")) == "" {
 		rep.noneFound("No transcripts found")
 		return nil
 	}
-	for _, remotePath := range strings.Split(trimmed, "\n") {
-		remotePath = strings.TrimSpace(remotePath)
-		if remotePath == "" {
+	for _, remotePath := range strings.Split(stdout, "\x00") {
+		// Whitespace alone (a trailing newline after the last NUL) names
+		// no file and is not counted as a skip.
+		if strings.TrimSpace(remotePath) == "" {
+			continue
+		}
+		if vErr := codexValidSessionPath(r.piSessionsDir(), remotePath); vErr != nil {
+			rep.skip("Skipping transcript (path rejected): %s",
+				logSafeError{fmt.Errorf("%s: %w", redactSummary(remotePath), vErr)})
 			continue
 		}
 		localName := piSubagentTranscriptName(agentLabel, remotePath)
+		if !transcriptNameIsSafe(localName) {
+			rep.skip("Skipping transcript (the name carries a secret): %s", QuoteForLog(redactSummary(localName)))
+			continue
+		}
 		localPath, createErr := reserveContainedFile(root, outputDir, localName)
 		if createErr != nil {
-			rep.skip("Skipping (path rejected): %s: %v", localName, createErr)
+			rep.skip("Skipping (path rejected): %s: %v", QuoteForLog(localName), logSafeError{createErr})
 			continue
 		}
-		if dlErr := downloadSingleRegularFile(sandbox.DownloadFile, sandboxName, remotePath, localPath, nil); dlErr != nil {
-			rep.skip("Failed to copy transcript: %v", dlErr)
+		if dlErr := downloadRedactedTranscript(sandboxName, remotePath, localPath); dlErr != nil {
+			rep.skip("Failed to copy transcript: %v", logSafeError{dlErr})
 			continue
 		}
-		rep.saved("Saved transcript: %s", localName)
+		rep.saved("Saved transcript: %s", QuoteForLog(localName))
 	}
 	return nil
 }

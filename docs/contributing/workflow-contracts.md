@@ -1,5 +1,64 @@
 # Workflow Contracts
 
+## Daily installation drift
+
+The managed GitHub caller schedules `reusable-repos-drift.yml` once a day
+on the default branch. The caller supplies no token or report. Pin the
+workflow to the reviewed fullsend commit for the repository's `fullsend_ref`.
+The following example shows the schedule and permissions for that job.
+Replace `<reviewed-sha>` with the full commit SHA.
+
+```yaml
+on:
+  schedule:
+    - cron: '23 5 * * *'
+
+permissions: {}
+
+jobs:
+  drift:
+    if: github.event_name == 'schedule' && github.event.repository.fork == false
+    permissions:
+      contents: read
+      id-token: write
+      issues: write
+    uses: fullsend-ai/fullsend/.github/workflows/reusable-repos-drift.yml@<reviewed-sha>
+```
+
+This is the caller contract. Install does not generate the schedule yet.
+Enable it only after the mint supports `installer/read` for the scheduled
+workflow on the calling repository. The repository needs Issues enabled,
+`FULLSEND_MINT_URL` and a root `repos.yaml` that selects the repository.
+
+The vendor collector copies all `reusable-*.yml` files. That copy of
+the drift workflow has no CLI source. Even a vendored installation
+must call the pinned upstream workflow. The scan checks the workflow
+repository and commit before checkout and refuses a local copy.
+
+The daily build is intentional. The shared CLI installer can find a
+release tag for a commit, but it cannot yet verify that the release
+binary was built from that commit. The scan instead checks that the
+checkout matches `job.workflow_sha` and builds from those sources.
+If that check fails, it stops before requesting an installer token.
+
+The scan reads the scheduled commit in a separate checkout, requests a short-lived
+read token for this repository and runs `repos status --json` with
+`--repo`. A nonzero exit can mean drift, a missing installation or a
+failed read. A failed read or incomplete report fails the check and
+leaves any existing issue alone. This includes an unknown managed
+configuration schema, even when status counts it as drift.
+
+Only the publisher can write issues. It uses `GITHUB_TOKEN` to check
+the current branch tip and maintain one **Fullsend installation drift**
+issue. It publishes counts by category and a local command to inspect the
+differences. Values, diagnostics and the installer token stay out of the
+issue. A missing or outdated managed block counts as CODEOWNERS drift.
+The manifest protection verdict alone does not count as drift.
+A clean check closes the issue. If drift returns, the publisher
+reopens it. Runs are serialized per repository.
+
+## Dispatch and credentials
+
 **Dispatch routing:** GitHub stage routing lives in the repo's `reusable-dispatch.yml` (at `.github/workflows/reusable-dispatch.yml`), which per-repo shims call. The per-org scaffold `dispatch.yml` was removed with per-org mode ([#8067](https://github.com/fullsend-ai/fullsend/issues/8067)), so there is no second copy to keep in sync. The GitLab scaffold no longer uses a native `merge_request_event` dispatch path (see [#7322](https://github.com/fullsend-ai/fullsend/issues/7322)); the leftover `fullsend-dispatch.yml` stub was dropped in [#7707](https://github.com/fullsend-ai/fullsend/issues/7707) and the version marker now lives in `fullsend-pipeline.yml`. GitLab events use a hybrid dispatch model. Where the webhook fast path is provisioned, a project webhook delivers issue, merge-request, and note events conditionally through a pipeline-trigger URL to `fullsend-dispatcher.yml`; the cron poller (`fullsend-poll.yml`) remains the backstop for every event, including MR open, merge, and closed-unmerged. Provisioning is deferred, and polling is the active path, whenever a readiness gate is unmet (for example the dispatcher, wrapper, or default-branch protection is not ready, or the project has other jobs or dispatcher execution configuration a trigger pipeline would run) or the trigger token's owner would hold more than Developer access. Either way the agent pipelines run on the protected default branch: as API-triggered pipelines (`source=api`) when the Poller credential dispatches them, or as `source=pipeline` pipelines when a poll or dispatcher job running as the trigger-only account starts them with its `CI_JOB_TOKEN` (only after the install-recorded dispatch activation, [#8438](https://github.com/fullsend-ai/fullsend/issues/8438)). Protected CI/CD variables are unavailable on unprotected MR refs, which is why native MR pipelines cannot run agent stages. When built-in harness triggers land (#2896-2901), poller routing can be replaced by `fullsend dispatch --input-driver json`.
 
 **Secret threading:** GHA reusable workflows do not inherit secrets — they must be explicitly forwarded by every caller. (Repository and organization-level `vars` are automatically visible inside called reusable workflows and do not need forwarding.) When any reusable workflow (`.github/workflows/reusable-*.yml`) adds a new `secrets:` or `inputs:` (`workflow_call`) entry, trace the caller chains and ensure every hop forwards the new entry:
@@ -97,3 +156,61 @@ raw diagnostics.
 The publisher updates its own comment with the calling repository's
 `GITHUB_TOKEN` and needs only `pull-requests: write`. It runs only when
 called. Installing fullsend does not yet add a caller for it.
+
+## Shared repos caller
+
+Use `scaffold.ReposCallerPath` (`.github/workflows/fullsend-repos.yml`)
+for the bootstrap PR, upgrades, the managed CODEOWNERS entry and the
+caller checks in the reusable workflows. `RenderReposCaller` takes the
+reviewed upstream commit SHA and the workflow paths from that commit. It refuses
+to render until the plan, preview publisher, apply and drift workflows
+are all present. The installer does not yet emit this file.
+
+| Event | Route | Access |
+| --- | --- | --- |
+| Same-repository PR changing the root `repos.yaml` | Preview | Installer read, separate PR comment |
+| Default-branch push changing the root `repos.yaml` | Apply | Installer write after verification |
+| Daily schedule at 05:23 UTC | Drift | Installer read, separate issue publisher |
+
+Before reading the manifest or requesting installer access, the upstream
+plan workflow checks that `github.workflow_ref` names the managed caller
+in the event repository at the PR merge ref and that `github.workflow_sha`
+matches the event SHA. Only the owner and repository names ignore case.
+The separate `job.workflow_sha` pins the trusted Fullsend code.
+
+The plan reads the regular `repos.yaml` blob at the PR head, which can
+differ from the merge commit. It checks the 1 MiB limit before downloading the blob
+and verifies its byte count. It does not check out PR code or load files
+from the PR alongside the manifest. A manifest that needs a local preset can fail
+the preview. The job builds the CLI and loads the actions from the same
+upstream commit. Before requesting a token, the plan uses the CLI's manifest
+parser to check that `github.url` matches the runner's `GITHUB_SERVER_URL`.
+An omitted URL defaults to `https://github.com`. A mismatch stops the plan
+before any authenticated dry-run reads. The plan then checks that the PR
+is still open at the same head in the same repository. A stale run skips
+the token request and the comment. Only the preview step receives the installer read token.
+The publisher receives a filtered report and an access status.
+
+### Apply on merge
+
+The caller's event filters select jobs. A scheduled run can only select
+drift. The mint authenticates the trusted reusable apply workflow at its
+reviewed, immutable revision and enforces the repository, push event and
+default-branch restrictions. It needs no list of allowed caller files.
+
+Before requesting `installer/write`, the reusable apply workflow must
+verify both conditions using GitHub's run and push data. Caller inputs
+cannot establish either condition.
+
+1. `github.workflow_ref` names the managed caller in the event repository
+   at the full default-branch ref. Only the owner and repository names
+   ignore case. The full workflow path and ref must match exactly.
+   Require `github.workflow_sha` to equal `github.sha`.
+2. Comparing the push event's `before` and `after` commits shows a change
+   to the root `repos.yaml`.
+
+If either check fails or cannot be completed, stop before the token
+request. Apply only the triggering commit. Repeat
+the checks on a re-run of the original merge. In a sandbox, verify that a
+different caller on the same qualifying push makes no `installer/write`
+request.
