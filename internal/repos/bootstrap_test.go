@@ -142,6 +142,45 @@ github:
 	}
 }
 
+func TestPrepareGitHubBootstrapGatewayFromPreset(t *testing.T) {
+	// A local config_base preset must live beside the manifest, so each case
+	// writes both into one directory and names the preset relative to it.
+	prepare := func(t *testing.T, preset, extraDefaults string) error {
+		t.Helper()
+		dir := t.TempDir()
+		if preset != "" {
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "preset.yaml"), []byte(preset), 0o600))
+		}
+		manifest := "version: 1\ndefaults:\n  config_base:\n    source: preset.yaml\n" + extraDefaults +
+			"github:\n  fullsend_ref: " + bootstrapCommit + "\n  repos:\n    - name: acme/api\n"
+		path := filepath.Join(dir, "repos.yaml")
+		require.NoError(t, os.WriteFile(path, []byte(manifest), 0o600))
+		_, err := PrepareGitHubBootstrap(context.Background(), completeBootstrapClient(), GitHubBootstrapInput{ManifestPath: path})
+		return err
+	}
+
+	t.Run("gateway supplied entirely by the preset", func(t *testing.T) {
+		require.NoError(t, prepare(t, gatewayManagedYAML, ""))
+	})
+
+	t.Run("gateway completed by managed configuration", func(t *testing.T) {
+		managed := "  config:\n    inference:\n      gateway:\n        audience: fullsend-gateway\n"
+		require.NoError(t, prepare(t, gatewayPartialYAML, managed))
+	})
+
+	t.Run("partial gateway in the preset is rejected", func(t *testing.T) {
+		err := prepare(t, gatewayPartialYAML, "")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "inference.gateway is partial")
+	})
+
+	t.Run("unloadable preset is reported", func(t *testing.T) {
+		err := prepare(t, "", "")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "loading config preset for acme/api")
+	})
+}
+
 func TestPrepareGitHubBootstrapRejectsInputs(t *testing.T) {
 	manifest := func(body string) string { return writeBootstrapManifest(t, body) }
 	valid := "version: 1\ndefaults:\n  inference:\n    auth: vertex-wif\ngithub:\n  fullsend_ref: " + bootstrapCommit + "\n  repos:\n    - name: acme/api\n"

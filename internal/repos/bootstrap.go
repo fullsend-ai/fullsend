@@ -95,6 +95,16 @@ func PrepareGitHubBootstrap(ctx context.Context, client forge.Client, in GitHubB
 		return nil, err
 	}
 	cfg, _ := m.ResolveConfig(owner, repo)
+	// The declared preset may supply the inference.gateway route, so load
+	// and validate it before the inference check, as convergence and status
+	// do.
+	if cfg.Config != "" {
+		base, err := newPresetCache().Load(ctx, cfg.Config, cfg.ConfigHash)
+		if err != nil {
+			return nil, fmt.Errorf("loading config preset for %s/%s: %w", owner, repo, err)
+		}
+		cfg.ProposedBase = base
+	}
 	if err := cfg.RequireInferenceAuth(); err != nil {
 		return nil, err
 	}
