@@ -188,8 +188,8 @@ by a glob. See [Repo Management — Managed
 configuration](../guides/getting-started/repo-management.md#managed-configuration).
 Before any write of a managed file, install and converge also compare the
 candidate and current effective configurations through the full runtime accessor
-chain (`kill_switch`, `roles`, `allowed_remote_resources`, agent `enabled:
-false` suppressions, the selected provider's
+chain (`kill_switch`, `roles`, `allowed_remote_resources`, disabled agents
+and disabled `trigger_modes` switches, the selected provider's
 `tracker.<provider>.allowed_targets`,
 `connections.<name>.allowed_targets` for an explicit connection, `inference.gateway.url`,
 `inference.gateway.audience`, `artifacts.content`,
@@ -245,7 +245,10 @@ The pre-write safety gate reads each compared key through the full overlay →
 base → code-defaults chain. Omitted keys fall through rather than being treated
 as unset, and an explicit empty `allowed_remote_resources: []` remains
 deny-all. A blanket adoption acknowledgement does not satisfy the gate: each
-relaxation must be declared in the manifest. Install checks
+relaxation must be declared in the manifest. For example, if Review has
+`trigger_modes.bot: false`, restoring bot events requires `bot: true` in
+Review's `trigger_modes` block in `repos.yaml`. Omitting the switch, setting
+it to `null` or replacing the preset cannot authorize that change. Install checks
 `.fullsend/config.yaml` and `.fullsend/config.base.yaml` together, before any
 manifest or forge write. When the overlay needs adoption and the base needs
 action, install reports both problems. The same checks run again inside

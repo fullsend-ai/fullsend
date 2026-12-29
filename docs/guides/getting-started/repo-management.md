@@ -442,7 +442,7 @@ compares the current effective configuration (installed overlay over
 installed base) with the proposed one (proposed overlay over the declared
 preset). If the replacement would implicitly relax a restriction the
 overlay does not declare — `kill_switch`, `roles`,
-`allowed_remote_resources`, agent suppressions,
+`allowed_remote_resources`, disabled agents, disabled `trigger_modes` switches,
 `tracker.<provider>.allowed_targets`, `connections.<name>.allowed_targets`,
 `connections` (reported when the managed configuration's connections and
 entity sources do not resolve), `inference.gateway.url`,
@@ -451,6 +451,12 @@ entity sources do not resolve), `inference.gateway.url`,
 `progress.by_source.<source>` — that repository fails before any write and
 the output names the keys. Changing a preset source alone is not an
 explicit declaration of a less-restrictive setting.
+
+To re-enable a disabled trigger mode, declare that specific switch as
+`true` on the agent in the manifest's `config` block. For example, if a
+preset replacement would lift `bot: false` on Review, `repos status` reports
+`agents.review.trigger_modes.bot`. Set `bot: true` in the manifest to allow
+the change or keep `bot: false` to preserve the restriction.
 
 Agent roles follow the same layering: declare `config.roles` only when a
 repository must keep a list that differs from the preset (or from the code

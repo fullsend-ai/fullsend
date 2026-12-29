@@ -414,7 +414,7 @@ the rest of the fleet still converges and the run exits non-zero.
 Install rejects a rewrite that makes the effective configuration less
 restrictive than the current one unless `repos.yaml` declares that
 relaxation. The compared keys are `kill_switch`, `roles`,
-`allowed_remote_resources`, agent `enabled: false` suppressions,
+`allowed_remote_resources`, disabled agents, disabled `trigger_modes` switches,
 `tracker.<provider>.allowed_targets`, `connections.<name>.allowed_targets`,
 `connections` (reported when the managed configuration's connections and
 entity sources do not resolve), `inference.gateway.url`,
