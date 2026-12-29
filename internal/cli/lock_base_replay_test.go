@@ -642,3 +642,90 @@ func TestResolveFromLock_URLBaseHostFileIsNotASkill(t *testing.T) {
 	require.Len(t, after.HostFiles, 1)
 	assert.Equal(t, before.HostFiles[0].Src, after.HostFiles[0].Src)
 }
+
+// The lock pins every overlay's files, but a run fetches only those of the
+// overlays that match. On a machine whose cache was filled by runs, not by
+// `fullsend lock`, the other overlays' files are missing, and the lock must
+// still be used.
+func TestResolveFromLock_UnmatchedOverlayFilesNotCached(t *testing.T) {
+	baseContent := []byte(`agent: agents/shared.md
+role: test
+overlays:
+- when: 'runtime.forge == "github"'
+  pre_script: scripts/github.sh
+- when: 'runtime.forge == "gitlab"'
+  pre_script: scripts/gitlab.sh
+`)
+	policyContent := []byte("# child policy\n")
+	gitlabScript := []byte("#!/bin/sh\necho gitlab\n")
+	srv, policy := newLockTestServer(t, map[string][]byte{
+		"/harness/base.yaml": baseContent,
+		"/agents/shared.md":  []byte("# shared agent\n"),
+		"/scripts/github.sh": []byte("#!/bin/sh\necho github\n"),
+		"/scripts/gitlab.sh": gitlabScript,
+		"/policies/p.yaml":   policyContent,
+	})
+	allowlist := []string{srv.URL + "/"}
+
+	dir := t.TempDir()
+	writeTestFiles(t, dir, map[string]string{
+		"harness/code.yaml": fmt.Sprintf("base: %q\npolicy: %q\nallowed_remote_resources:\n  - %q\n",
+			srv.URL+"/harness/base.yaml#sha256="+fetch.ComputeSHA256(baseContent),
+			srv.URL+"/policies/p.yaml#sha256="+fetch.ComputeSHA256(policyContent),
+			srv.URL+"/"),
+		"config.yaml": fmt.Sprintf("allowed_remote_resources:\n  - %q\n", srv.URL+"/"),
+	})
+	prevPolicy := fetch.DefaultPolicy
+	fetch.DefaultPolicy = policy
+	lockErr := runLock(context.Background(), "code", dir, "", false, resolveFlags{}, ui.New(io.Discard))
+	fetch.DefaultPolicy = prevPolicy
+	require.NoError(t, lockErr)
+
+	// Another machine: an earlier run cached the policy, nothing else is there.
+	require.NoError(t, os.RemoveAll(filepath.Join(dir, ".fullsend-cache")))
+	require.NoError(t, fetch.CachePut(dir, srv.URL+"/policies/p.yaml", policyContent))
+
+	harnessPath := filepath.Join(dir, "harness", "code.yaml")
+	state, err := readRunLock(dir, "code", harnessPath, nil)
+	require.NoError(t, err)
+	require.NotNil(t, state.entry)
+	require.False(t, state.stale)
+	h, _, err := harness.LoadWithBase(context.Background(), harnessPath, harness.ComposeOpts{
+		WorkspaceRoot:         dir,
+		FetchPolicy:           policy,
+		ForgePlatform:         "github",
+		OrgAllowlist:          allowlist,
+		LockedPins:            state.pins,
+		SkipUnmatchedOverlays: true,
+	})
+	require.NoError(t, err)
+	require.NoError(t, h.ResolveRelativeTo(dir))
+	cached, _, err := fetch.CacheGet(dir, fetch.ComputeSHA256(gitlabScript))
+	require.NoError(t, err)
+	require.Nil(t, cached, "the run must not have fetched the GitLab script")
+	preScript := h.PreScript
+
+	// An entry that also stands for the harness's own policy URL is needed.
+	needed := *h
+	needed.Policy = srv.URL + "/scripts/gitlab.sh"
+	_, err = resolveFromLock(&needed, state.entry, "fullsend lock --update", dir, allowlist, false, true, ui.New(io.Discard))
+	require.ErrorContains(t, err, "not in cache")
+
+	// Otherwise it is skipped, and so is an overlay's directory.
+	entry := *state.entry
+	entry.Dependencies = append(entry.Dependencies[:len(entry.Dependencies):len(entry.Dependencies)], lock.DependencyEntry{
+		Field:  "overlays[1].skills[0]",
+		URL:    srv.URL + "/skills/gitlab",
+		SHA256: strings.Repeat("a", 64),
+		Type:   "directory",
+	})
+	result, err := resolveFromLock(h, &entry, "fullsend lock --update", dir, allowlist, false, true, ui.New(io.Discard))
+	require.NoError(t, err)
+	assert.Equal(t, preScript, h.PreScript)
+	got, err := os.ReadFile(h.Policy)
+	require.NoError(t, err)
+	assert.Equal(t, policyContent, got)
+	for _, d := range result.Deps {
+		assert.NotContains(t, d.Field, "overlays[1]")
+	}
+}

@@ -46,10 +46,11 @@ Each enabled `agents:` entry is resolved and composed through the same machinery
   is set, they resolve from the configured Forgejo repository at its pinned commit
   instead (see [Agent definitions from a Forgejo instance](run.md#agent-definitions-from-a-forgejo-instance)).
   Under `--offline` these
-  use the agents revision most recently cached by an online run in the same `.fullsend`
-  directory. Run that online run with the same forge (`--forge` or CI auto-detection)
-  as the offline run; otherwise the forge-specific files are not cached and the
-  offline run fails.
+  use the agents revision most recently cached in the same `.fullsend` directory. Fill
+  that cache with an online `fullsend lint`, using the same forge (`--forge` or CI
+  auto-detection) as the offline one. `fullsend run` is not enough: it caches only the
+  files of overlays that match its event, and `--offline` lint needs those of every
+  overlay.
 - Harnesses are composed with `base:` chains, CEL-guarded overlays, the forge
   section for the effective platform, and the `harness:` block of the agent's
   `agents:` entry, so diagnostics see the harness as it would execute. Without a

@@ -477,6 +477,13 @@ files does not pin them; run `fullsend lock <agent> --update` to add them.
 `fullsend run` warns when a current lock entry leaves any of these files
 unpinned.
 
+`fullsend lock` caches the files of every overlay in a URL `base:`, but
+`fullsend run` fetches only those of overlays that match its event and forge. A
+missing file of any other overlay does not stop the run from using the lock.
+Before an `--offline` run for an event or forge that this cache has not seen, do
+an online run for it. Or run `fullsend lock <agent> --update`, which caches the
+files of every overlay and re-pins them.
+
 An overlay whose `when` matches only with an event is invisible to
 `fullsend lock`, which composes the harness without one. When such an overlay
 re-pins a `skills`, `providers` or `openshell.profiles` URL the lock holds to

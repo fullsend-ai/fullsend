@@ -157,6 +157,11 @@ func listTriggeredHarnesses(ctx context.Context, configDir string, cfg config.Co
 	}
 
 	composeOpts := newComposeOpts(configDir, cfg, allowlist, policy)
+	// Dispatch reads only fields no overlay sets (trigger, role), so it does
+	// not need an overlay's files. The effective list still fetches them: its
+	// caller moves past the events it dispatched, so a missing file must fail
+	// here, where the next poll retries, and not later in the agent's run.
+	composeOpts.SkipUnmatchedOverlays = builtin == nil
 
 	var out []TriggeredHarness
 	var loadErrs []error
@@ -229,12 +234,11 @@ func listTriggeredHarnesses(ctx context.Context, configDir string, cfg config.Co
 // instance parse as raw content, as they do for run, lint and lock.
 func newComposeOpts(configDir string, cfg config.ConfigReader, allowlist []string, policy fetch.FetchPolicy) harness.ComposeOpts {
 	return harness.ComposeOpts{
-		WorkspaceRoot:         filepath.Dir(configDir),
-		OrgAllowlist:          allowlist,
-		FetchPolicy:           policy,
-		Config:                harness.BuildConfigMap(cfg),
-		GitHubURL:             forge.ConfiguredGitHubURL(),
-		SkipUnmatchedOverlays: true,
+		WorkspaceRoot: filepath.Dir(configDir),
+		OrgAllowlist:  allowlist,
+		FetchPolicy:   policy,
+		Config:        harness.BuildConfigMap(cfg),
+		GitHubURL:     forge.ConfiguredGitHubURL(),
 	}
 }
 
