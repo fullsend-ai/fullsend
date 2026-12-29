@@ -132,10 +132,17 @@ type FilesCommitter interface {
 
 // CommitFiles commits files in one commit when d can, and one by one, in
 // order, otherwise. On GitHub each commit costs four core API reads whatever
-// its size, so a scenario's setup files should share one.
+// its size, so a scenario's setup files should share one. CommitFile writes
+// plain content only, so a driver that needs it refuses any other file before
+// it commits the first.
 func CommitFiles(ctx context.Context, d Driver, owner, repo, message string, files []forge.TreeFile) error {
 	if fc, ok := d.(FilesCommitter); ok {
 		return fc.CommitFiles(ctx, owner, repo, message, files)
+	}
+	for _, f := range files {
+		if f.LocalPath != "" || f.Delete || (f.Mode != "" && f.Mode != "100644") {
+			return fmt.Errorf("%s: %T cannot commit a file from disk, a deletion or a file mode", f.Path, d)
+		}
 	}
 	for _, f := range files {
 		if err := d.CommitFile(ctx, owner, repo, f.Path, message, f.Content); err != nil {

@@ -127,7 +127,9 @@ Each stub error is a `*drivers.NotImplementedError` (package `pkg/behaviourtest/
    `<pr_head_sha>` placeholder need it. If your forge can minimize
    comments, also implement `scm.CommentMinimizedReader`
    (`ListCommentMinimizedStates`). The minimized-comment assertion steps
-   require it.
+   require it. If it can commit several files at once, implement
+   `scm.FilesCommitter` (`CommitFiles`) too. Without it, `scm.CommitFiles`
+   makes one commit per file, which is slower and costs more API requests.
 2. Register the driver in `behaviourtest.RunSuite` when `BEHAVIOUR_SCM=<vendor>`.
 3. Document the env var value here.
 4. Add `@skip:<vendor>` tags on scenarios that cannot run until the driver is complete.
