@@ -2093,6 +2093,77 @@ func TestProgressParserCrashResult(t *testing.T) {
 	}
 }
 
+// TestProgressParserWorkAfterResult: a session resumed after a result by a
+// background task writes another result per segment. A stream that ends
+// with model work after its last result was cancelled before that
+// segment's result, so the earlier totals stand and the cost is partial
+// (#10795).
+func TestProgressParserWorkAfterResult(t *testing.T) {
+	const (
+		first  = `{"type":"result","subtype":"success","num_turns":2,"total_cost_usd":0.5,"usage":{"input_tokens":10,"output_tokens":5}}`
+		second = `{"type":"result","subtype":"success","num_turns":1,"total_cost_usd":0.8,"usage":{"input_tokens":20,"output_tokens":9}}`
+		zeroed = `{"type":"result","subtype":"error_during_execution","is_error":true,"num_turns":1,"total_cost_usd":0,"usage":{"input_tokens":0,"output_tokens":0}}`
+		// No total_cost_usd: the cost is not reported.
+		unpriced = `{"type":"result","subtype":"success","num_turns":2,"usage":{"input_tokens":10,"output_tokens":5}}`
+		work     = `{"type":"assistant","message":{"model":"claude-opus-4-6","content":[{"type":"text","text":"more"}],"usage":{"input_tokens":900,"output_tokens":300}}}`
+		// A synthetic message carries no usage and is not model work.
+		synthetic = `{"type":"assistant","message":{"model":"<synthetic>","content":[{"type":"text","text":"API Error"}],"usage":{"input_tokens":0,"output_tokens":0}}}`
+		streamed  = `{"type":"stream_event","event":{"type":"message_start","message":{"usage":{"input_tokens":900}}}}`
+	)
+	for _, tc := range []struct {
+		name              string
+		stream            string
+		cost              float64
+		reported, missing bool
+		output            int
+	}{
+		{"model work after the last result", first + "\n" + work, 0.5, true, true, 5},
+		{"no work after the result", first, 0.5, true, false, 5},
+		{"a later result covers the work", first + "\n" + work + "\n" + second, 0.8, true, false, 9},
+		{"work after the later result", first + "\n" + work + "\n" + second + "\n" + work, 0.8, true, true, 9},
+		{"a streamed request after the result", first + "\n" + streamed, 0.5, true, true, 5},
+		{"a synthetic message after the result", first + "\n" + synthetic, 0.5, true, false, 5},
+		{"a zeroed crash after the work", first + "\n" + work + "\n" + zeroed, 0.5, true, true, 5},
+		{"work after a result with no cost", unpriced + "\n" + work, 0, false, false, 5},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			metrics := &RunMetrics{}
+			if err := progressParser(strings.NewReader(tc.stream), ui.New(&buf), metrics); err != nil {
+				t.Fatalf("progressParser returned error: %v", err)
+			}
+			if metrics.TotalCostUSD != tc.cost || metrics.CostReported != tc.reported || metrics.CostMissing != tc.missing {
+				t.Errorf("cost = %v, reported = %v, missing = %v; want %v, %v, %v",
+					metrics.TotalCostUSD, metrics.CostReported, metrics.CostMissing, tc.cost, tc.reported, tc.missing)
+			}
+			if metrics.OutputTokens != tc.output {
+				t.Errorf("output = %d; want %d", metrics.OutputTokens, tc.output)
+			}
+		})
+	}
+}
+
+// TestParseClaudeStreamWorkAfterResultEvent: the parser reports model work
+// after the last result once, at the end of the stream.
+func TestParseClaudeStreamWorkAfterResultEvent(t *testing.T) {
+	stream := `{"type":"result","subtype":"success","num_turns":2,"total_cost_usd":0.5}` + "\n" +
+		`{"type":"assistant","message":{"content":[],"usage":{"input_tokens":900,"output_tokens":300}}}` + "\n" +
+		`{"type":"assistant","message":{"content":[],"usage":{"input_tokens":10,"output_tokens":3}}}`
+	events := collectEvents(t, stream)
+	var n int
+	for _, evt := range events {
+		if _, ok := evt.(UnreportedSegmentEvent); ok {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Fatalf("got %d UnreportedSegmentEvent, want 1: %#v", n, events)
+	}
+	if _, ok := events[len(events)-1].(UnreportedSegmentEvent); !ok {
+		t.Errorf("last event = %T, want UnreportedSegmentEvent", events[len(events)-1])
+	}
+}
+
 func TestParseClaudeStreamResultModelUsageSumsTotals(t *testing.T) {
 	events := collectEvents(t, claudeModelUsageResult)
 	if len(events) != 1 {

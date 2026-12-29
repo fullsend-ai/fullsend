@@ -66,7 +66,21 @@ type assistantMessage struct {
 	Message struct {
 		Content json.RawMessage `json:"content"`
 		Model   string          `json:"model"`
+		Usage   struct {
+			InputTokens              int `json:"input_tokens"`
+			OutputTokens             int `json:"output_tokens"`
+			CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
+			CacheReadInputTokens     int `json:"cache_read_input_tokens"`
+		} `json:"usage"`
 	} `json:"message"`
+}
+
+// usedTokens reports whether the message's usage counts any tokens. A
+// message with none, such as a synthetic one Claude Code writes itself,
+// is not model work.
+func (m assistantMessage) usedTokens() bool {
+	u := m.Message.Usage
+	return u.InputTokens+u.OutputTokens+u.CacheCreationInputTokens+u.CacheReadInputTokens > 0
 }
 
 // userMessage contains tool_result blocks from user messages. Claude
@@ -324,17 +338,25 @@ func parseClaudeStream(r io.Reader, onEvent func(AgentEvent)) error {
 		cumulativeCacheRead  int
 		cumulativeCacheWrite int
 		seenResult           bool
-		totalReasoning       int // accumulated thinking tokens across all messages (for ResultEvent)
-		totalTurns           int // num_turns summed across result events (for ResultEvent)
+		// workAfterResult is set by model work after the last result that
+		// carries usage, and cleared by the next such result.
+		workAfterResult bool
+		totalReasoning  int // accumulated thinking tokens across all messages (for ResultEvent)
+		totalTurns      int // num_turns summed across result events (for ResultEvent)
 	)
 
 	// Emit a final cumulative TokensEvent when the stream ends without
 	// a ResultEvent that carries usage (a cancelled or killed run, or only
 	// a zeroed crash result) and the cumulative total exceeds the last
 	// emitted snapshot. The deferred call covers every exit path: EOF,
-	// read error, and normal return.
+	// read error, and normal return. When a result was seen, its totals
+	// stand, but model work after it (a segment cancelled before its own
+	// result) is reported as missing from them.
 	defer func() {
 		if seenResult {
+			if workAfterResult {
+				onEvent(UnreportedSegmentEvent{})
+			}
 			return
 		}
 		finalInput := cumulativeInput + totalInput
@@ -518,6 +540,8 @@ func parseClaudeStream(r io.Reader, onEvent func(AgentEvent)) error {
 					} `json:"message"`
 				}
 				if err := json.Unmarshal(wrapper.Event, &msg); err == nil {
+					// A model request started after the last result.
+					workAfterResult = workAfterResult || seenResult
 					// Fold the previous message's final tokens into the
 					// cumulative counters before resetting for the new message.
 					cumulativeInput += totalInput
@@ -569,6 +593,7 @@ func parseClaudeStream(r io.Reader, onEvent func(AgentEvent)) error {
 			// counts are still emitted at the end.
 			if !claudeZeroedCrash(re) {
 				seenResult = true
+				workAfterResult = false
 			}
 			// num_turns counts one segment's turns (see resultEvent), so
 			// each ResultEvent carries the stream's turns so far, like the
@@ -578,13 +603,18 @@ func parseClaudeStream(r io.Reader, onEvent func(AgentEvent)) error {
 			onEvent(newClaudeResultEvent(re, totalReasoning))
 
 		case "assistant":
+			var msg assistantMessage
+			if err := json.Unmarshal(line, &msg); err != nil {
+				continue
+			}
+			// A model response after the last result: no result covers
+			// it yet.
+			if seenResult && msg.usedTokens() {
+				workAfterResult = true
+			}
 			if seenStreamEvent {
 				// When stream_events are active, the assistant message
 				// is a duplicate — skip it to avoid double-counting.
-				continue
-			}
-			var msg assistantMessage
-			if err := json.Unmarshal(line, &msg); err != nil {
 				continue
 			}
 
@@ -785,6 +815,11 @@ func recordClaudeMetrics(metrics *RunMetrics, evt AgentEvent) {
 		metrics.CacheCreationInputTokens = e.CacheCreationInputTokens
 		metrics.CacheReadInputTokens = e.CacheReadInputTokens
 		metrics.PerModelUsage = e.PerModelUsage
+	case UnreportedSegmentEvent:
+		// The stream ended with model work after its last result, so that
+		// result's totals stand without it: partial when it reported a
+		// cost, like a zeroed crash after one.
+		metrics.CostMissing = metrics.CostReported
 	case ToolUseEvent:
 		metrics.ToolCalls.Add(1)
 	}
