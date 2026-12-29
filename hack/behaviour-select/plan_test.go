@@ -1,11 +1,17 @@
 package main
 
 import (
+	"context"
+	"io"
 	"maps"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/cucumber/godog"
+
+	"github.com/fullsend-ai/fullsend/pkg/behaviourtest/suite"
 )
 
 const outline = `Feature: outline
@@ -93,21 +99,50 @@ func TestPlanRefusesAScenarioTheSelectionDoesNotSee(t *testing.T) {
 	}
 }
 
-func TestPlanOfThisRepository(t *testing.T) {
-	head, err := git("../..", "rev-parse", "HEAD")
+// The run's rows are looked up in the plan, so both must name every row of
+// this repository alike.
+func TestPlanNamesRowsLikeTheSuite(t *testing.T) {
+	const repo = "../.."
+	head, err := git(repo, "rev-parse", "HEAD")
 	if err != nil {
 		t.Fatal(err)
 	}
 	head = strings.TrimSpace(head)
-	rows, err := readRows("../..", head)
+	rows, err := readRows(repo, head)
 	if err != nil {
 		t.Fatal(err)
 	}
-	scenarios, err := readScenarios("../..", head)
-	if err != nil {
-		t.Fatal(err)
+	contents := map[string][]byte{}
+	for _, scenario := range rows {
+		file := featureFile(scenario)
+		if contents[file] == nil {
+			text, err := git(repo, "show", head+":"+suiteDir+file)
+			if err != nil {
+				t.Fatal(err)
+			}
+			contents[file] = []byte(text)
+		}
 	}
-	if len(rows) < len(scenarios) {
-		t.Errorf("%d rows for %d scenarios", len(rows), len(scenarios))
+	var features []godog.Feature
+	for name, text := range contents {
+		features = append(features, godog.Feature{Name: name, Contents: text})
+	}
+	seen := map[string]int{}
+	godog.TestSuite{
+		ScenarioInitializer: func(sc *godog.ScenarioContext) {
+			sc.Before(func(ctx context.Context, s *godog.Scenario) (context.Context, error) {
+				seen[suite.RowID(s)]++
+				return ctx, godog.ErrSkip
+			})
+		},
+		Options: &godog.Options{Format: "progress", Output: io.Discard, FeatureContents: features},
+	}.Run()
+	for row := range rows {
+		if seen[row] != 1 {
+			t.Errorf("%s ran %d times", row, seen[row])
+		}
+	}
+	if len(seen) != len(rows) {
+		t.Errorf("the suite has %d rows and the plan %d", len(seen), len(rows))
 	}
 }

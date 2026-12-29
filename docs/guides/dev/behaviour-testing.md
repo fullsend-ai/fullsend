@@ -1219,6 +1219,16 @@ the rules, the features and the recording, and a digest of the whole. An
 outline's examples are rows of one scenario and stay together. The live job does
 not wait for the plan, and runs everything with or without it.
 
+Both suites write `observations.jsonl` next to `failure-class.json`: one line when a
+row starts and one when it ends, with `pass`, `fail` or `skip`, and `attempt` 2
+for the infra retry. A start without an end is a row the run did not finish. The
+`behaviour plan against the run (report only)` job compares the two. Its
+`behaviour-comparison-<attempt>` artifact lists the rows the plan would have left
+out and those of them that failed, in attempt 1 or in the retry. A run is scored
+only when attempt 1 ran every row once, the plan is older than the first result,
+and the rows explain the job's result. A run that is not scored is no evidence
+that the plan was right.
+
 ### Repo allocation via the shared slot driver
 
 `RunSuite` and `RunPlaybackSuite` build one shared install driver (`install.Factory` over an `install.PoolConfig`) for the environment's pool. On `dev` the pool is the derived orgs `halfsend-01` … `halfsend-22`, and on `stage` it is the single unsuffixed `halfsend` org, each with `test-repo-01` … `test-repo-NN` slots (`install.PoolLayoutForEnvironment`; `BEHAVIOUR_POOL_SIZE` sets the slots per org). The driver resolves one installation token per org (`e2etest.TokenForOrg`, minted once per org and kept for the run, since a token outlives a 45-minute `go test` attempt; the infra-retry's fresh process mints its own). It builds one forge client per org from that token. The `Given the enrolled test repository` step calls `install.LeaseDriver.AllocateLease(ctx)`, which:

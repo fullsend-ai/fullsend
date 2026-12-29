@@ -11,7 +11,7 @@
 //
 // With -record it makes the recording from one directory per scenario. With
 // -plan it writes the answer down for one run of the live suite, with all it
-// came from.
+// came from, and with -compare it checks such a plan against what that run did.
 package main
 
 import (
@@ -107,10 +107,19 @@ func main() {
 	from := flag.String("recording", "", "recording `file`; empty selects every scenario unless the rules answer")
 	record := flag.String("record", "", "make a recording from this `directory` instead, one subdirectory per scenario")
 	asPlan := flag.Bool("plan", false, "write a plan for one run instead of the selection")
-	out := flag.String("o", "", "`file` to write the selection or the recording to, as JSON")
+	against := flag.String("compare", "", "compare this plan `file` with a run of every scenario instead")
+	rows := flag.String("rows", "", "with -compare, the run's observations.jsonl `file`")
+	result := flag.String("result", "", "with -compare, the `result` of the job: success, failure, cancelled or skipped")
+	out := flag.String("o", "", "`file` to write the answer to, as JSON")
 	flag.Parse()
 
-	if err := run(*repo, *base, *head, *from, *record, *out, *asPlan); err != nil {
+	var err error
+	if *against != "" {
+		err = runCompare(*against, *rows, *result, *out)
+	} else {
+		err = run(*repo, *base, *head, *from, *record, *out, *asPlan)
+	}
+	if err != nil {
 		// Quoted: a file name in it can hold a line break, and a line of its own
 		// could pass for a workflow command in a job's log.
 		fmt.Fprintf(os.Stderr, "behaviour-select: %q\n", err)

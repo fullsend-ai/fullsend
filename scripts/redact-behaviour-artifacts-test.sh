@@ -72,6 +72,15 @@ run_redaction_on_tree() {
   ARTIFACT_DIR="${TMPDIR}/artifacts" bash "${REDACT_SCRIPT}" >/dev/null
 }
 
+# The comparison with the behaviour plan reads these after redaction.
+rm -rf "${TMPDIR}/artifacts"
+mkdir -p "${TMPDIR}/artifacts"
+row='{"suite":"behaviour","attempt":1,"row":"features/dispatch/dispatch.feature:31","status":"fail","class":"infrastructure","at":1798525167114}'
+printf '%s\n' "${row}" >"${TMPDIR}/artifacts/observations.jsonl"
+run_redaction_on_tree
+cp "${TMPDIR}/artifacts/observations.jsonl" "${TMPDIR}/artifact.log"
+run_test "keeps-observed-rows" "REDACTED" "${row}"
+
 echo "==> PEM block redaction"
 cat >"${TMPDIR}/artifact.log" <<EOF
 before

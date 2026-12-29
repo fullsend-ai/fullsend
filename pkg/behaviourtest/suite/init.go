@@ -4,12 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/cucumber/godog"
 	messages "github.com/cucumber/messages/go/v34"
 
+	"github.com/fullsend-ai/fullsend/internal/behaviourfail"
 	"github.com/fullsend-ai/fullsend/pkg/behaviourtest/drivers/install"
 	"github.com/fullsend-ai/fullsend/pkg/behaviourtest/failclass"
 	"github.com/fullsend-ai/fullsend/pkg/behaviourtest/steps"
@@ -23,12 +25,46 @@ import (
 // enrolled test repository"), and the After hook deallocates on cleanup.
 func InitScenario(sc *godog.ScenarioContext, template *world.World) {
 	sc.Before(func(ctx context.Context, scenario *godog.Scenario) (context.Context, error) {
+		template.Failures.RecordRow(RowID(scenario), behaviourfail.RowStart, "")
 		return beforeScenario(ctx, tagNames(scenario.Tags), template, scenario.Name, scenario.Uri)
 	})
+	sc.StepContext().After(func(ctx context.Context, _ *godog.Step, status godog.StepResultStatus, _ error) (context.Context, error) {
+		if w := world.FromContext(ctx); w != nil && status != godog.StepPassed {
+			w.Unfinished = true
+		}
+		return ctx, nil
+	})
 	sc.After(func(ctx context.Context, scenario *godog.Scenario, err error) (context.Context, error) {
-		return afterScenario(ctx, template.Driver, err)
+		ctx, afterErr := afterScenario(ctx, template.Driver, err)
+		status, class := rowOutcome(world.FromContext(ctx), err, afterErr)
+		template.Failures.RecordRow(RowID(scenario), status, class)
+		return ctx, afterErr
 	})
 	steps.Register(sc)
+}
+
+// RowID names what godog runs: one example of an outline, or a scenario.
+func RowID(scenario *godog.Scenario) string {
+	id := featureFile(scenario.Uri)
+	if scenario.Location != nil {
+		id += ":" + strconv.FormatInt(scenario.Location.Line, 10)
+	}
+	return id
+}
+
+// rowOutcome is how a scenario ended. godog gives the After hook no error when
+// tags skip a scenario, which then has no World, or when one skips itself before
+// its last step.
+func rowOutcome(w *world.World, err, afterErr error) (string, behaviourfail.Class) {
+	switch {
+	case w == nil:
+		return behaviourfail.RowSkip, ""
+	case afterErr != nil, err != nil && !errors.Is(err, godog.ErrSkip):
+		return behaviourfail.RowFail, w.FailureClass
+	case err != nil || w.Unfinished:
+		return behaviourfail.RowSkip, ""
+	}
+	return behaviourfail.RowPass, ""
 }
 
 // beforeScenario clones the template World, resets scenario fields, and
@@ -188,6 +224,9 @@ func recordScenarioFailure(w *world.World, err error) {
 	class := failclass.Classify(err)
 	scenario := steps.RedactText(w.ScenarioName)
 	w.Failures.RecordScenarioFailure(w.ScenarioURI, scenario, class, steps.RedactText(err.Error()))
+	if w.FailureClass != behaviourfail.Scenario { // which outweighs infrastructure
+		w.FailureClass = class
+	}
 	if w.Logf != nil {
 		w.Logf("[failure-class] scenario %q: %s", scenario, class)
 	}
@@ -214,6 +253,8 @@ func resetScenarioWorld(w *world.World) {
 	w.ScenarioBegin = w.ScenarioStart
 	w.ScenarioName = ""
 	w.ScenarioURI = ""
+	w.FailureClass = ""
+	w.Unfinished = false
 	w.SavedLogRunIDs = nil
 	w.SandboxDNSPreflightFailed = false
 	w.DummyOps = nil

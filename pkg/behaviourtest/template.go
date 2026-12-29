@@ -53,6 +53,8 @@ func newTemplateWorld(
 	if err != nil {
 		failRun(t, nil, suiteName, fmt.Errorf("creating SCM and CI drivers: %w", err))
 	}
+	failures := &behaviourfail.Recorder{}
+	observeRows(t, failures, suiteName)
 	return &world.World{
 		Config:       cfg,
 		CLIBinary:    binary,
@@ -60,7 +62,7 @@ func newTemplateWorld(
 		CI:           ciDriver,
 		OrgDrivers:   orgDrivers,
 		Driver:       driver,
-		Failures:     &behaviourfail.Recorder{},
+		Failures:     failures,
 		Org:          access.Org,
 		Token:        access.Token,
 		Logf:         t.Logf,

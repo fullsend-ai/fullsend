@@ -182,6 +182,14 @@ type World struct {
 	// recorder keep working.
 	Failures *behaviourfail.Recorder
 
+	// FailureClass is the class of this scenario's own failure, empty while
+	// it has none. Scenario outweighs infrastructure.
+	FailureClass behaviourfail.Class
+
+	// Unfinished is set once a step of this scenario did not pass, so that the
+	// steps after it did not run.
+	Unfinished bool
+
 	// OutsiderSCM is an SCM driver authenticated as fstest-outsider, a
 	// GitHub User with no collaborator access. Used by the OWNERS
 	// write-denial E2E scenario. Nil when TEST_ACTOR_OUTSIDER_PAT is
