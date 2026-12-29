@@ -299,3 +299,140 @@ func TestWaitForHarnessEmptyMatrix_ListingErrorReported(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "last lookup error: rate limited")
 }
+
+// TestWaitForHarnessEmptyMatrix_StaleJobStatus covers #10786: GitHub can
+// keep listing a finished job as in_progress after the job has a
+// conclusion and its run has completed. Once the run is completed, a job
+// with a conclusion counts as finished whatever its status says.
+func TestWaitForHarnessEmptyMatrix_StaleJobStatus(t *testing.T) {
+	t.Parallel()
+
+	after := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	cases := []struct {
+		name        string
+		dispatch    forge.WorkflowJob
+		placeholder forge.WorkflowJob
+		wantErr     string
+	}{
+		{
+			name:        "stale dispatch status with success settles",
+			dispatch:    forge.WorkflowJob{ID: 2, Name: "dispatch / Harness dispatch", Status: "in_progress", Conclusion: "success"},
+			placeholder: forge.WorkflowJob{ID: 3, Name: emptyMatrixPlaceholderJob, Status: "completed", Conclusion: "skipped"},
+		},
+		{
+			name:        "stale placeholder status with skipped settles",
+			dispatch:    forge.WorkflowJob{ID: 2, Name: "dispatch / Harness dispatch", Status: "completed", Conclusion: "success"},
+			placeholder: forge.WorkflowJob{ID: 3, Name: emptyMatrixPlaceholderJob, Status: "in_progress", Conclusion: "skipped"},
+		},
+		{
+			name:        "stale dispatch status with failure fails",
+			dispatch:    forge.WorkflowJob{ID: 2, Name: "dispatch / Harness dispatch", Status: "in_progress", Conclusion: "failure"},
+			placeholder: forge.WorkflowJob{ID: 3, Name: emptyMatrixPlaceholderJob, Status: "completed", Conclusion: "skipped"},
+			wantErr:     "concluded failure in workflow run 10",
+		},
+		{
+			name:        "stale placeholder status with cancelled fails",
+			dispatch:    forge.WorkflowJob{ID: 2, Name: "dispatch / Harness dispatch", Status: "completed", Conclusion: "success"},
+			placeholder: forge.WorkflowJob{ID: 3, Name: emptyMatrixPlaceholderJob, Status: "in_progress", Conclusion: "cancelled"},
+			wantErr:     "concluded cancelled without expanding in workflow run 10",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			client := emptyMatrixClient(
+				[]forge.WorkflowRun{{ID: 10, Status: "completed", Conclusion: "success", CreatedAt: "2026-01-02T00:00:00Z"}},
+				map[int][]forge.WorkflowJob{10: {tc.dispatch, tc.placeholder}},
+			)
+
+			run, err := newTestDriver(client).WaitForHarnessEmptyMatrix(context.Background(), "org", "repo", after)
+			if tc.wantErr != "" {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			require.NotNil(t, run)
+			assert.Equal(t, 10, run.ID)
+		})
+	}
+}
+
+// TestWaitForHarnessEmptyMatrix_PendingJobWithoutConclusionTimesOut: a
+// job with no conclusion has not finished, even in a completed run, so
+// the wait keeps polling. The timeout names the run and the job's state.
+func TestWaitForHarnessEmptyMatrix_PendingJobWithoutConclusionTimesOut(t *testing.T) {
+	t.Parallel()
+
+	after := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	client := emptyMatrixClient(
+		[]forge.WorkflowRun{{ID: 10, Status: "completed", Conclusion: "success", CreatedAt: "2026-01-02T00:00:00Z"}},
+		map[int][]forge.WorkflowJob{10: {
+			{ID: 2, Name: "dispatch / Harness dispatch", Status: "in_progress"},
+			{ID: 3, Name: emptyMatrixPlaceholderJob, Status: "completed", Conclusion: "skipped"},
+		}},
+	)
+
+	_, err := newTimeoutTestDriver(client).WaitForHarnessEmptyMatrix(context.Background(), "org", "repo", after)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `1 harness run(s) still in progress: run 10 job "dispatch / Harness dispatch" status=in_progress conclusion=`)
+}
+
+// TestWaitForHarnessEmptyMatrix_PendingStateNamesRuns pins the pending
+// descriptions in the timeout message: each pending run is named with
+// what the wait is still waiting for, capped at maxPendingDetails.
+func TestWaitForHarnessEmptyMatrix_PendingStateNamesRuns(t *testing.T) {
+	t.Parallel()
+
+	after := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+
+	t.Run("each pending reason", func(t *testing.T) {
+		t.Parallel()
+
+		client := emptyMatrixClient(
+			[]forge.WorkflowRun{
+				{ID: 10, Status: "in_progress", CreatedAt: "2026-01-02T00:00:00Z"},
+				{ID: 20, Status: "completed", Conclusion: "success", CreatedAt: "2026-01-02T00:01:00Z"},
+				{ID: 30, Status: "completed", Conclusion: "success", CreatedAt: "2026-01-02T00:02:00Z"},
+				{ID: 40, Status: "completed", Conclusion: "success", CreatedAt: "2026-01-02T00:03:00Z"},
+			},
+			map[int][]forge.WorkflowJob{
+				20: {{ID: 1, Name: "dispatch / Route", Status: "completed", Conclusion: "success"}},
+				30: {{ID: 2, Name: "dispatch / Harness dispatch", Status: "completed", Conclusion: "success"}},
+				40: {
+					{ID: 3, Name: "dispatch / Harness dispatch", Status: "completed", Conclusion: "success"},
+					{ID: 4, Name: emptyMatrixPlaceholderJob, Status: "queued"},
+				},
+			},
+		)
+
+		_, err := newTimeoutTestDriver(client).WaitForHarnessEmptyMatrix(context.Background(), "org", "repo", after)
+		require.Error(t, err)
+		msg := err.Error()
+		assert.Contains(t, msg, "4 harness run(s) still in progress: ")
+		assert.Contains(t, msg, "run 10 status=in_progress")
+		assert.Contains(t, msg, `run 20 has no "Harness dispatch" job listed yet`)
+		assert.Contains(t, msg, `run 30 has no "Harness run (${{ matrix.agent }})" job listed yet`)
+		assert.Contains(t, msg, `run 40 job "`+emptyMatrixPlaceholderJob+`" status=queued conclusion=`)
+	})
+
+	t.Run("capped", func(t *testing.T) {
+		t.Parallel()
+
+		var runs []forge.WorkflowRun
+		for i := 0; i < maxPendingDetails+2; i++ {
+			runs = append(runs, forge.WorkflowRun{
+				ID: 100 + i, Status: "queued",
+				CreatedAt: fmt.Sprintf("2026-01-02T00:%02d:00Z", i),
+			})
+		}
+		client := emptyMatrixClient(runs, nil)
+
+		_, err := newTimeoutTestDriver(client).WaitForHarnessEmptyMatrix(context.Background(), "org", "repo", after)
+		require.Error(t, err)
+		msg := err.Error()
+		assert.Contains(t, msg, fmt.Sprintf("%d harness run(s) still in progress: ", maxPendingDetails+2))
+		assert.Contains(t, msg, "; and 2 more")
+	})
+}
