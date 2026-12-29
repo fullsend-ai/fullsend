@@ -420,11 +420,21 @@ func checkJiraIssueCurrentProject(ctx context.Context, tc tracker.Client, ref, p
 // project. The issue read is returned with its location. The caller
 // converts a tracker 403 from the read into a denial.
 func resolveForgeIssueProject(ctx context.Context, tc tracker.Client, trackerName string, conn config.ResolvedConnection, ref, project string, number int) (string, int, *tracker.Issue, error) {
+	return resolveForgeTargetProject(ctx, tc, trackerName, conn, ref, project, number, "/issues/")
+}
+
+// resolveForgeTargetProject is resolveForgeIssueProject for a caller that
+// also accepts other GitHub URL path markers in the URL the issue read
+// reports. GitHub's issues API answers a pull request number with a
+// pull-request html_url (".../pull/7"), so a caller that refuses pull
+// requests itself passes "/issues/" and "/pull/", letting the repository be
+// authorized first. GitLab always uses "/-/issues/" and ignores markers.
+func resolveForgeTargetProject(ctx context.Context, tc tracker.Client, trackerName string, conn config.ResolvedConnection, ref, project string, number int, markers ...string) (string, int, *tracker.Issue, error) {
 	issue, err := tc.GetIssue(ctx, project, number)
 	if err != nil {
 		return "", 0, nil, fmt.Errorf("read %s: %w", ref, err)
 	}
-	current, ok := forgeIssueURLProject(trackerName, conn.BaseURL, issue.URL)
+	current, ok := forgeURLProject(trackerName, conn.BaseURL, issue.URL, markers...)
 	if !ok {
 		return "", 0, nil, issueTargetDenied("%s issue %s did not report its location, so it cannot be checked against allowed_targets",
 			trackerDisplayName(trackerName), ref)
@@ -450,6 +460,14 @@ func resolveForgeIssueProject(ctx context.Context, tc tracker.Client, trackerNam
 // way the client resolves it: the connection's base URL, else
 // FULLSEND_GITLAB_URL, GITLAB_API_URL or CI_SERVER_URL.
 func forgeIssueURLProject(trackerName, baseURL, rawURL string) (string, bool) {
+	return forgeURLProject(trackerName, baseURL, rawURL, "/issues/")
+}
+
+// forgeURLProject is forgeIssueURLProject with the GitHub path markers
+// supplied by the caller. The marker that appears last in the path wins, so a
+// repository named like a marker is not mistaken for it. GitLab ignores
+// markers.
+func forgeURLProject(trackerName, baseURL, rawURL string, markers ...string) (string, bool) {
 	u, err := url.Parse(rawURL)
 	if err == nil && trackerName == trackerGitLab {
 		// GitLab also returns work-item URLs for ordinary issues. Normalize
@@ -459,11 +477,13 @@ func forgeIssueURLProject(trackerName, baseURL, rawURL string) (string, bool) {
 	if err != nil || u.Host == "" {
 		return "", false
 	}
-	marker := "/issues/"
 	if trackerName == trackerGitLab {
-		marker = "/-/issues/"
+		markers = []string{"/-/issues/"}
 	}
-	i := strings.LastIndex(u.Path, marker)
+	i := -1
+	for _, marker := range markers {
+		i = max(i, strings.LastIndex(u.Path, marker))
+	}
 	if i < 0 {
 		return "", false
 	}

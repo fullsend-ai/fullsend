@@ -136,30 +136,53 @@ type Transitioner interface {
 var _ Transitioner = (*ForgeClient)(nil)
 var _ Transitioner = (*JiraClient)(nil)
 
+// TransitionChecker is the optional capability to reject transition options
+// the tracker does not support without sending any request. TransitionIssue
+// applies the same check, so callers that read the issue before
+// transitioning it can use CheckTransition to fail before that read.
+type TransitionChecker interface {
+	CheckTransition(opts TransitionOptions) error
+}
+
+var _ TransitionChecker = (*ForgeClient)(nil)
+var _ TransitionChecker = (*JiraClient)(nil)
+
+// CheckTransition rejects options a forge cannot apply: only State "closed"
+// is portable, and a CloseReason needs a forge with close reasons (GitHub).
+// It sends no request.
+func (c *ForgeClient) CheckTransition(opts TransitionOptions) error {
+	if err := opts.Validate(); err != nil {
+		return err
+	}
+	if len(opts.AllowedIssueTypes) > 0 {
+		return fmt.Errorf("--if-issue-type: %w (Jira only)", ErrNotSupported)
+	}
+	if opts.State == StateStarted {
+		return fmt.Errorf("lifecycle state %q: %w (Jira only)", opts.State, ErrNotSupported)
+	}
+	if opts.State != StateClosed || opts.Resolution != "" {
+		return fmt.Errorf("named transitions, target statuses and resolutions: %w (Jira only)", ErrNotSupported)
+	}
+	if opts.CloseReason != "" {
+		if _, ok := c.forge.(forge.IssueCloseReasoner); !ok {
+			return fmt.Errorf("close reasons: %w (GitHub only)", ErrNotSupported)
+		}
+	}
+	return nil
+}
+
 // TransitionIssue delegates portable closure to the forge. The optional comment
 // is a second request; its failure explicitly reports the completed transition.
 // A CloseReason needs a forge with close reasons (GitHub); on any other forge
 // it fails before any request. An issue that is already closed is not
 // written, so its existing close reason is kept.
 func (c *ForgeClient) TransitionIssue(ctx context.Context, project string, number int, opts TransitionOptions) (*TransitionResult, error) {
-	if err := opts.Validate(); err != nil {
+	if err := c.CheckTransition(opts); err != nil {
 		return nil, err
-	}
-	if len(opts.AllowedIssueTypes) > 0 {
-		return nil, fmt.Errorf("--if-issue-type: %w (Jira only)", ErrNotSupported)
-	}
-	if opts.State == StateStarted {
-		return nil, fmt.Errorf("lifecycle state %q: %w (Jira only)", opts.State, ErrNotSupported)
-	}
-	if opts.State != StateClosed || opts.Resolution != "" {
-		return nil, fmt.Errorf("named transitions, target statuses and resolutions: %w (Jira only)", ErrNotSupported)
 	}
 	var reasoner forge.IssueCloseReasoner
 	if opts.CloseReason != "" {
-		var ok bool
-		if reasoner, ok = c.forge.(forge.IssueCloseReasoner); !ok {
-			return nil, fmt.Errorf("close reasons: %w (GitHub only)", ErrNotSupported)
-		}
+		reasoner = c.forge.(forge.IssueCloseReasoner)
 	}
 	owner, repo, err := splitProject(project)
 	if err != nil {
@@ -205,15 +228,24 @@ type jiraResolutions interface {
 var _ jiraTransitions = (*jira.LiveClient)(nil)
 var _ jiraResolutions = (*jira.LiveClient)(nil)
 
+// CheckTransition rejects options Jira cannot apply: close reasons are
+// GitHub only. It sends no request.
+func (c *JiraClient) CheckTransition(opts TransitionOptions) error {
+	if err := opts.Validate(); err != nil {
+		return err
+	}
+	if opts.CloseReason != "" {
+		return fmt.Errorf("close reasons: %w (GitHub only; use --resolution on Jira)", ErrNotSupported)
+	}
+	return nil
+}
+
 // TransitionIssue resolves a unique currently available Jira action. Workflow
 // permissions and source-state restrictions stay in Jira, not in agent config.
 // A semantic State selects by status category, so no status names are needed.
 func (c *JiraClient) TransitionIssue(ctx context.Context, project string, number int, opts TransitionOptions) (*TransitionResult, error) {
-	if err := opts.Validate(); err != nil {
+	if err := c.CheckTransition(opts); err != nil {
 		return nil, err
-	}
-	if opts.CloseReason != "" {
-		return nil, fmt.Errorf("close reasons: %w (GitHub only; use --resolution on Jira)", ErrNotSupported)
 	}
 	api, ok := c.jira.(jiraTransitions)
 	if !ok {
