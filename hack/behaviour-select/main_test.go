@@ -328,7 +328,7 @@ func TestRunWithoutRecordingSelectsEveryScenario(t *testing.T) {
 	r, rec := newRepo(t)
 	head := r.commit(map[string]string{"internal/app/app.go": strings.Replace(appGo, `"one"`, `"1"`, 1)})
 	out := filepath.Join(t.TempDir(), "selection.json")
-	if err := run(r.dir, rec.Commit, head, "", "", out); err != nil {
+	if err := run(r.dir, rec.Commit, head, "", "", out, false); err != nil {
 		t.Fatal(err)
 	}
 	data, err := os.ReadFile(out)

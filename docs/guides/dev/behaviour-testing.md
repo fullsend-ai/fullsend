@@ -1211,6 +1211,14 @@ When every scenario is needed, the JSON lists all the causes under `blockers`,
 each with a short code, and not only the first one. A change with several causes
 stays full until each of them is gone.
 
+For the live suite, the `behaviour plan (report only)` job of `e2e.yml` writes
+the answer down in the merge queue and on `main`, before that run has results.
+Its `behaviour-plan-<attempt>` artifact holds the proposed scenarios, every row
+the suite can load, and what the answer came from: the commits, the digests of
+the rules, the features and the recording, and a digest of the whole. An
+outline's examples are rows of one scenario and stay together. The live job does
+not wait for the plan, and runs everything with or without it.
+
 ### Repo allocation via the shared slot driver
 
 `RunSuite` and `RunPlaybackSuite` build one shared install driver (`install.Factory` over an `install.PoolConfig`) for the environment's pool. On `dev` the pool is the derived orgs `halfsend-01` … `halfsend-22`, and on `stage` it is the single unsuffixed `halfsend` org, each with `test-repo-01` … `test-repo-NN` slots (`install.PoolLayoutForEnvironment`; `BEHAVIOUR_POOL_SIZE` sets the slots per org). The driver resolves one installation token per org (`e2etest.TokenForOrg`, minted once per org and kept for the run, since a token outlives a 45-minute `go test` attempt; the infra-retry's fresh process mints its own). It builds one forge client per org from that token. The `Given the enrolled test repository` step calls `install.LeaseDriver.AllocateLease(ctx)`, which:

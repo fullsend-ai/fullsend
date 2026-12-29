@@ -9,7 +9,9 @@
 // missing recording. A scenario without a recording is always selected, such
 // as one that only runs on real GitHub.
 //
-// With -record it makes the recording from one directory per scenario.
+// With -record it makes the recording from one directory per scenario. With
+// -plan it writes the answer down for one run of the live suite, with all it
+// came from.
 package main
 
 import (
@@ -65,6 +67,8 @@ type selection struct {
 
 	Total     int    `json:"total"`
 	Scenarios []pick `json:"scenarios"`
+
+	relevant bool // e2e.yml's filter lets the live suite run
 }
 
 // blocker is one cause for selecting every scenario. While a change has
@@ -102,10 +106,11 @@ func main() {
 	head := flag.String("head", "HEAD", "commit with the change")
 	from := flag.String("recording", "", "recording `file`; empty selects every scenario unless the rules answer")
 	record := flag.String("record", "", "make a recording from this `directory` instead, one subdirectory per scenario")
+	asPlan := flag.Bool("plan", false, "write a plan for one run instead of the selection")
 	out := flag.String("o", "", "`file` to write the selection or the recording to, as JSON")
 	flag.Parse()
 
-	if err := run(*repo, *base, *head, *from, *record, *out); err != nil {
+	if err := run(*repo, *base, *head, *from, *record, *out, *asPlan); err != nil {
 		// Quoted: a file name in it can hold a line break, and a line of its own
 		// could pass for a workflow command in a job's log.
 		fmt.Fprintf(os.Stderr, "behaviour-select: %q\n", err)
@@ -113,7 +118,7 @@ func main() {
 	}
 }
 
-func run(repo, base, head, from, record, out string) error {
+func run(repo, base, head, from, record, out string, asPlan bool) error {
 	headSHA, err := git(repo, "rev-parse", "--verify", head+"^{commit}")
 	if err != nil {
 		return err
@@ -143,6 +148,13 @@ func run(repo, base, head, from, record, out string) error {
 		return err
 	}
 	fmt.Print(sel.markdown())
+	if asPlan {
+		p, err := makePlan(repo, sel, from)
+		if err != nil {
+			return err
+		}
+		return writeJSON(out, p)
+	}
 	return writeJSON(out, sel)
 }
 
@@ -177,6 +189,7 @@ func selectScenarios(repo, base, head string, rec recording) (selection, error) 
 		return sel, err
 	}
 	live := liveFilter(liveWorkflow)
+	sel.relevant = live == nil
 	// Both names of a renamed file count as changed.
 	names, err := git(repo, "diff", "-z", "--name-only", "--no-renames", base, head)
 	if err != nil {
@@ -197,6 +210,7 @@ func selectScenarios(repo, base, head string, rec recording) (selection, error) 
 	var uses []use
 	asked := false // the recording answered for a file
 	for _, file := range strings.FieldsFunc(names, func(r rune) bool { return r == 0 }) {
+		sel.relevant = sel.relevant || live.MatchString(file)
 		if ru, ok := rules.match(file); ok {
 			if ru.all {
 				block(byRule, file, fmt.Sprintf("%s matches the rule on line %d", file, ru.line))
