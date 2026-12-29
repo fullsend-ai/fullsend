@@ -1149,14 +1149,15 @@ func runReposInstallWithReport(ctx context.Context, opts *reposInstallConfig, re
 	// (#8218). A manifest that cannot be written fails here, before any
 	// forge write, with the exact edit.
 	writeback := repos.ManagedConfigWritebackConfig{
-		Manifest:          manifest,
-		ManifestPath:      opts.manifest,
-		DryRun:            true,
-		Deferred:          !opts.dryRun,
-		RepoFilter:        opts.repoFilter,
-		ExcludeRepos:      skipped,
-		RecordEdit:        recordEdit,
-		OpenAIKeySupplied: opts.openAIAPIKey != "",
+		Manifest:              manifest,
+		ManifestPath:          opts.manifest,
+		DryRun:                true,
+		Deferred:              !opts.dryRun,
+		RepoFilter:            opts.repoFilter,
+		ExcludeRepos:          skipped,
+		RecordEdit:            recordEdit,
+		OpenAIKeySupplied:     opts.openAIAPIKey != "",
+		VertexProjectSupplied: opts.inferenceProject != "",
 	}
 	writtenBack, wbErr := repos.EnsureManagedConfigDefaults(ctx, writeback, preflightClients, func(repo, _, msg string) {
 		deferOutput(func() { printer.StepInfo(fmt.Sprintf("[%s] %s", repo, msg)) })

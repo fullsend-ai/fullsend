@@ -627,7 +627,7 @@ func TestRunAgentUpdate_LocalPathEmptySource(t *testing.T) {
 	dir := t.TempDir()
 	writePerRepoConfig(t, dir, `agents:
   - name: code
-    enabled: false
+    model: opus
 `)
 
 	printer := ui.New(os.Stdout)
@@ -795,7 +795,7 @@ func TestRunAgentUpdate_NotFound(t *testing.T) {
 	assert.Contains(t, err.Error(), "not found")
 }
 
-func TestRunAgentUpdate_InvalidSHA(t *testing.T) {
+func TestRunAgentUpdate_NonSHAArgIsResolvedAsRef(t *testing.T) {
 	dir := t.TempDir()
 	hash := "3333333333333333333333333333333333333333333333333333333333333333"
 	writePerRepoConfig(t, dir, `agents:
@@ -804,10 +804,11 @@ allowed_remote_resources:
   - "https://raw.githubusercontent.com/org/repo/"
 `)
 
+	// A non-SHA argument names a branch or tag, which needs the forge.
 	printer := ui.New(os.Stdout)
 	err := runAgentUpdate(context.Background(), "triage", "not-a-sha", dir, nil, printer)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "invalid commit SHA")
+	assert.Contains(t, err.Error(), "forge client for branch resolution")
 }
 
 // --- agent remove tests ---
@@ -3136,4 +3137,164 @@ func TestAgentAddWritesPrefix_ConfiguredHostDefaultRepo(t *testing.T) {
 
 	otherPrefix := allowlistPrefixForURL("https://ghe.example.com/my-org/agents/raw/" + testCommitSHA + "/harness/triage.yaml")
 	assert.True(t, agentAddWritesPrefix(cfg, otherPrefix))
+}
+
+// --- agent update: effectively disabled agents ---
+
+func TestRunAgentUpdateAll_SkipsSuppressionOverlayOverBase(t *testing.T) {
+	// A suppression-only overlay {name: triage, enabled: false} over an
+	// agent registered in config.base.yaml: --all skips it and leaves
+	// config.yaml byte-for-byte unchanged (no source: or ref: is written
+	// into the suppression entry).
+	stubRepinFetch(t, map[string][]byte{})
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "config.base.yaml"), []byte(`version: "1"
+agents:
+  - name: triage
+    source: "`+refTestPinned("agents", refTestOldSHA, "harness/triage.yaml", refTestOldHash)+`"
+allowed_remote_resources:
+  - "https://raw.githubusercontent.com/org/agents/"
+`), 0o644))
+	writePerRepoConfig(t, dir, `agents:
+  - name: triage
+    enabled: false
+`)
+	before, err := os.ReadFile(filepath.Join(dir, "config.yaml"))
+	require.NoError(t, err)
+
+	var buf strings.Builder
+	err = runAgentUpdateAll(context.Background(), "v1", dir, refTestClient("agents"), ui.New(&buf))
+	require.NoError(t, err)
+
+	after, err := os.ReadFile(filepath.Join(dir, "config.yaml"))
+	require.NoError(t, err)
+	assert.Equal(t, string(before), string(after))
+	assert.Contains(t, buf.String(), "triage  skipped (disabled)")
+}
+
+func TestRunAgentUpdateAll_SkipsEnableThenDisablePair(t *testing.T) {
+	stubRepinFetch(t, map[string][]byte{})
+	dir := t.TempDir()
+	writePerRepoConfig(t, dir, `agents:
+  - "`+refTestPinned("agents", refTestOldSHA, "harness/triage.yaml", refTestOldHash)+`"
+  - name: triage
+    enabled: false
+allowed_remote_resources:
+  - "https://raw.githubusercontent.com/org/agents/"
+`)
+	before, err := os.ReadFile(filepath.Join(dir, "config.yaml"))
+	require.NoError(t, err)
+
+	var buf strings.Builder
+	err = runAgentUpdateAll(context.Background(), "v1", dir, refTestClient("agents"), ui.New(&buf))
+	require.NoError(t, err)
+
+	after, err := os.ReadFile(filepath.Join(dir, "config.yaml"))
+	require.NoError(t, err)
+	assert.Equal(t, string(before), string(after), "the later enabled: false wins, so the earlier entry is not updated")
+	assert.Contains(t, buf.String(), "triage  skipped (disabled)")
+
+	// Updating the agent by name reports that it is disabled.
+	err = runAgentUpdate(context.Background(), "triage", "v1", dir, refTestClient("agents"), ui.New(&buf))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "is disabled")
+}
+
+func TestFindRegisteredAgent_LastWriterWins(t *testing.T) {
+	off := false
+	pair := []config.AgentEntry{
+		{Name: "triage", Source: "triage.yaml"},
+		{Name: "triage", Enabled: &off},
+	}
+	_, found := findRegisteredAgent(pair, "triage")
+	assert.False(t, found, "a later enabled: false supersedes the earlier entry")
+
+	reenabled := []config.AgentEntry{
+		{Name: "triage", Enabled: &off},
+		{Name: "triage", Source: "triage.yaml"},
+	}
+	idx, found := findRegisteredAgent(reenabled, "TRIAGE")
+	assert.True(t, found)
+	assert.Equal(t, 1, idx)
+}
+
+func TestUpsertAgentPin_NeverMutatesSuppressionEntry(t *testing.T) {
+	off := false
+	agents := []config.AgentEntry{{Name: "triage", Enabled: &off}}
+	got := upsertAgentPin(agents, "triage", "https://example.com/a.yaml", "main")
+	require.Len(t, got, 1)
+	assert.False(t, got[0].IsEnabled())
+	assert.Empty(t, got[0].Source)
+	assert.Empty(t, got[0].Ref)
+}
+
+func TestRunAgentUpdateAll_DisabledAgentDoesNotBlockSharedHarness(t *testing.T) {
+	content := []byte("role: coder\n")
+	hash := fetch.ComputeSHA256(content)
+	stubRepinFetch(t, map[string][]byte{
+		refTestRaw("agents", refTestTagSHA, "harness/shared.yaml"): content,
+	})
+	dir := t.TempDir()
+	// The disabled agent tracks a different ref; if it were counted it
+	// would conflict with the active agent on the shared harness.
+	writePerRepoConfig(t, dir, `agents:
+  - name: code-off
+    source: shared.yaml
+    ref: main
+    enabled: false
+  - name: code-on
+    source: shared.yaml
+    ref: tag:v1
+`)
+	harnessPath := filepath.Join(dir, "shared.yaml")
+	require.NoError(t, os.WriteFile(harnessPath,
+		[]byte("base: "+refTestPinned("agents", refTestOldSHA, "harness/shared.yaml", refTestOldHash)+"\nrole: coder\n"), 0o644))
+
+	var buf strings.Builder
+	err := runAgentUpdateAll(context.Background(), "", dir, refTestClient("agents"), ui.New(&buf))
+	require.NoError(t, err)
+
+	got, err := os.ReadFile(harnessPath)
+	require.NoError(t, err)
+	assert.Contains(t, string(got), "base: "+refTestPinned("agents", refTestTagSHA, "harness/shared.yaml", hash))
+	out := buf.String()
+	assert.Contains(t, out, "code-off  skipped (disabled)")
+	assert.Contains(t, out, "code-on   "+refTestOldSHA[:12]+" -> "+refTestTagSHA[:12])
+}
+
+func TestApplyHarnessGroup_RollbackLeavesUnmodifiedConfigUntouched(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses file permissions")
+	}
+	stubRepinFetch(t, map[string][]byte{
+		refTestRaw("agents", refTestBranchSHA, "harness/shared.yaml"): []byte("role: coder\n"),
+		refTestRaw("agents", refTestBranchSHA, "harness/triage.yaml"): []byte("role: triage\n"),
+	})
+	dir := t.TempDir()
+	harnessPath, harnessYAML := sharedHarnessConfig(t, dir)
+	cfgPath := filepath.Join(dir, "config.yaml")
+	require.NoError(t, os.Chmod(cfgPath, 0o444))
+	t.Cleanup(func() { _ = os.Chmod(cfgPath, 0o644) })
+	infoBefore, err := os.Stat(cfgPath)
+	require.NoError(t, err)
+
+	var buf strings.Builder
+	err = runAgentUpdateAll(context.Background(), "main", dir, refTestClient("agents"), ui.New(&buf))
+	require.Error(t, err)
+
+	// The harness was rewritten and put back; config.yaml was never written,
+	// so the rollback must not have replaced it.
+	got, err := os.ReadFile(harnessPath)
+	require.NoError(t, err)
+	assert.Equal(t, harnessYAML, string(got))
+	infoAfter, err := os.Stat(cfgPath)
+	require.NoError(t, err)
+	assert.True(t, os.SameFile(infoBefore, infoAfter), "config.yaml keeps its inode: the rollback did not rewrite it")
+	assert.Equal(t, os.FileMode(0o444), infoAfter.Mode().Perm())
+
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	for _, e := range entries {
+		assert.False(t, strings.HasPrefix(e.Name(), ".restore-"), "leftover temp file %s", e.Name())
+	}
 }

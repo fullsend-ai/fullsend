@@ -135,10 +135,12 @@ func (m *VendorManifest) CleanupPaths(workflowPrefix string) []string {
 }
 
 var vendoredReusableWorkflows = []string{
+	"reusable-repos-drift.yml",
 	"reusable-dispatch.yml",
 	JiraPollDirectWorkflow,
 	"reusable-poll-jira.yml",
 	"reusable-prioritize.yml",
+	"reusable-repos-plan.yml",
 	"reusable-repos-preview.yml",
 }
 
@@ -160,6 +162,7 @@ var vendoredDefaultsInfraPaths = []string{
 	".github/actions/setup-gcp/action.yml",
 	".github/actions/validate-enrollment/action.yml",
 	".github/scripts/check-fix-eligibility.sh",
+	".github/scripts/configure-podman-dns.sh",
 	".github/scripts/count-fix-commits.jq",
 	".github/scripts/install-openshell.sh",
 	".github/scripts/install-podman.sh",
