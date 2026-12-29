@@ -13,6 +13,8 @@ import (
 
 	gherkin "github.com/cucumber/gherkin/go/v42"
 	messages "github.com/cucumber/messages/go/v34"
+
+	"github.com/fullsend-ai/fullsend/internal/behaviourfail"
 )
 
 // planVersion goes up when a reader of the old plans would misread a new one.
@@ -43,7 +45,8 @@ type plan struct {
 
 	Digest string `json:"digest"` // SHA-256 of all of the above
 
-	// The run it was made for. Not in Digest: a rerun proposes the same.
+	// The run it was made for. Not in Digest, since a rerun proposes the same;
+	// compare checks it against the run's own rows.
 	Run  map[string]string `json:"run"`
 	Made int64             `json:"made"` // Unix milliseconds
 }
@@ -53,7 +56,7 @@ func makePlan(repo string, sel selection, recordingFile string) (plan, error) {
 		Version: planVersion, Base: sel.Base, Head: sel.Head, Recorded: sel.Recorded,
 		Relevant: sel.relevant || os.Getenv("GITHUB_EVENT_NAME") == "push", // on.push.paths let it run
 		Mode:     "partial", Blockers: sel.Blockers, Proposed: []string{},
-		Run: map[string]string{}, Made: time.Now().UnixMilli(),
+		Run: behaviourfail.RunIdentity(), Made: time.Now().UnixMilli(),
 	}
 	for dir, id := range map[string]*string{"hack/behaviour-select": &p.Selector, suiteDir + "selection.txt": &p.Rules, suiteDir + "features": &p.Features} {
 		out, err := git(repo, "rev-parse", "--verify", sel.Head+":"+dir)
@@ -84,15 +87,8 @@ func makePlan(repo string, sel selection, recordingFile string) (plan, error) {
 	if p.Rows, err = readRows(repo, sel.Head); err != nil {
 		return p, err
 	}
-	if p.Digest, err = p.digest(); err != nil {
-		return p, err
-	}
-	for _, name := range []string{"GITHUB_REPOSITORY", "GITHUB_WORKFLOW", "GITHUB_EVENT_NAME", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT"} {
-		if v := os.Getenv(name); v != "" {
-			p.Run[strings.ToLower(strings.TrimPrefix(name, "GITHUB_"))] = v
-		}
-	}
-	return p, nil
+	p.Digest, err = p.digest()
+	return p, err
 }
 
 func (p plan) digest() (string, error) {

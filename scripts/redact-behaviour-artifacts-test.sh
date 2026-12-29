@@ -75,7 +75,8 @@ run_redaction_on_tree() {
 # The comparison with the behaviour plan reads these after redaction.
 rm -rf "${TMPDIR}/artifacts"
 mkdir -p "${TMPDIR}/artifacts"
-row='{"suite":"behaviour","attempt":1,"row":"features/dispatch/dispatch.feature:31","status":"fail","class":"infrastructure","at":1798525167114}'
+row='{"suite":"behaviour","attempt":1,"row":"features/dispatch/dispatch.feature:31","status":"fail","class":"infrastructure","at":1798525167114}
+{"suite":"behaviour","attempt":1,"status":"run","at":1798525167110,"run":{"environment":"dev","event_name":"merge_group","repository":"fullsend-ai/fullsend","run_attempt":"1","run_id":"52469500564","sha":"50117fb4700000000000000000000000000000ab","workflow":"E2E"}}'
 printf '%s\n' "${row}" >"${TMPDIR}/artifacts/observations.jsonl"
 run_redaction_on_tree
 cp "${TMPDIR}/artifacts/observations.jsonl" "${TMPDIR}/artifact.log"

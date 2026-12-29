@@ -48,6 +48,10 @@ const rowsFeature = `Feature: rows
   @requires:capability:
   Scenario: a malformed tag
     Given rows: ok
+
+  @requires:capability:not-declared
+  Scenario: needs a capability the run does not have
+    Given rows: ok
 `
 
 // runRows runs text through godog and the suite's own hooks and returns the
@@ -94,10 +98,12 @@ func TestEveryRowIsObserved(t *testing.T) {
 	const f = "features/rows.feature:"
 	want := map[string]string{
 		f + "5": "pass", f + "13": "pass", f + "14": "fail scenario", f + "15": "fail infrastructure",
-		f + "18": "skip", f + "21": "skip", f + "24": "skip", f + "28": "skip", f + "33": "fail scenario",
+		f + "18": "skip", f + "21": "unfinished", f + "24": "unfinished", f + "28": "unfinished", f + "33": "fail scenario", f + "37": "skip",
 	}
 	got, started := map[string]string{}, map[string]bool{}
-	for _, row := range runRows(t, rowsFeature) {
+	rows := runRows(t, rowsFeature)
+	require.Equal(t, behaviourfail.RowRun, rows[0].Status)
+	for _, row := range rows[1:] {
 		require.Equal(t, "behaviour", row.Suite)
 		require.Equal(t, 1, row.Attempt)
 		require.NotZero(t, row.At)

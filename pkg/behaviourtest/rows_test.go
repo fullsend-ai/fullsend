@@ -28,10 +28,13 @@ func TestObserveRows(t *testing.T) {
 		return string(data)
 	}
 	t.Setenv(artifactDirEnv, dir)
+	t.Setenv("GITHUB_RUN_ID", "7")
 	run("stale")
 	first := run("first")
 	require.NotContains(t, first, "stale", "an earlier run's rows must go")
 	require.Contains(t, first, `"attempt":1,"row":"first","status":"start"`)
+	require.Contains(t, first, `"status":"run"`)
+	require.Contains(t, first, `"run_id":"7"`)
 
 	t.Setenv(retryselect.EnvVar, "report.json")
 	both := run("second")

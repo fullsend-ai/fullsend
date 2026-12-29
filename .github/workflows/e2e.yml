@@ -174,7 +174,7 @@ jobs:
     outputs:
       # Read by e2e-ok-to-test.yml to complete the behaviour-live check run on the PR head.
       result: ${{ steps.result.outputs.result }}
-      # Read by behaviour-comparison; empty when this attempt uploaded nothing.
+      # Read by behaviour-comparison; empty when this job uploaded nothing.
       artifact: ${{ steps.artifacts.outputs.artifact-id }}
     env:
       ENVIRONMENT: ${{ github.event_name == 'push' && 'stage' || 'dev' }}
@@ -380,6 +380,8 @@ jobs:
     permissions:
       contents: read
       actions: read # to download the recording
+    outputs:
+      artifact: ${{ steps.artifact.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -399,6 +401,7 @@ jobs:
       - name: Write the plan
         env:
           BASE: ${{ github.event.merge_group.base_sha || github.event.before }}
+          ENVIRONMENT: ${{ github.event_name == 'push' && 'stage' || 'dev' }} # as in the live job
         run: |
           go run ./hack/behaviour-select -plan -base "$BASE" -recording "${RECORDING:-}" -o "$RUNNER_TEMP/plan.json" > "$RUNNER_TEMP/plan.md" ||
             { echo "::warning::No behaviour plan for this change"; exit 0; }
@@ -407,6 +410,7 @@ jobs:
 
       # One per attempt: a rerun must not replace the plan of an earlier one.
       - name: Upload the plan
+        id: artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: behaviour-plan-${{ github.run_attempt }}
@@ -418,7 +422,7 @@ jobs:
   behaviour-comparison:
     name: behaviour plan against the run (report only)
     needs: [behaviour, behaviour-plan]
-    if: "!cancelled() && needs.behaviour-plan.result == 'success' && needs.behaviour.result != 'skipped'"
+    if: "!cancelled() && needs.behaviour-plan.outputs.artifact != '' && needs.behaviour.result != 'skipped'"
     continue-on-error: true
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -434,13 +438,14 @@ jobs:
           go-version-file: go.mod
           cache: false
 
+      # Both by ID, from the jobs that made them: by name, a rerun could get
+      # another attempt's. A job that did not rerun still gives its old one, so
+      # the comparison also checks which run and attempt each file says it is of.
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: behaviour-plan-*
-          path: ${{ runner.temp }}/plans
+          artifact-ids: ${{ needs.behaviour-plan.outputs.artifact }}
+          path: ${{ runner.temp }}/plan
 
-      # By ID: by name, a rerun that uploaded nothing would get an earlier
-      # attempt's rows.
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: needs.behaviour.outputs.artifact != ''
         continue-on-error: true
@@ -453,11 +458,8 @@ jobs:
           RESULT: ${{ needs.behaviour.result }}
         run: |
           mkdir -p "$RUNNER_TEMP/run"
-          # A rerun of only the live job is compared with the plan of an earlier attempt.
-          plan=$(find "$RUNNER_TEMP/plans" -name plan.json | sort -V | tail -n 1)
-          [ -n "$plan" ] || { echo "::warning::No behaviour plan to compare"; exit 0; }
           find "$RUNNER_TEMP/run" -name observations.jsonl -exec cat {} + > "$RUNNER_TEMP/rows.jsonl"
-          go run ./hack/behaviour-select -compare "$plan" -rows "$RUNNER_TEMP/rows.jsonl" -result "$RESULT" -o "$RUNNER_TEMP/comparison.json" >> "$GITHUB_STEP_SUMMARY" ||
+          go run ./hack/behaviour-select -compare "$RUNNER_TEMP/plan/plan.json" -rows "$RUNNER_TEMP/rows.jsonl" -result "$RESULT" -o "$RUNNER_TEMP/comparison.json" >> "$GITHUB_STEP_SUMMARY" ||
             echo "::warning::Could not compare the behaviour plan with this run"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

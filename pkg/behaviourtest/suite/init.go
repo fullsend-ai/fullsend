@@ -54,7 +54,7 @@ func RowID(scenario *godog.Scenario) string {
 
 // rowOutcome is how a scenario ended. godog gives the After hook no error when
 // tags skip a scenario, which then has no World, or when one skips itself before
-// its last step.
+// its last step. Only the tags say in advance that a scenario will not run.
 func rowOutcome(w *world.World, err, afterErr error) (string, behaviourfail.Class) {
 	switch {
 	case w == nil:
@@ -62,7 +62,7 @@ func rowOutcome(w *world.World, err, afterErr error) (string, behaviourfail.Clas
 	case afterErr != nil, err != nil && !errors.Is(err, godog.ErrSkip):
 		return behaviourfail.RowFail, w.FailureClass
 	case err != nil || w.Unfinished:
-		return behaviourfail.RowSkip, ""
+		return behaviourfail.RowUnfinished, ""
 	}
 	return behaviourfail.RowPass, ""
 }

@@ -1219,15 +1219,25 @@ the rules, the features and the recording, and a digest of the whole. An
 outline's examples are rows of one scenario and stay together. The live job does
 not wait for the plan, and runs everything with or without it.
 
-Both suites write `observations.jsonl` next to `failure-class.json`: one line when a
-row starts and one when it ends, with `pass`, `fail` or `skip`, and `attempt` 2
-for the infra retry. A start without an end is a row the run did not finish. The
+Both suites write `observations.jsonl` next to `failure-class.json`: one line that
+says which run and attempt it is, one when a row starts and one when it ends, with
+`pass`, `fail`, `skip` when its tags took it out, or `unfinished` when one of its
+steps skipped the rest. `attempt` is 2 for the infra retry. A start without an end
+is a row the run did not finish. The
 `behaviour plan against the run (report only)` job compares the two. Its
 `behaviour-comparison-<attempt>` artifact lists the rows the plan would have left
 out and those of them that failed, in attempt 1 or in the retry. A run is scored
-only when attempt 1 ran every row once, the plan is older than the first result,
-and the rows explain the job's result. A run that is not scored is no evidence
-that the plan was right.
+only when all of this holds, and `not_scored` lists every reason why it is not:
+
+- The plan and the rows are of the same commit and the same attempt of one run.
+  After a rerun of the live job alone they are not.
+- The plan is older than the first result.
+- Attempt 1 ran every row once, apart from those its tags took out.
+- An infra retry, when there was one, finished every row that had failed.
+- The rows explain the job's result.
+
+A run that is not scored is no evidence that the plan was right. A failure it
+shows in a row the plan left out is still listed.
 
 ### Repo allocation via the shared slot driver
 

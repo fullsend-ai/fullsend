@@ -42,6 +42,7 @@ func TestPlan(t *testing.T) {
 	}
 	t.Setenv("GITHUB_RUN_ID", "7")
 	t.Setenv("GITHUB_EVENT_NAME", "merge_group")
+	t.Setenv("ENVIRONMENT", "dev")
 	out := filepath.Join(t.TempDir(), "plan.json")
 	write := func(attempt string) plan {
 		t.Helper()
@@ -69,7 +70,7 @@ func TestPlan(t *testing.T) {
 	if want := map[string]string{f + ":6": f + ":6", f + ":15": f + ":10", f + ":16": f + ":10"}; !maps.Equal(rows, want) || len(p.Rows) != 9 {
 		t.Errorf("rows %v of %d", rows, len(p.Rows))
 	}
-	if p.Run["run_id"] != "7" || p.Made == 0 || p.Recording == "" || p.Selector == "" || p.Rules == "" || p.Features == "" {
+	if p.Run["run_id"] != "7" || p.Run["environment"] != "dev" || p.Made == 0 || p.Recording == "" || p.Selector == "" || p.Rules == "" || p.Features == "" {
 		t.Errorf("incomplete: %+v", p)
 	}
 	if again := write("2"); again.Digest != p.Digest || again.Run["run_attempt"] != "2" {

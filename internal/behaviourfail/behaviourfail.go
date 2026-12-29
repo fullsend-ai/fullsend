@@ -19,6 +19,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
+	"strings"
 	"sync"
 	"time"
 )
@@ -129,32 +131,53 @@ type Recorder struct {
 }
 
 // Row is one line of a run's observations: a scenario row that started or
-// ended. A start without an end is a row the run did not finish.
+// ended. A start without an end is a row the run did not finish. The first line
+// of each attempt has no row and says which run it is.
 type Row struct {
 	Suite   string `json:"suite"`
 	Attempt int    `json:"attempt"` // 2 for the infra retry
 
 	// Row is the feature file and the line godog runs, which is the example's
 	// for an outline: "features/a.feature:12".
-	Row    string `json:"row"`
-	Status string `json:"status"`          // start, pass, fail or skip
+	Row    string `json:"row,omitempty"`
+	Status string `json:"status"`
 	Class  Class  `json:"class,omitempty"` // of a fail
 	At     int64  `json:"at"`              // Unix milliseconds
+
+	Run map[string]string `json:"run,omitempty"` // RunIdentity, of a RowRun
 }
 
 // Row statuses.
 const (
+	RowRun   = "run"
 	RowStart = "start"
 	RowPass  = "pass"
 	RowFail  = "fail"
-	RowSkip  = "skip"
+	RowSkip  = "skip" // by its tags, before its first step
+
+	// RowUnfinished did not fail, but a step of it skipped the rest.
+	RowUnfinished = "unfinished"
 )
 
-// ObserveRows makes RecordRow write to w. Call it before the suite starts.
+// RunIdentity says which run of a workflow this process is part of, so that two
+// files can be shown to be from the same one. It is empty outside Actions.
+func RunIdentity() map[string]string {
+	id := map[string]string{}
+	for _, name := range []string{"GITHUB_REPOSITORY", "GITHUB_WORKFLOW", "GITHUB_EVENT_NAME", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "GITHUB_SHA", "ENVIRONMENT"} {
+		if v := os.Getenv(name); v != "" {
+			id[strings.ToLower(strings.TrimPrefix(name, "GITHUB_"))] = v
+		}
+	}
+	return id
+}
+
+// ObserveRows makes RecordRow write to w, and writes the attempt's first line.
+// Call it before the suite starts.
 func (r *Recorder) ObserveRows(w io.Writer, suite string, attempt int) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.rows, r.template = w, Row{Suite: suite, Attempt: attempt}
+	r.write(Row{Status: RowRun, Run: RunIdentity()})
 }
 
 // RecordRow writes one line, at once: a run that is killed keeps what it wrote.
@@ -165,11 +188,14 @@ func (r *Recorder) RecordRow(row, status string, class Class) {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.write(Row{Row: row, Status: status, Class: class})
+}
+
+func (r *Recorder) write(line Row) {
 	if r.rows == nil {
 		return
 	}
-	line := r.template
-	line.Row, line.Status, line.Class, line.At = row, status, class, time.Now().UnixMilli()
+	line.Suite, line.Attempt, line.At = r.template.Suite, r.template.Attempt, time.Now().UnixMilli()
 	data, err := json.Marshal(line)
 	if err != nil {
 		return
