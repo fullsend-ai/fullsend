@@ -28,7 +28,7 @@ func registerReactionSteps(sc *godog.ScenarioContext) {
 // causes the runner to post emoji reactions on start and completion.
 func givenReactionsEnabled(w *world.World) error {
 	cfgPath := filepath.Join(".fullsend", "config.yaml")
-	cfgData, err := w.SCM.GetFileContent(context.Background(), w.Org, w.RepoName, cfgPath)
+	cfgData, err := readRepoFile(context.Background(), w, cfgPath)
 	if err != nil {
 		return fmt.Errorf("reading config: %w", err)
 	}
@@ -50,7 +50,7 @@ func givenReactionsEnabled(w *world.World) error {
 	if err != nil {
 		return err
 	}
-	if err := w.SCM.CommitFile(context.Background(), w.Org, w.RepoName, cfgPath, "behaviour: enable reaction notifications", merged); err != nil {
+	if err := commitRepoFile(context.Background(), w, cfgPath, "behaviour: enable reaction notifications", merged); err != nil {
 		return fmt.Errorf("updating config: %w", err)
 	}
 	return nil
@@ -63,7 +63,7 @@ func givenReactionsEnabled(w *world.World) error {
 // cut at the cleanup ceiling instead of holding the After hook.
 func DisableReactionNotifications(ctx context.Context, w *world.World) error {
 	cfgPath := filepath.Join(".fullsend", "config.yaml")
-	cfgData, err := w.SCM.GetFileContent(ctx, w.Org, w.RepoName, cfgPath)
+	cfgData, err := readRepoFile(ctx, w, cfgPath)
 	if err != nil {
 		return fmt.Errorf("reading config: %w", err)
 	}
@@ -136,7 +136,7 @@ func reactionsEnabledInConfig(ctx context.Context, w *world.World) (bool, error)
 		return false, nil
 	}
 	cfgPath := filepath.Join(".fullsend", "config.yaml")
-	cfgData, err := w.SCM.GetFileContent(ctx, w.Org, w.RepoName, cfgPath)
+	cfgData, err := readRepoFile(ctx, w, cfgPath)
 	if err != nil {
 		return false, fmt.Errorf("reading config: %w", err)
 	}

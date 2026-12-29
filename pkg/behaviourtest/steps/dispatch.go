@@ -83,7 +83,7 @@ func givenKillSwitchActive(w *world.World) error {
 		return fmt.Errorf("no repo configured; call 'Given the enrolled test repository' before kill-switch operations")
 	}
 	cfgPath := filepath.Join(".fullsend", "config.yaml")
-	cfgData, err := w.SCM.GetFileContent(context.Background(), w.Org, w.RepoName, cfgPath)
+	cfgData, err := readRepoFile(context.Background(), w, cfgPath)
 	if err != nil {
 		return fmt.Errorf("reading config: %w", err)
 	}
@@ -96,7 +96,7 @@ func givenKillSwitchActive(w *world.World) error {
 	if err != nil {
 		return err
 	}
-	if err := w.SCM.CommitFile(context.Background(), w.Org, w.RepoName, cfgPath, "behaviour: activate kill switch", merged); err != nil {
+	if err := commitRepoFile(context.Background(), w, cfgPath, "behaviour: activate kill switch", merged); err != nil {
 		return fmt.Errorf("updating config: %w", err)
 	}
 	w.KillSwitchActivated = true
@@ -113,7 +113,7 @@ func DeactivateKillSwitch(ctx context.Context, w *world.World) error {
 		return fmt.Errorf("no repo configured; call 'Given the enrolled test repository' before kill-switch operations")
 	}
 	cfgPath := filepath.Join(".fullsend", "config.yaml")
-	cfgData, err := w.SCM.GetFileContent(ctx, w.Org, w.RepoName, cfgPath)
+	cfgData, err := readRepoFile(ctx, w, cfgPath)
 	if err != nil {
 		return fmt.Errorf("reading config: %w", err)
 	}
@@ -145,7 +145,7 @@ func givenKillSwitchActiveViaConfigBase(w *world.World) error {
 		return fmt.Errorf("no repo configured; call 'Given the enrolled test repository' before kill-switch operations")
 	}
 	cfgPath := filepath.Join(".fullsend", "config.base.yaml")
-	cfgData, err := w.SCM.GetFileContent(context.Background(), w.Org, w.RepoName, cfgPath)
+	cfgData, err := readRepoFile(context.Background(), w, cfgPath)
 	if err != nil {
 		if !forge.IsNotFound(err) {
 			return fmt.Errorf("reading base config: %w", err)
@@ -161,7 +161,7 @@ func givenKillSwitchActiveViaConfigBase(w *world.World) error {
 	if err != nil {
 		return err
 	}
-	if err := w.SCM.CommitFile(context.Background(), w.Org, w.RepoName, cfgPath, "behaviour: activate kill switch via config.base.yaml", merged); err != nil {
+	if err := commitRepoFile(context.Background(), w, cfgPath, "behaviour: activate kill switch via config.base.yaml", merged); err != nil {
 		return fmt.Errorf("updating base config: %w", err)
 	}
 	w.KillSwitchBaseActivated = true
@@ -181,7 +181,7 @@ func DeactivateKillSwitchBase(ctx context.Context, w *world.World) error {
 		return fmt.Errorf("no repo configured; call 'Given the enrolled test repository' before kill-switch operations")
 	}
 	cfgPath := filepath.Join(".fullsend", "config.base.yaml")
-	cfgData, err := w.SCM.GetFileContent(ctx, w.Org, w.RepoName, cfgPath)
+	cfgData, err := readRepoFile(ctx, w, cfgPath)
 	if err != nil {
 		if !forge.IsNotFound(err) {
 			return fmt.Errorf("reading base config: %w", err)
@@ -229,7 +229,7 @@ func givenFullsendFile(w *world.World, rel, doc string) error {
 	if rel == "" || filepath.IsAbs(rel) || clean == "." || clean == ".." || strings.HasPrefix(clean, "../") {
 		return fmt.Errorf("fullsend file path %q must be relative and inside .fullsend", rel)
 	}
-	return w.SCM.CommitFile(context.Background(), w.Org, w.RepoName, ".fullsend/"+clean,
+	return commitRepoFile(context.Background(), w, ".fullsend/"+clean,
 		fmt.Sprintf("behaviour: add fullsend file %s", clean), []byte(doc+"\n"))
 }
 
@@ -263,7 +263,7 @@ func addLocalHarness(ctx context.Context, w *world.World, entry config.AgentEntr
 		return fmt.Errorf("snapshotting agents: %w", err)
 	}
 	cfgPath := path.Join(".fullsend", "config.yaml")
-	cfgData, err := w.SCM.GetFileContent(ctx, w.Org, w.RepoName, cfgPath)
+	cfgData, err := readRepoFile(ctx, w, cfgPath)
 	if err != nil {
 		return fmt.Errorf("reading config: %w", err)
 	}
@@ -292,6 +292,7 @@ func addLocalHarness(ctx context.Context, w *world.World, entry config.AgentEntr
 	if err := scm.CommitFiles(ctx, w.SCM, w.Org, w.RepoName, message, files); err != nil {
 		return fmt.Errorf("committing harness: %w", err)
 	}
+	rememberRepoFile(w, cfgPath, merged)
 	return nil
 }
 

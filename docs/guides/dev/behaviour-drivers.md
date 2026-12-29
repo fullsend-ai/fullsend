@@ -193,6 +193,8 @@ Steps must **not** import forge-specific packages (`internal/forge/github`, `int
 
 Steps use `w.Org` and `w.RepoName` (the allocated repo name) plus per-repo constants from the `install` package (`PerRepoTriageWorkflow`, `PerRepoAgentWorkflow`, `PerRepoAgentArtifact`) for workflow and artifact paths.
 
+A step that changes `.fullsend/config.yaml` or `.fullsend/config.base.yaml` reads and commits it with `readRepoFile` and `commitRepoFile` (`steps/repo_files.go`). Right after a commit, the forge can still serve the older file, and a change built on that would drop what an earlier step added. Once a scenario has committed the file, these helpers build on that version instead of reading it again. A step outside this package that commits one of these files itself must update or delete its entry in `World.CommittedFiles`.
+
 ## Testing drivers
 
 Prefer unit tests with `httptest` for REST helpers. Optional smoke scenarios against live backends use the behaviour suite's credentials (`GITHUB_TOKEN`, halfsend org pool).

@@ -431,7 +431,7 @@ func givenTrustedVaultSelection(w *world.World, name string, missing bool) error
 		p = s.Path
 	}
 	cfgPath := path.Join(".fullsend", "config.base.yaml")
-	data, err := w.SCM.GetFileContent(context.Background(), w.Org, w.RepoName, cfgPath)
+	data, err := readRepoFile(context.Background(), w, cfgPath)
 	if err != nil {
 		if !forge.IsNotFound(err) {
 			return fmt.Errorf("reading base config: %w", err)
@@ -442,7 +442,7 @@ func givenTrustedVaultSelection(w *world.World, name string, missing bool) error
 	if err != nil {
 		return fmt.Errorf("updating base config: %w", err)
 	}
-	if err := w.SCM.CommitFile(context.Background(), w.Org, w.RepoName, cfgPath,
+	if err := commitRepoFile(context.Background(), w, cfgPath,
 		fmt.Sprintf("behaviour: select Vault for %s in config.base.yaml", name), merged); err != nil {
 		return fmt.Errorf("committing base config: %w", err)
 	}
@@ -512,7 +512,7 @@ func givenUntrustedVaultOverridePR(ctx context.Context, w *world.World, name str
 	w.VaultOverrideValues[name] = value
 
 	cfgPath := path.Join(".fullsend", "config.yaml")
-	data, err := w.SCM.GetFileContent(context.Background(), w.Org, w.RepoName, cfgPath)
+	data, err := readRepoFile(context.Background(), w, cfgPath)
 	if err != nil {
 		return fmt.Errorf("reading config: %w", err)
 	}

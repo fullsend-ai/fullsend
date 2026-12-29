@@ -116,8 +116,7 @@ func givenOwnersAliasesFile(w *world.World, alias, actor string) error {
 
 func givenOwnersAuthEnabled(w *world.World) error {
 	cfgPath := filepath.Join(".fullsend", "config.yaml")
-	cfgData, err := w.SCM.GetFileContent(context.Background(),
-		w.Org, w.RepoName, cfgPath)
+	cfgData, err := readRepoFile(context.Background(), w, cfgPath)
 	if err != nil {
 		return fmt.Errorf("reading config: %w", err)
 	}
@@ -130,10 +129,7 @@ func givenOwnersAuthEnabled(w *world.World) error {
 	if err != nil {
 		return err
 	}
-	if err := w.SCM.CommitFile(context.Background(),
-		w.Org, w.RepoName,
-		cfgPath, "behaviour: enable OWNERS authorization",
-		merged); err != nil {
+	if err := commitRepoFile(context.Background(), w, cfgPath, "behaviour: enable OWNERS authorization", merged); err != nil {
 		return fmt.Errorf("updating config: %w", err)
 	}
 	w.OwnersAuthActivated = true
@@ -270,8 +266,7 @@ func waitForDispatchRun(w *world.World) (*forge.WorkflowRun, error) {
 // at the cleanup ceiling instead of holding the After hook.
 func disableOwnersAuth(ctx context.Context, w *world.World) error {
 	cfgPath := filepath.Join(".fullsend", "config.yaml")
-	cfgData, err := w.SCM.GetFileContent(ctx,
-		w.Org, w.RepoName, cfgPath)
+	cfgData, err := readRepoFile(ctx, w, cfgPath)
 	if err != nil {
 		return fmt.Errorf("reading config: %w", err)
 	}

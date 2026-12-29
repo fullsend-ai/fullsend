@@ -250,6 +250,13 @@ type World struct {
 	AgentsOverridden bool
 	AgentsOriginal   []config.AgentEntry
 
+	// CommittedFiles holds what this scenario last committed to config.yaml
+	// and config.base.yaml, by "owner/repo/path". Steps that change these
+	// files build on it instead of reading the repository again, because the
+	// forge can serve an older version right after a commit. A step that
+	// commits one of them on its own must update or delete the entry.
+	CommittedFiles map[string][]byte
+
 	// GatewayConfigOverridden records that this scenario committed an
 	// inference.gateway block into .fullsend/config.yaml;
 	// GatewayConfigOriginal holds the pre-scenario file bytes.

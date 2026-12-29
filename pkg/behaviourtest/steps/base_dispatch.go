@@ -140,7 +140,7 @@ func givenURLSourcedBaseHarness(w *world.World, name, doc string) error {
 	// LoadWithBase can fetch the base at dispatch time.
 	urlPrefix := fmt.Sprintf("https://raw.githubusercontent.com/%s/%s/", hostOwner, hostRepo)
 	cfgPath := path.Join(".fullsend", "config.yaml")
-	cfgData, err := w.SCM.GetFileContent(ctx, w.Org, w.RepoName, cfgPath)
+	cfgData, err := readRepoFile(ctx, w, cfgPath)
 	if err != nil {
 		return fmt.Errorf("reading config: %w", err)
 	}
@@ -156,7 +156,7 @@ func givenURLSourcedBaseHarness(w *world.World, name, doc string) error {
 		if err != nil {
 			return err
 		}
-		if err := w.SCM.CommitFile(ctx, w.Org, w.RepoName, cfgPath,
+		if err := commitRepoFile(ctx, w, cfgPath,
 			fmt.Sprintf("behaviour: add base harness %s URL to allowlist", name), merged); err != nil {
 			return fmt.Errorf("updating config: %w", err)
 		}
