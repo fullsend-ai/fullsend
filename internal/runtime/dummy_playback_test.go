@@ -1204,8 +1204,9 @@ func TestReadPlaybackComment(t *testing.T) {
 		require.NoError(t, os.WriteFile(filepath.Join(dir, playbackCommentFile), []byte("gh\n/repos/org/repo/issues/comments/42"), 0o644))
 		fc := forge.NewFakeClient()
 		fc.IssueComments = map[string][]forge.IssueComment{"org/repo/0": {{ID: 42, Body: "playback-current: 3"}}}
-		val, ref, ok := readPlaybackComment(context.Background(), dir, fc)
+		st, ref, ok := readPlaybackComment(context.Background(), dir, fc)
 		require.True(t, ok)
+		val := st.current
 		assert.Equal(t, 3, val)
 		assert.Equal(t, "org", ref.owner)
 		assert.Equal(t, "repo", ref.repo)
@@ -1218,8 +1219,9 @@ func TestReadPlaybackComment(t *testing.T) {
 		require.NoError(t, os.WriteFile(filepath.Join(dir, playbackCommentFile), []byte("glab\n/projects/org%2Frepo/issues/1/notes/99"), 0o644))
 		fc := forge.NewFakeClient()
 		fc.IssueComments = map[string][]forge.IssueComment{"org/repo/0": {{ID: 99, Body: "playback-current: 5"}}}
-		val, ref, ok := readPlaybackComment(context.Background(), dir, fc)
+		st, ref, ok := readPlaybackComment(context.Background(), dir, fc)
 		require.True(t, ok)
+		val := st.current
 		assert.Equal(t, 5, val)
 		assert.Equal(t, "org", ref.owner)
 		assert.Equal(t, "repo", ref.repo)
@@ -1238,8 +1240,9 @@ func TestReadPlaybackComment(t *testing.T) {
 		// parent is the other type (merge requests).
 		fc.Errors = map[string]error{"GetIssueComment": fmt.Errorf("must not be called when the parent is known")}
 		fc.IssueComments = map[string][]forge.IssueComment{"org/repo/0": {{ID: 55, Body: "playback-current: 6"}}}
-		val, ref, ok := readPlaybackComment(context.Background(), dir, fc)
+		st, ref, ok := readPlaybackComment(context.Background(), dir, fc)
 		require.True(t, ok)
+		val := st.current
 		assert.Equal(t, 6, val)
 		assert.Equal(t, 55, ref.commentID)
 		assert.Equal(t, "merge_requests", ref.noteableType)
@@ -1261,7 +1264,7 @@ func TestUpdatePlaybackComment(t *testing.T) {
 		fc := forge.NewFakeClient()
 		fc.IssueComments = map[string][]forge.IssueComment{"org/repo/0": {{ID: 42, Body: "playback-current: 1"}}}
 		ref := playbackCommentRef{owner: "org", repo: "repo", commentID: 42}
-		err := updatePlaybackComment(context.Background(), fc, ref, 4)
+		err := updatePlaybackComment(context.Background(), fc, ref, playbackState{current: 4})
 		require.NoError(t, err)
 		require.Len(t, fc.UpdatedComments, 1)
 		assert.Equal(t, "org", fc.UpdatedComments[0].Owner)
@@ -1275,7 +1278,7 @@ func TestUpdatePlaybackComment(t *testing.T) {
 		fc := forge.NewFakeClient()
 		fc.Errors = map[string]error{"UpdateIssueComment": fmt.Errorf("api call failed")}
 		ref := playbackCommentRef{owner: "org", repo: "repo", commentID: 42}
-		err := updatePlaybackComment(context.Background(), fc, ref, 4)
+		err := updatePlaybackComment(context.Background(), fc, ref, playbackState{current: 4})
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "updating playback comment")
 	})
@@ -1283,7 +1286,7 @@ func TestUpdatePlaybackComment(t *testing.T) {
 	t.Run("nil client", func(t *testing.T) {
 		t.Parallel()
 		ref := playbackCommentRef{owner: "org", repo: "repo", commentID: 42}
-		err := updatePlaybackComment(context.Background(), nil, ref, 4)
+		err := updatePlaybackComment(context.Background(), nil, ref, playbackState{current: 4})
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "updating playback comment")
 	})
@@ -1293,7 +1296,7 @@ func TestUpdatePlaybackComment(t *testing.T) {
 		fc := forge.NewFakeClient()
 		fc.IssueComments = map[string][]forge.IssueComment{"org/repo/0": {{ID: 99, Body: "playback-current: 1"}}}
 		ref := playbackCommentRef{owner: "org", repo: "repo", commentID: 99}
-		err := updatePlaybackComment(context.Background(), fc, ref, 7)
+		err := updatePlaybackComment(context.Background(), fc, ref, playbackState{current: 7})
 		require.NoError(t, err)
 		require.Len(t, fc.UpdatedComments, 1)
 		assert.Equal(t, 99, fc.UpdatedComments[0].CommentID)
@@ -1306,7 +1309,7 @@ func TestUpdatePlaybackComment(t *testing.T) {
 		fc.Errors = map[string]error{"UpdateIssueComment": fmt.Errorf("must not be called when the parent is known")}
 		fc.IssueComments = map[string][]forge.IssueComment{"org/repo/0": {{ID: 55, Body: "playback-current: 1"}}}
 		ref := playbackCommentRef{owner: "org", repo: "repo", commentID: 55, noteableType: "merge_requests", noteableIID: 12}
-		err := updatePlaybackComment(context.Background(), fc, ref, 8)
+		err := updatePlaybackComment(context.Background(), fc, ref, playbackState{current: 8})
 		require.NoError(t, err)
 		require.Len(t, fc.UpdateNoteOnParentCalls, 1)
 		assert.Equal(t, "org", fc.UpdateNoteOnParentCalls[0].Owner)
