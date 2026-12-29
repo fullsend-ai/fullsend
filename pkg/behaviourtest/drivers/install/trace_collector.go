@@ -84,6 +84,20 @@ const (
 	// tunnel for which the quick-tunnel service returned no tunnel ID.
 	quickTunnelNoIDReason = "setup: cloudflare quick tunnel service returned no tunnel id"
 
+	// quickTunnelUnresolvedReason is the behaviourfail reason of a quick
+	// tunnel whose public hostname did not resolve in time.
+	quickTunnelUnresolvedReason = "setup: cloudflare quick tunnel hostname did not resolve"
+
+	// quickTunnelZone is the DNS zone of every quick-tunnel hostname
+	// (quickTunnelHostRe). The hostname is checked against the zone's
+	// authoritative nameservers.
+	quickTunnelZone = "trycloudflare.com"
+
+	// quickTunnelLookupTimeout bounds one check of the quick-tunnel
+	// hostname, so a nameserver that does not answer cannot stall the
+	// wait past its timeout.
+	quickTunnelLookupTimeout = 15 * time.Second
+
 	// otelTracesEndpointVar and otelTracesHeadersSecret are the
 	// repository variable and secret the reusable workflows read
 	// (vars.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT,
@@ -189,6 +203,52 @@ func execCommandRunner(ctx context.Context, extraEnv []string, name string, args
 	return cmd.CombinedOutput()
 }
 
+// hostResolver returns the addresses host resolves to.
+type hostResolver func(ctx context.Context, host string) ([]string, error)
+
+// lookupQuickTunnelHost resolves a quick-tunnel hostname through the
+// authoritative nameservers of quickTunnelZone, so the answer is what a
+// resolver that has never seen the name (such as a tested workflow's
+// runner) gets. The CI worker's own caching resolver is bypassed: an
+// early "no such host" answer would stay in its cache for the zone's
+// negative TTL and hide the hostname once it is published.
+func lookupQuickTunnelHost(ctx context.Context, host string) ([]string, error) {
+	return lookupHostAtNameservers(ctx, net.DefaultResolver.LookupNS, "53", host)
+}
+
+// lookupHostAtNameservers looks host up at every nameserver of
+// quickTunnelZone (found with lookupNS, queried on port) and returns its
+// addresses only when every nameserver has them. Queries use DNS over
+// TCP, which authoritative servers must support (RFC 7766): each check
+// gets an answer or a connection error, without UDP retransmission
+// timeouts.
+func lookupHostAtNameservers(ctx context.Context, lookupNS func(context.Context, string) ([]*net.NS, error), port, host string) ([]string, error) {
+	nss, err := lookupNS(ctx, quickTunnelZone)
+	if err != nil {
+		return nil, fmt.Errorf("looking up the %s nameservers: %w", quickTunnelZone, err)
+	}
+	if len(nss) == 0 {
+		return nil, fmt.Errorf("no nameservers found for %s", quickTunnelZone)
+	}
+	var addrs []string
+	for _, ns := range nss {
+		server := net.JoinHostPort(strings.TrimSuffix(ns.Host, "."), port)
+		r := &net.Resolver{
+			PreferGo: true,
+			// A stream connection makes the resolver speak DNS over TCP.
+			Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				var d net.Dialer
+				return d.DialContext(ctx, "tcp", server)
+			},
+		}
+		// The trailing dot keeps the resolver from trying search domains.
+		if addrs, err = r.LookupHost(ctx, host+"."); err != nil {
+			return nil, fmt.Errorf("nameserver %s: %w", ns.Host, err)
+		}
+	}
+	return addrs, nil
+}
+
 // traceSink is the composed driver's view of the trace collector.
 type traceSink interface {
 	// ConfigureRepo points a freshly installed repository's workflows
@@ -207,6 +267,7 @@ type traceCollector struct {
 	run         commandRunner
 	httpClient  *http.Client
 	freePort    func() (int, error)
+	lookupHost  hostResolver
 	artifactDir string
 
 	readyTimeout time.Duration
@@ -255,6 +316,7 @@ func newTraceCollector(artifactDir string, logf func(string, ...any)) *traceColl
 		run:          execCommandRunner,
 		httpClient:   &http.Client{Timeout: 10 * time.Second},
 		freePort:     freeLocalPort,
+		lookupHost:   lookupQuickTunnelHost,
 		artifactDir:  artifactDir,
 		readyTimeout: 3 * time.Minute,
 		pollInterval: time.Second,
@@ -570,10 +632,49 @@ func quickTunnelServiceFailed(ctx context.Context, run commandRunner, tunnelName
 }
 
 // awaitTunnel waits until cloudflared has registered a connection and
-// reports its quick-tunnel hostname. Until a hostname is reported, it
-// also checks the tunnel output and fails at once with an
-// infrastructure error when the quick-tunnel service failed.
+// reports its quick-tunnel hostname, then until that hostname resolves
+// (awaitHostResolves). Until a hostname is reported, it also checks the
+// tunnel output and fails at once with an infrastructure error when the
+// quick-tunnel service failed.
 func (c *traceCollector) awaitTunnel(ctx context.Context, metricsURL string) (string, error) {
+	host, err := c.awaitTunnelReady(ctx, metricsURL)
+	if err != nil {
+		return host, err
+	}
+	if err := c.awaitHostResolves(ctx, host); err != nil {
+		return "", err
+	}
+	return host, nil
+}
+
+// awaitHostResolves waits until host resolves, so no repository is
+// pointed at a tunnel the tested workflows cannot reach. A registered
+// tunnel's hostname can take minutes to be published. The wait has its
+// own readyTimeout; when it runs out, the error names the host and is
+// marked as infrastructure, since the tunnel, not the code under test,
+// is at fault.
+func (c *traceCollector) awaitHostResolves(ctx context.Context, host string) error {
+	var lastErr error
+	what := "cloudflared quick tunnel host " + host + " to resolve"
+	err := c.poll(ctx, what, func() (bool, error) {
+		lctx, cancel := context.WithTimeout(ctx, quickTunnelLookupTimeout)
+		defer cancel()
+		addrs, err := c.lookupHost(lctx, host)
+		if err == nil && len(addrs) == 0 {
+			err = errors.New("no addresses")
+		}
+		lastErr = err
+		return err == nil, nil
+	})
+	if err == nil || ctx.Err() != nil {
+		return err
+	}
+	return behaviourfail.Mark(fmt.Errorf("%w (last lookup: %v)", err, lastErr), quickTunnelUnresolvedReason)
+}
+
+// awaitTunnelReady waits until cloudflared has registered a connection
+// and reports its quick-tunnel hostname.
+func (c *traceCollector) awaitTunnelReady(ctx context.Context, metricsURL string) (string, error) {
 	var host string
 	err := c.poll(ctx, "cloudflared quick tunnel", func() (bool, error) {
 		if host == "" {

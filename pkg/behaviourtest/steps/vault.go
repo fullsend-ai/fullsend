@@ -587,7 +587,8 @@ func thenTraceCollectorReceived(ctx context.Context, w *world.World, agent strin
 		}
 		if time.Now().After(deadline) {
 			return fmt.Errorf("the trace collector received no trace from harness %q in %s/%s within %s of the run completing; "+
-				"check the run log for the Vault resolution line and the OpenBao audit log (BEHAVIOUR_ARTIFACT_DIR/openbao) for its traceparent",
+				"check the run log for \"traces export\" errors (the collector is reached through a Cloudflare quick tunnel), "+
+				"the Vault resolution line and the OpenBao audit log (BEHAVIOUR_ARTIFACT_DIR/openbao) for its traceparent",
 				agent, w.Org, w.RepoName, vaultTraceWait)
 		}
 		select {
