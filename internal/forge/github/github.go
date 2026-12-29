@@ -450,11 +450,12 @@ func IsRateLimitError(err error) bool {
 	return false
 }
 
-// graphQLServerErrorPrefix starts the message GitHub sends, with an
+// GraphQLServerErrorPrefix starts the message GitHub sends, with an
 // empty type, when a GraphQL query fails on its side ("Something went
 // wrong while executing your query on <time>. Please include `<id>`
-// when reporting this issue.").
-const graphQLServerErrorPrefix = "Something went wrong while executing your query"
+// when reporting this issue."). The behaviour harness matches it in
+// `fullsend github setup` output, like RetryGiveUpPrefix below.
+const GraphQLServerErrorPrefix = "Something went wrong while executing your query"
 
 // IsServerError reports whether err itself is a GitHub server error: an
 // *APIError with status 500–504 and no context cause (the condition
@@ -467,7 +468,7 @@ func IsServerError(err error) bool {
 	case *APIError:
 		return e != nil && e.cause == nil && e.StatusCode >= 500 && e.StatusCode <= 504
 	case *graphQLError:
-		return e != nil && e.Type == "" && strings.HasPrefix(strings.TrimSpace(e.Message), graphQLServerErrorPrefix)
+		return e != nil && e.Type == "" && strings.HasPrefix(strings.TrimSpace(e.Message), GraphQLServerErrorPrefix)
 	}
 	return false
 }

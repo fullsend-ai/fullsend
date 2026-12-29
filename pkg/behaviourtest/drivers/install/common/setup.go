@@ -153,11 +153,18 @@ func RunGitHubSetupWithOpts(
 //     git/refs during setup. This is the subprocess counterpart of
 //     gh.IsServerError's REST rule. The pattern is built from the
 //     client's gh.RetryGiveUpPrefix and gh.ServerErrorNotRetriedPrefix,
-//     so rewording those messages cannot silently stop the match. A
-//     GraphQL server error ("Something went wrong while executing your
-//     query", from createCommitOnBranch) is deliberately not matched:
-//     only the REST 5xx and the CANCEL reset were observed (#9497), so
-//     it stays scenario.
+//     so rewording those messages cannot silently stop the match.
+//   - "setup: github graphql server error" — GitHub failed a GraphQL
+//     request on its side: an error with no type whose message starts
+//     with gh.GraphQLServerErrorPrefix, the subprocess counterpart of
+//     gh.IsServerError's GraphQL rule. Observed: on create commit on
+//     branch, in two repos within seconds of the suite's own calls
+//     failing the same way. A typed GraphQL error stays scenario.
+//   - "setup: github timeout" — the forge client gave up on a request
+//     GitHub never answered: every attempt ended in "Client.Timeout
+//     exceeded while awaiting headers". Observed: on create blob for the
+//     vendored binary. A request that always times out, such as an
+//     upload grown too large, fails the infrastructure retry too.
 //   - "setup: github stream reset" — GitHub reset the HTTP/2 stream with
 //     CANCEL while the client read a response, rendered by the Go HTTP/2
 //     transport as "stream error: stream ID N; CANCEL; received from
@@ -166,14 +173,16 @@ func RunGitHubSetupWithOpts(
 //     been observed here and stay scenario.
 //   - "setup: github not found on fresh repo" — GitHub answered 404 on
 //     the just-created repo, which the suite had already confirmed
-//     visible, while setup wrote git data or read the Actions secrets
-//     public key. The line must end in the client's "github api: 404
-//     Not Found" directly after one of the step prefixes the forge
-//     client prints for those calls: "create blob for <path>: " (with
-//     or without the inner "create blob: "), "create tree: ",
-//     "create commit: ", "update ref: " or "get public key: ".
+//     visible, while setup wrote git data or an Actions variable, or
+//     read the Actions secrets public key. The line must end in the
+//     client's "github api: 404 Not Found" directly after one of the
+//     step prefixes the forge client prints for those calls: "create
+//     blob for <path>: " (with or without the inner "create blob: "),
+//     "create tree: ", "create commit: ", "update ref: ", "get public
+//     key: " or "create variable <name>: ".
 //     Observed: 404s on create blob, create commit and get public key
-//     in four orgs at once (#10324). A 404 that persists, such as an
+//     in four orgs at once (#10324), and later on update ref and create
+//     variable in three orgs at once. A 404 that persists, such as an
 //     App not installed on the repo, fails the infrastructure retry
 //     too, so it is still reported, labelled infrastructure.
 //
@@ -193,12 +202,21 @@ var githubSetupTransientSignatures = []struct {
 		reason: "setup: github server error",
 	},
 	{
+		re:     regexp.MustCompile(`\bgithub graphql: : ` + regexp.QuoteMeta(gh.GraphQLServerErrorPrefix)),
+		reason: "setup: github graphql server error",
+	},
+	{
+		re: regexp.MustCompile(`\bhttp [A-Z]+ /.*` +
+			regexp.QuoteMeta(`(Client.Timeout exceeded while awaiting headers)`) + ` \(after \d+ attempts\)$`),
+		reason: "setup: github timeout",
+	},
+	{
 		re:     regexp.MustCompile(`\bstream error: stream ID \d+; CANCEL; received from peer\b`),
 		reason: "setup: github stream reset",
 	},
 	{
 		re: regexp.MustCompile(`(?:^|: )(?:create blob for [^:]+: (?:create blob: )?|` +
-			`create tree: |create commit: |update ref: |get public key: )` +
+			`create tree: |create commit: |update ref: |get public key: |create variable \w+: )` +
 			`github api: 404 Not Found$`),
 		reason: "setup: github not found on fresh repo",
 	},
