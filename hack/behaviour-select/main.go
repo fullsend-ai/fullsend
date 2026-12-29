@@ -38,6 +38,10 @@ const (
 // scenario tests.
 var suiteUses = regexp.MustCompile(`^(` + suiteCode + `|internal/(config|forge|security)/)`)
 
+// suiteOnly is the code the suite links and fullsend does not.
+// ponytail: a list by hand; the recording could name each file's programs.
+var suiteOnly = regexp.MustCompile(`^(` + suiteDir + `|` + suiteCode + `|internal/(behaviourfail|e2etest)/)`)
+
 // Code that at least this share of the recorded scenarios runs is shared:
 // setup, dispatch and the like. A change to it selects every scenario.
 const sharedNum, sharedDen = 3, 4
@@ -289,7 +293,8 @@ func (rec recording) lookUp(repo, base, head, file string) ([]use, bool, error) 
 
 // changesPackages says whether a change to a file adds a package to the
 // recorded programs or takes one away. A package can change a program just by
-// being in it, when it is initialized, whichever scenario runs the file.
+// being in it, when it is initialized, whichever scenario runs the file. What
+// the suite imports does not count: it says nothing about fullsend.
 func (rec recording) changesPackages(repo, base, head, file, before, after string) (bool, error) {
 	old, err := parseSource(before)
 	if err != nil {
@@ -315,8 +320,9 @@ func (rec recording) changesPackages(repo, base, head, file, before, after strin
 				return false, err
 			}
 			if !slices.ContainsFunc(strings.Fields(files), func(f string) bool {
-				_, compiled := rec.Files[strings.TrimPrefix(f, side.ref+":")]
-				return compiled
+				name := strings.TrimPrefix(f, side.ref+":")
+				_, compiled := rec.Files[name]
+				return compiled && !suiteOnly.MatchString(name)
 			}) {
 				return true, nil
 			}

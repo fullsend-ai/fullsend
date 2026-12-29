@@ -94,6 +94,7 @@ func newRepo(t *testing.T) (testRepo, recording) {
 		"internal/app/late.go":             "package app\n",
 		"internal/part/part.go":            partGo,
 		"internal/idle/idle.go":            partGo,
+		suiteCode + "run.go":               "package behaviourtest\n\nimport \"os/user\"\n",
 		// What the recorded programs link besides app.go's own imports.
 		"internal/app/own.go": "package app\n\nimport (\n\t\"fmt\"\n\t\"os\"\n\t\"example.org/fmt\"\n\t_ \"example.org/fmt.v2\"\n\t\"" + modulePrefix + "internal/app\"\n)\n",
 	}
@@ -117,6 +118,7 @@ func newRepo(t *testing.T) (testRepo, recording) {
 			modulePrefix + "internal/app/app.go:16.14,18.2 1 0\n" +
 			modulePrefix + "internal/part/part.go:5.10,5.12 1 " + part + "\n" +
 			modulePrefix + "internal/idle/idle.go:5.10,5.12 1 0\n" +
+			modulePrefix + suiteCode + "run.go:3.1,3.9 1 1\n" +
 			modulePrefix + "internal/app/own.go:" + strconv.Itoa(i+1) + ".1," + strconv.Itoa(i+1) + ".9 1 1\n"
 		for name, text := range map[string]string{"scenario": "features/" + n + ".feature:2\n", "profile.txt": profile} {
 			if err := os.WriteFile(filepath.Join(dir, name), []byte(text), 0o644); err != nil {
@@ -175,6 +177,9 @@ func TestSelectScenarios(t *testing.T) {
 		{name: "a library new to the binary", change: edit(`import "fmt"`, "import \"fmt\"\nimport \"net/http/pprof\""), wantAll: "no answer for internal/app/app.go"},
 		{name: "a library only code outside the binary imports", since: map[string]string{"internal/other/other.go": "package other\n\nimport \"net/http/pprof\"\n"},
 			change: edit(`import "fmt"`, "import \"fmt\"\nimport _ \"net/http/pprof\""), wantAll: "no answer for internal/app/app.go"},
+		{name: "a library only the suite imports", change: edit(`import "fmt"`, "import \"fmt\"\nimport _ \"os/user\""), wantAll: "no answer for internal/app/app.go"},
+		{name: "the last import of a library outside the suite", since: edit(`import "fmt"`, "import \"fmt\"\nimport _ \"os/user\""),
+			change: map[string]string{"internal/app/app.go": appGo}, wantAll: "no answer for internal/app/app.go"},
 		{name: "the last import of a library", since: edit(`import "fmt"`, "import \"fmt\"\nimport \"net/http/pprof\""),
 			change: map[string]string{"internal/app/app.go": appGo}, wantAll: "no answer for internal/app/app.go"},
 		{name: "lines moved since the recording", since: edit("// limit", "// More.\n// Lines.\n// limit"),
