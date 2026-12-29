@@ -127,7 +127,8 @@ fullsend
 │   │   ├── --runtime <claude|pi|codex|opencode> # Runtime for this agent
 │   │   ├── --model <alias|id|provider/id>   #   Model for this agent
 │   │   └── --effort <level>                 #   Effort level for this agent
-│   ├── update       <name> [sha]             # Re-pin URL agent or local harness base
+│   ├── update       <name> [sha-or-ref]      # Re-pin URL agent or local harness base
+│   │   └── --all                            #   Update every agent that has something to pin (no name)
 │   └── remove       <name>                   # Unregister agent from config
 ├── lint             [agent-name]              # Lint config.yaml and harness definitions
 │   ├── --fullsend-dir <path>                #   .fullsend configuration directory (default: .fullsend)
