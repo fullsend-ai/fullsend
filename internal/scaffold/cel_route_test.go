@@ -443,6 +443,24 @@ func TestTriggerModeOptInAndFallback(t *testing.T) {
 	}
 }
 
+// Keep the shell side of TestTriggerModeManualCommandCarriageReturn in
+// internal/cli in sync with the workflow that chooses the candidate stage.
+func TestTriggerModeCommandCarriageReturn(t *testing.T) {
+	requireBash4(t)
+	for _, agent := range []string{"review", "code", "fix"} {
+		t.Run(agent, func(t *testing.T) {
+			env := map[string]string{
+				"EVENT_NAME": "issue_comment", "EVENT_ACTION": "created",
+				"COMMENT_BODY":      "/fs-\r" + agent + "! please\r\nsecond line",
+				"COMMENT_USER_TYPE": "User", "COMMENT_USER_LOGIN": "writer",
+				"ISSUE_IS_PR": strconv.FormatBool(agent != "code"), "GITHUB_REPOSITORY": "acme/widgets",
+			}
+			got := runRouteStep(t, "Determine stage", env, map[string]string{"bin/gh": "#!/bin/sh\necho write\n"})
+			require.Equal(t, agent, got.outputs["stage"])
+		})
+	}
+}
+
 func TestTriggerModeFinalize(t *testing.T) {
 	for _, tc := range []struct {
 		name, gate, config, route, decision, want string

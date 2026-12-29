@@ -332,7 +332,10 @@ func mapIssueCommentEvent(ctx context.Context, opts GHAEventOptions, ev *normeve
 		return nil, fmt.Errorf("issue_comment missing comment")
 	}
 	body := stringField(comment, "body")
-	cmd, instr := extractCommentCommand(body)
+	// GitHub's Bash router removes every CR before reading the command.
+	// Match it here so a manual request cannot fall through to human mode.
+	// Keep the original body for CEL and the shared Forgejo parser unchanged.
+	cmd, instr := extractCommentCommand(strings.ReplaceAll(body, "\r", ""))
 	switch action {
 	case "created":
 		ev.Transition.Kind = normevent.TransitionCommentAdded
