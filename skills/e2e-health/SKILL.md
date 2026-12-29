@@ -136,6 +136,6 @@ bash skills/e2e-health/scripts/scan-ratelimit-evidence_test.sh
 The paired test drives the scanner's analysis layer from hermetic fixture
 logs — marker detection (including the near-misses that must not match),
 retry masking, window bounding, and the two-level verdict — with no
-network and no `gh` calls. It is also registered in the Makefile
-`script-test` target. Run it whenever the scanner or its marker contract
+network and no `gh` calls. `make script-test` runs it too
+(`hack/script-test.mk`). Run it whenever the scanner or its marker contract
 changes.

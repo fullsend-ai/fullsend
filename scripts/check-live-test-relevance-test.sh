@@ -44,7 +44,7 @@ for filter in "${filters[@]}"; do
     fi
   done
 
-  for path in docs/README.md action.yml.bak internal/fetch/fetch.go.md \
+  for path in docs/README.md action.yml.bak internal/fetch/fetch.go.md hack/script-test.mk \
     internal/sentencetoken/english.json.bak; do
     if printf '%s\n' "$path" | grep -qE "$filter"; then
       printf 'Unexpected live-test relevance for %s\n' "$path" >&2
