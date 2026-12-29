@@ -2,6 +2,7 @@ package steps
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -438,17 +439,20 @@ func TestWhenBotActs_Failures(t *testing.T) {
 }
 
 // TestBotActorAuthorizationFeature_RowsMatchSteps expands every Examples
-// row of the bot actor feature and checks that each of its steps matches a
+// row of the bot actor features and checks that each of its steps matches a
 // step pattern the suite registers, so a typo in the table fails here
 // rather than after a lease.
 func TestBotActorAuthorizationFeature_RowsMatchSteps(t *testing.T) {
 	t.Parallel()
 
-	f, err := os.Open(filepath.Join("..", "..", "..", "e2e", "behaviour", "features", "platform", "bot-actor-authorization.feature"))
-	require.NoError(t, err)
-	defer f.Close()
+	var text []byte
+	for _, name := range []string{"bot-actor-authorization", "bot-actor-no-role", "bot-actor-reviews"} {
+		data, err := os.ReadFile(filepath.Join("..", "..", "..", "e2e", "behaviour", "features", "platform", name+".feature"))
+		require.NoError(t, err)
+		text = append(text, data...)
+	}
 
-	// scenario is one Scenario or Scenario Outline of the feature. A plain
+	// scenario is one Scenario or Scenario Outline of the features. A plain
 	// scenario has no header or rows and is expanded once as written.
 	type scenario struct {
 		name   string
@@ -458,10 +462,12 @@ func TestBotActorAuthorizationFeature_RowsMatchSteps(t *testing.T) {
 	}
 	var scenarios []*scenario
 	var current *scenario
-	scanner := bufio.NewScanner(f)
+	scanner := bufio.NewScanner(bytes.NewReader(text))
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
 		switch {
+		case strings.HasPrefix(line, "Background:"):
+			current = nil // of the next file
 		case strings.HasPrefix(line, "Scenario Outline:"), strings.HasPrefix(line, "Scenario:"):
 			current = &scenario{name: line}
 			scenarios = append(scenarios, current)

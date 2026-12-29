@@ -125,10 +125,10 @@ Work-item tracking: issues, slash commands, labels and status notifications.
 | [&lt;actor&gt; comments "/fs-do" and labels the issue](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/platform/actor-authorization.feature#L55) | ✅ | ❌ | ❌ |  |
 | [outsider comments "/fs-do" on the issue](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/platform/actor-authorization.feature#L71) | ✅ | ❌ | ❌ |  |
 | [outsider opens a pull request from a fork](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/platform/actor-authorization.feature#L82) | ✅ | ⏭ | ❌ |  |
-| [registered &lt;actor&gt; posts "/fs-do" and labels the issue "do-it"](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/platform/bot-actor-authorization.feature#L92) | ✅ | ⏭ | ❌ |  |
-| [&lt;actor&gt; posts "/fs-do" and labels the issue "do-it" without a bot role](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/platform/bot-actor-authorization.feature#L115) | ✅ | ⏭ | ❌ |  |
-| [registered &lt;actor&gt; submits a review comment on a pull request](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/platform/bot-actor-authorization.feature#L141) | ✅ | ⏭ | ❌ |  |
-| [unregistered e2e bot submits a review comment on a pull request](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/platform/bot-actor-authorization.feature#L163) | ✅ | ⏭ | ❌ |  |
+| [registered &lt;actor&gt; posts "/fs-do" and labels the issue "do-it"](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/platform/bot-actor-authorization.feature#L85) | ✅ | ⏭ | ❌ |  |
+| [&lt;actor&gt; posts "/fs-do" and labels the issue "do-it" without a bot role](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/platform/bot-actor-no-role.feature#L79) | ✅ | ⏭ | ❌ |  |
+| [registered &lt;actor&gt; submits a review comment on a pull request](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/platform/bot-actor-reviews.feature#L82) | ✅ | ⏭ | ❌ |  |
+| [unregistered e2e bot submits a review comment on a pull request](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/platform/bot-actor-reviews.feature#L104) | ✅ | ⏭ | ❌ |  |
 | [bot-role lookup for &lt;identity&gt;](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/platform/bot-role-lookup.feature#L28) | ✅ | ⏭ | ❌ |  |
 | [&lt;role&gt; at &lt;level&gt; for &lt;repos&gt; through the &lt;workflow host&gt; workflow host](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/platform/mint-scope.feature#L33) | ✅ | ⏭ | ❌ |  |
 | [The write actor gets mint status through the CLI](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/platform/mint-status.feature#L25) | ✅ | ⏭ | ❌ |  |
@@ -187,12 +187,12 @@ Work-item tracking: issues, slash commands, labels and status notifications.
 | [fullsend poll refuses a target repo whose path contains ..](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/jira-poll-dispatch.feature#L70) | — | — | ✅ |  |
 | [A trigger keyed on a label past the transport bound does not fire](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/jira-transport-bounds.feature#L35) | — | — | ✅ |  |
 | [A comment on a Jira issue starts no agent, even when a trigger matches it](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/jira-transport-bounds.feature#L49) | — | — | ✅ |  |
-| [Triage dispatches via OWNERS approver path when enabled](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/owners-auth.feature#L19) | ✅ | ❌ | ❌ |  |
-| [OWNERS alias resolves to grant access](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/owners-auth.feature#L31) | ✅ | ❌ | ❌ |  |
-| [OWNERS reviewer can triage](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/owners-auth.feature#L44) | ✅ | ❌ | ❌ |  |
-| [OWNERS reviewer is denied write-level access](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/owners-auth.feature#L56) | ✅ | ❌ | ❌ |  |
-| [Unlisted collaborator falls through to API authorization](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/owners-auth.feature#L63) | ✅ | ❌ | ❌ |  |
-| [OWNERS approver is not authorized when not opted in](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/owners-auth.feature#L74) | ✅ | ❌ | ❌ |  |
+| [OWNERS reviewer is denied write-level access](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/owners-auth-limits.feature#L15) | ✅ | ❌ | ❌ |  |
+| [Unlisted collaborator falls through to API authorization](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/owners-auth-limits.feature#L22) | ✅ | ❌ | ❌ |  |
+| [OWNERS approver is not authorized when not opted in](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/owners-auth-limits.feature#L33) | ✅ | ❌ | ❌ |  |
+| [Triage dispatches via OWNERS approver path when enabled](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/owners-auth.feature#L16) | ✅ | ❌ | ❌ |  |
+| [OWNERS alias resolves to grant access](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/owners-auth.feature#L28) | ✅ | ❌ | ❌ |  |
+| [OWNERS reviewer can triage](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/owners-auth.feature#L41) | ✅ | ❌ | ❌ |  |
 | [Triage with reactions enabled posts completion reaction](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/reaction-notifications.feature#L11) | ✅ | ❌ | ❌ |  |
 | [an on-demand triage trigger skips the ready-for-triage label and keeps /fs-triage](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/triage-prioritize-cel-route.feature#L14) | ✅ | ❌ | ❌ |  |
 | [a prioritize trigger that never matches turns /fs-prioritize off](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/triage-prioritize-cel-route.feature#L37) | ✅ | ❌ | ❌ |  |
