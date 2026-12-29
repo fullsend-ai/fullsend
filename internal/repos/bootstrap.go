@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/fullsend-ai/fullsend/internal/forge"
+	"github.com/fullsend-ai/fullsend/internal/preset"
 	"github.com/fullsend-ai/fullsend/internal/scaffold"
 )
 
@@ -81,8 +82,16 @@ func (b *GitHubBootstrap) Files() []scaffold.InstallFile {
 // canonical fullsend-ai/fullsend repository, which the caller references.
 // client must read that repository; the caller is rendered only when every
 // reusable workflow it calls exists at the pinned commit. Nothing is
-// written.
+// written. A declared config_base preset must be an https:// URL: the
+// proposed files carry only the manifest and caller, so a local path would
+// not resolve in the fresh repository.
 func PrepareGitHubBootstrap(ctx context.Context, client forge.Client, in GitHubBootstrapInput) (*GitHubBootstrap, error) {
+	return prepareGitHubBootstrap(ctx, client, in, newPresetCache().Load)
+}
+
+// prepareGitHubBootstrap is PrepareGitHubBootstrap with the preset loader
+// injected so tests need no network.
+func prepareGitHubBootstrap(ctx context.Context, client forge.Client, in GitHubBootstrapInput, loadPreset func(ctx context.Context, source, hash string) ([]byte, error)) (*GitHubBootstrap, error) {
 	data, m, err := loadBootstrapManifest(ctx, in)
 	if err != nil {
 		return nil, err
@@ -99,7 +108,14 @@ func PrepareGitHubBootstrap(ctx context.Context, client forge.Client, in GitHubB
 	// and validate it before the inference check, as convergence and status
 	// do.
 	if cfg.Config != "" {
-		base, err := newPresetCache().Load(ctx, cfg.Config, cfg.ConfigHash)
+		// The bootstrap PR proposes only the manifest and caller, so a
+		// local preset (relative or absolute) would validate here but be
+		// missing from, or name a path on the initiating machine in, the
+		// fresh repository.
+		if !preset.IsRemote(cfg.Config) {
+			return nil, fmt.Errorf("bootstrap requires config_base for %s/%s to be an https:// URL, got the local path %q, which the proposed files do not include", owner, repo, cfg.Config)
+		}
+		base, err := loadPreset(ctx, cfg.Config, cfg.ConfigHash)
 		if err != nil {
 			return nil, fmt.Errorf("loading config preset for %s/%s: %w", owner, repo, err)
 		}

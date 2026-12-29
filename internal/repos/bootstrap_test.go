@@ -143,19 +143,22 @@ github:
 }
 
 func TestPrepareGitHubBootstrapGatewayFromPreset(t *testing.T) {
-	// A local config_base preset must live beside the manifest, so each case
-	// writes both into one directory and names the preset relative to it.
+	// The preset is an https:// URL, served here by a stub loader so the
+	// cases need no network. An empty preset stands for one that fails to
+	// load.
+	const presetURL = "https://example.com/preset.yaml"
 	prepare := func(t *testing.T, preset, extraDefaults string) error {
 		t.Helper()
-		dir := t.TempDir()
-		if preset != "" {
-			require.NoError(t, os.WriteFile(filepath.Join(dir, "preset.yaml"), []byte(preset), 0o600))
-		}
-		manifest := "version: 1\ndefaults:\n  config_base:\n    source: preset.yaml\n" + extraDefaults +
+		manifest := "version: 1\ndefaults:\n  config_base:\n    source: " + presetURL + "\n" + extraDefaults +
 			"github:\n  fullsend_ref: " + bootstrapCommit + "\n  repos:\n    - name: acme/api\n"
-		path := filepath.Join(dir, "repos.yaml")
-		require.NoError(t, os.WriteFile(path, []byte(manifest), 0o600))
-		_, err := PrepareGitHubBootstrap(context.Background(), completeBootstrapClient(), GitHubBootstrapInput{ManifestPath: path})
+		path := writeBootstrapManifest(t, manifest)
+		load := func(_ context.Context, source, _ string) ([]byte, error) {
+			if source != presetURL || preset == "" {
+				return nil, errors.New("preset unavailable")
+			}
+			return []byte(preset), nil
+		}
+		_, err := prepareGitHubBootstrap(context.Background(), completeBootstrapClient(), GitHubBootstrapInput{ManifestPath: path}, load)
 		return err
 	}
 
@@ -213,6 +216,7 @@ func TestPrepareGitHubBootstrapRejectsInputs(t *testing.T) {
 		{"tag fullsend_ref", GitHubBootstrapInput{ManifestPath: manifest(strings.Replace(valid, bootstrapCommit, "v1.2.3", 1))}, "full lowercase commit SHA"},
 		{"unset fullsend_ref", GitHubBootstrapInput{ManifestPath: manifest(strings.Replace(valid, "  fullsend_ref: "+bootstrapCommit+"\n", "", 1))}, "full lowercase commit SHA"},
 		{"different commit", GitHubBootstrapInput{ManifestPath: manifest(valid), FullsendRef: strings.Repeat("a", 40)}, "not the requested"},
+		{"relative local preset", GitHubBootstrapInput{ManifestPath: manifest(strings.Replace(valid, "defaults:\n", "defaults:\n  config_base:\n    source: preset.yaml\n", 1))}, "config_base for acme/api to be an https:// URL"},
 		{"fork workflows", GitHubBootstrapInput{ManifestPath: manifest(strings.Replace(valid, "  repos:\n", "  fullsend_repo: acme/fullsend\n  repos:\n", 1))}, "resolves fullsend_repo"},
 	}
 	for _, tt := range tests {
