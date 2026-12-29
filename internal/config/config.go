@@ -105,9 +105,8 @@ func (m TriggerModes) Set() bool {
 	return m.Manual != nil || m.Human != nil || m.Bot != nil
 }
 
-// UnmarshalYAML rejects unknown keys so a typo such as `humans: false` fails
-// config validation instead of silently leaving the mode on (fail open). An
-// omitted key stays nil and keeps inheriting.
+// UnmarshalYAML rejects unknown and repeated keys. Track presence separately
+// from the decoded value since null, like an omitted key, inherits.
 func (m *TriggerModes) UnmarshalYAML(value *yaml.Node) error {
 	if value.Kind == yaml.AliasNode && value.Alias != nil {
 		value = value.Alias
@@ -119,8 +118,13 @@ func (m *TriggerModes) UnmarshalYAML(value *yaml.Node) error {
 		return fmt.Errorf("trigger_modes must be a mapping of manual, human and bot booleans, got %v", value.Kind)
 	}
 	var out TriggerModes
+	seen := make(map[string]bool, 3)
 	for i := 0; i+1 < len(value.Content); i += 2 {
 		key := value.Content[i].Value
+		if seen[key] {
+			return fmt.Errorf("trigger_modes: duplicate key %q", key)
+		}
+		seen[key] = true
 		var target **bool
 		switch key {
 		case "manual":

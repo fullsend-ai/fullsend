@@ -340,13 +340,15 @@ effort, sub-agent models, the trigger, harness settings and entity bindings.
   check the expression before you merge the change.
 - **`trigger_modes`** — Turns existing routes on or off without writing a
   CEL expression ([ADR 0110](../ADRs/0110-per-agent-trigger-modes.md)).
-  `manual`, `human` and `bot` each inherit independently. An omitted field
-  stays on, and an omitted block leaves all three on. On GitHub, dispatch
+  `manual`, `human` and `bot` each inherit independently. Each switch defaults
+  to on when no layer sets it. Unknown and duplicate keys are errors.
+  On GitHub, dispatch
   checks the modes for built-in jobs and for custom harnesses. GitLab,
   Forgejo and Jira keep their existing routers. A command that asks that
   agent to run counts only as `manual`. `/fs-fix-stop`, a direct
   `fullsend run`, and a scheduled evaluation with no event stay outside
-  these switches. A mode block alone makes a valid override-only entry.
+  these switches. A block that sets at least one switch makes a valid
+  override-only entry.
   See [Turning routes on or off](../guides/user/customizing-agents.md#turning-routes-on-or-off).
 - **`harness`** — A partial harness composed on the agent's harness as a
   child layer, as if it named that harness in `base:`, with nothing pinned

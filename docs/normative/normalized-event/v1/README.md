@@ -251,6 +251,15 @@ downstream from the body (see
 
 ### Actor role mapping (GitHub)
 
+The GitHub adapter keeps the v1 `actor.kind` values for CEL and event
+projection. When a sender has no reliable account type, the legacy human
+default cannot satisfy a human-only trigger mode. On a reconstructed fork
+PR event, dispatch uses GitHub's original `workflow_run.actor` for the
+[mode check](../../../ADRs/0110-per-agent-trigger-modes.md). The API-verified
+author or closer still supplies `actor` for authorization and CEL. A missing
+run actor or a mismatch with the verified closer leaves the mode unknown.
+This additional evidence stays local to dispatch and adds no wire fields.
+
 For human actors, `actor.role` uses permission levels aligned with
 [ADR 0054](../../../ADRs/0054-require-authorization-on-all-agent-dispatch-paths.md)
 and the GitHub collaborator permission API:

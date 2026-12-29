@@ -34,6 +34,24 @@ func TestDecideManualCommandIgnoresHumanAndBot(t *testing.T) {
 	assert.True(t, d.Allow)
 }
 
+func TestDecideAllModeCombinations(t *testing.T) {
+	for mask := 0; mask < 8; mask++ {
+		m := Modes{Manual: mask&1 != 0, Human: mask&2 != 0, Bot: mask&4 != 0}
+		for _, tc := range []struct {
+			event *normevent.Event
+			want  bool
+		}{
+			{commentEvent("review", "/fs-review", "alice", normevent.ActorHuman), m.Manual},
+			{openedEvent("alice", normevent.ActorHuman), m.Human},
+			{openedEvent("helper[bot]", normevent.ActorBot), m.Bot},
+			{openedEvent("unknown", ""), m.Human && m.Bot},
+		} {
+			assert.Equal(t, tc.want, Decide("review", m, tc.event).Allow,
+				"modes %+v, actor %q, transition %q", m, tc.event.Actor.ID, tc.event.Transition.Kind)
+		}
+	}
+}
+
 func TestDecideStopCommandStaysAvailable(t *testing.T) {
 	ev := commentEvent("fix", "/fs-fix-stop", "alice", normevent.ActorHuman)
 	d := Decide("fix", Modes{}, ev)

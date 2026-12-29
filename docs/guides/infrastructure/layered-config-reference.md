@@ -199,10 +199,10 @@ The `trigger_modes:` block (`AgentEntry.TriggerModes`,
 booleans: `manual`, `human` and `bot`. Each boolean inherits on its own. An
 overlay that sets `bot: false` replaces only the parent's `bot` value, and it
 keeps the parent's `manual` and `human` values. An omitted boolean inherits the
-parent's, and a boolean no layer sets stays on. The block accepts no other
-keys: an unknown key such as `humans` is a config error, not a silently
-ignored setting. A `repos.yaml` managed `config:` block takes the same
-keys. A `trigger_modes:` block needs configuration schema 5. See
+parent's, and a boolean no layer sets stays on. Both the repository file and
+the `repos.yaml` managed `config:` block reject unknown keys such as `humans`
+and repeated keys, even if one value is null. A non-empty `trigger_modes:`
+block needs configuration schema 5 or later. See
 [Turning routes on or off](../user/customizing-agents.md#turning-routes-on-or-off)
 for what each switch does.
 

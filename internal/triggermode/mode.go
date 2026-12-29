@@ -115,12 +115,16 @@ func isStopCommand(agent, command string) bool {
 // is present and is human or bot. An empty id is not classified, even
 // when kind defaults to human.
 func classify(event *normevent.Event) (normevent.ActorKind, bool) {
-	if strings.TrimSpace(event.Actor.ID) == "" {
+	actor := &event.Actor
+	if event.TriggerActor != nil {
+		actor = event.TriggerActor
+	}
+	if strings.TrimSpace(actor.ID) == "" {
 		return "", false
 	}
-	switch event.Actor.Kind {
+	switch actor.Kind {
 	case normevent.ActorHuman, normevent.ActorBot:
-		return event.Actor.Kind, true
+		return actor.Kind, true
 	default:
 		return "", false
 	}

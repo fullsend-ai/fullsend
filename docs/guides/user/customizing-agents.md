@@ -584,14 +584,15 @@ disables nothing because no agent has that harness name.
 ## Turning routes on or off
 
 `trigger_modes` on an agent entry has three switches: `manual`, `human`, and
-`bot`. Each defaults to on. Turning one off does not add a route, and a CEL
-`trigger` cannot start an agent whose mode is off.
+`bot`. A switch inherits its value from the parent layer and defaults to on
+if neither layer sets it. Enabling a mode preserves the existing routes.
+A CEL `trigger` cannot start an agent whose mode is off.
 
 On GitHub, dispatch checks the switches for built-in jobs (including Code and
 Fix) and for custom harnesses. GitLab, Forgejo, and Jira still use their
 existing routers.
 
-A comment whose command asks that agent to run counts only as `manual`. With
+A new comment whose command asks that agent to run counts only as `manual`. With
 `manual: false`, `/fs-review` does not start review even when `human: true`.
 The same rule applies to `/fs-triage`, `/fs-code`, `/fs-fix`, `/fs-retro`,
 `/fs-prioritize`, and, for a custom agent, `/fs-<name>`. `/fs-fix-stop` stays
@@ -604,6 +605,13 @@ that made the change cannot be classified as a human or a bot. When both are
 on, routing is unchanged. When both are off, every automatic event is skipped.
 Triage adding `fs:code:ready` is a bot event for Code, so `bot: false` on Code
 skips that handoff.
+
+For a fork pull request, the workflow uses the original run's actor to
+classify the event. The existing permission checks still use the pull
+request author or closer. If the workflow cannot read either configuration
+layer, it asks the CLI to decide. If that also fails, it skips the stage.
+Before using these settings, update the workflow and CLI together, including
+any vendored binary. See [Pinned configuration schemas](../../cli/repos.md#configuration-schema-of-a-pinned-ref).
 
 ```yaml
 agents:

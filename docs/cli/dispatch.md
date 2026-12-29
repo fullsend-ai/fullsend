@@ -23,7 +23,7 @@ instead decides routing for that built-in agent and prints one JSON line.
 and otherwise returns `bash`:
 
 ```json
-{"agent":"<agent>","decision":"run|skip|bash","reason":"…","harness":"config:<source>|agents@<sha>"}
+{"agent":"<agent>","decision":"run|skip|bash","reason":"…","config_schema":5,"harness":"config:<source>|agents@<sha>"}
 ```
 
 `harness` is optional: it is omitted when the harness cannot be resolved or the
@@ -32,15 +32,22 @@ decision did not need it, as for `bash`.
 The decision is one of:
 
 - `skip` when the entry's `trigger_modes` turn off the mode that matches the
-  event, even when no `agents[].trigger` is set. A bot with no registered role
-  or a failed role lookup still gets `bash` for an entry that sets only
-  `trigger_modes`.
+  event, even when no `agents[].trigger` is set. If the mode allows the event
+  and the entry sets only `trigger_modes`, the existing Bash rules still
+  decide whether a bot with an unregistered role or failed lookup can run.
 - `run` or `skip` when the repository set `agents[].trigger` on the agent's
   entry
   ([Choosing when review runs](../guides/user/customizing-agents.md#choosing-when-review-runs),
   [Choosing when retro runs](../guides/user/customizing-agents.md#choosing-when-retro-runs),
   [Choosing when triage and prioritize run](../guides/user/customizing-agents.md#choosing-when-triage-and-prioritize-run)).
 - `bash` to leave the decision to the workflow's built-in rules.
+
+`config_schema` reports the configuration schema the CLI understands. When
+the workflow detects modes or cannot read the configuration, it requires a
+successful route decision with schema 5 or newer before starting the stage.
+Older CLIs can ignore the modes or reject `--route code` and `--route fix`.
+Upgrade the CLI and workflow together before setting
+[trigger modes](repos.md#configuration-schema-of-a-pinned-ref).
 
 Built-in agents resolve from a configured Forgejo instance when
 `FULLSEND_FORGEJO_URL` is set, as in

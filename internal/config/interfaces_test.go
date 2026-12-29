@@ -205,6 +205,24 @@ func TestTriggerModes_UnknownKeyFailsConfigLoad(t *testing.T) {
 	require.NoError(t, yaml.Unmarshal([]byte("agents:\n  - name: review\n    trigger_modes:\n      bot: false\n"), &managed))
 }
 
+func TestTriggerModes_RejectDuplicateKeys(t *testing.T) {
+	for _, key := range []string{"manual", "human", "bot"} {
+		for _, values := range [][2]string{{"false", "true"}, {"false", "null"}, {"null", "false"}} {
+			t.Run(key+"/"+values[0]+"-"+values[1], func(t *testing.T) {
+				data := []byte("agents:\n  - name: review\n    trigger_modes: {" +
+					key + ": " + values[0] + ", " + key + ": " + values[1] + "}\n")
+				want := `trigger_modes: duplicate key "` + key + `"`
+				_, err := ParsePerRepoConfigWriter(data)
+				require.ErrorContains(t, err, want)
+				_, err = ParsePerRepoConfigWriterLayered(data, nil)
+				require.ErrorContains(t, err, want)
+				var managed ManagedConfig
+				require.ErrorContains(t, yaml.Unmarshal(data, &managed), want)
+			})
+		}
+	}
+}
+
 func TestAgentEntry_TriggerModesYAML(t *testing.T) {
 	var entry AgentEntry
 	require.NoError(t, yaml.Unmarshal([]byte("name: review\ntrigger_modes:\n  manual: false\n  human: true\n"), &entry))

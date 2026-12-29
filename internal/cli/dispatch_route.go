@@ -150,6 +150,9 @@ type routeDecision struct {
 	Agent    string `json:"agent"`
 	Decision string `json:"decision"`
 	Reason   string `json:"reason"`
+	// A vendored CLI predating trigger modes can return a valid decision
+	// while ignoring the block. The workflow checks this before using it.
+	ConfigSchema int `json:"config_schema"`
 	// Harness names the harness the decision used: "config:<source>" for a
 	// config-registered harness, "agents@<sha>" for the agents-repo fallback.
 	Harness string `json:"harness,omitempty"`
@@ -411,6 +414,7 @@ func triggerModeSkip(agent string, entry *config.AgentEntry, event *normevent.Ev
 func withDecision(d routeDecision, decision, reason string) routeDecision {
 	d.Decision = decision
 	d.Reason = reason
+	d.ConfigSchema = config.ManagedConfigSchemaVersion
 	return d
 }
 

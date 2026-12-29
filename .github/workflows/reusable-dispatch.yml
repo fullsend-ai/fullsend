@@ -775,11 +775,9 @@ jobs:
       # When bash chose one of them, this step still opts in if that entry
       # sets trigger_modes, and --route only applies those modes (ADR 0110).
       # Every cel-* step continues on error.
-      # For ordinary events, "Finalize stage" keeps the bash stage when a
-      # step or config fails; for closed-PR retro, it fails closed and clears
-      # the stage. A trigger_modes block that this step could read also fails
-      # closed when the route step does not succeed, so a disabled mode cannot
-      # fall through to bash. A trigger that compiles but fails to evaluate on
+      # On a route failure, keep the authorized bash stage only when both
+      # config layers were checked and neither sets modes for this agent.
+      # Closed-PR retro always fails closed. A trigger that fails to evaluate on
       # the event is a CEL decision (skip), not a step failure. Without a
       # candidate entry "Finalize stage" passes the authorized bash stage through.
       - name: Detect CEL route opt-in
@@ -888,20 +886,19 @@ jobs:
           # a built-in. Names match config.AgentEntry.DerivedName: the name,
           # else the source file name without its last #fragment and extension,
           # case-insensitive. `fullsend dispatch --route` makes the decision.
-          # mode_gate is set only when a trigger_modes block is positively
-          # read. A yq failure opts in without it, so Finalize stage does not
-          # fail closed for every repository.
+          # Scan both layers even after finding a trigger. A read failure
+          # leaves the modes unknown until the CLI can resolve the config.
           # shellcheck disable=SC2016
           name_match='((has("name") and ((.name | tostring | downcase) == strenv(AGENT)))
               or (((has("name") | not) or ((.name | tostring) == "") or ((.name | tostring) == "null"))
                 and has("source")
                 and (.source | tostring | sub("#[^#]*$"; "") | test("(?i)(^|/)" + strenv(AGENT) + "(\\.[^./]*)?$"))))'
-          query='[.agents[]? | select((tag == "!!map")
+          query='[.agents[]? | explode(.) | select((tag == "!!map")
             and has("trigger") and ((.trigger | tostring) != "") and ((.trigger | tostring) != "null")
             and ('"${name_match}"'))] | length'
-          mode_query='[.agents[]? | select((tag == "!!map")
-            and (.trigger_modes | tag == "!!map")
-            and ((.trigger_modes | has("manual")) or (.trigger_modes | has("human")) or (.trigger_modes | has("bot")))
+          mode_query='[.agents[]? | explode(.) | select((tag == "!!map")
+            and (.trigger_modes != null)
+            and (((.trigger_modes | type) != "!!map") or ((.trigger_modes | length) > 0))
             and ('"${name_match}"'))] | length'
           # gha_text makes a value safe inside a ::notice::/::warning::/::error::
           # message: it drops control characters (CR/LF included), encodes %
@@ -926,19 +923,15 @@ jobs:
               if [[ ! -f "${f}" ]]; then
                 continue
               fi
-              # An unreadable file lets the CLI decide and report it.
-              if ! count=$(AGENT="${agent}" yq "${query}" "${f}" 2>"${yq_err}"); then
-                echo "::warning::CEL route: could not read ${f} with yq ($(gha_text "$(head -c 300 "${yq_err}")")); letting fullsend dispatch decide"
+              if ! count=$(AGENT="${agent}" yq "${query}" "${f}" 2>"${yq_err}") ||
+                 ! mode_count=$(AGENT="${agent}" yq "${mode_query}" "${f}" 2>"${yq_err}"); then
+                echo "::warning::CEL route: could not read ${f} with yq ($(gha_text "$(head -c 300 "${yq_err}")")); requiring a CLI decision"
                 opt_in=true
+                mode_gate=unknown
                 break
               fi
-              if [[ "${count}" != "0" ]]; then
+              if [[ "${count}" != "0" && "${agent}" != "code" && "${agent}" != "fix" ]]; then
                 opt_in=true
-              fi
-              if ! mode_count=$(AGENT="${agent}" yq "${mode_query}" "${f}" 2>"${yq_err}"); then
-                echo "::warning::Trigger modes: could not read ${f} with yq ($(gha_text "$(head -c 300 "${yq_err}")")); not failing closed"
-                opt_in=true
-                break
               fi
               if [[ "${mode_count}" != "0" ]]; then
                 opt_in=true
@@ -1097,6 +1090,9 @@ jobs:
           FORK_PR_FILE: ${{ steps.fork-pr.outputs.pr_file }}
           ROUTED_ACTION: ${{ steps.bash-route.outputs.event_action }}
           ROUTED_SENDER: ${{ steps.bash-route.outputs.event_sender }}
+          WR_ACTOR_LOGIN: ${{ github.event.workflow_run.actor.login }}
+          WR_ACTOR_TYPE: ${{ github.event.workflow_run.actor.type }}
+          MODE_GATE: ${{ steps.cel-opt-in.outputs.mode_gate }}
         run: |
           set -euo pipefail
           # gha_text makes a value safe inside a ::notice::/::warning::/::error::
@@ -1113,22 +1109,38 @@ jobs:
           # A fork PR's workflow_run is evaluated as the pull_request event
           # "Determine stage" rebuilt from the API (see "Resolve fork pull
           # request"): the PR as the API returns it, the action, and the
-          # author or closer as the sender.
+          # author or closer as the sender for authorization and CEL.
+          # For modes, pass GitHub's original stub actor separately. The
+          # rerun initiator and fork-controlled artifacts are never used.
           if [[ "${GITHUB_EVENT_NAME:-}" == "workflow_run" ]]; then
             FORK_PR_EVENT="$(dirname "${FORK_PR_FILE}")/event.json"
-            jq -n --slurpfile pr "${FORK_PR_FILE}" --arg action "${ROUTED_ACTION}" --arg sender "${ROUTED_SENDER}" '
+            jq -n --slurpfile pr "${FORK_PR_FILE}" --arg action "${ROUTED_ACTION}" --arg sender "${ROUTED_SENDER}" \
+              --arg login "${WR_ACTOR_LOGIN:-}" --arg type "${WR_ACTOR_TYPE:-}" '
               {action: $action, pull_request: $pr[0],
+               workflow_run: {actor: {login: $login, type: $type}},
                repository: $pr[0].base.repo,
                sender: {login: $sender, type: (if ($sender | endswith("[bot]")) then "Bot" else "User" end)}}' > "${FORK_PR_EVENT}"
             export GITHUB_EVENT_PATH="${FORK_PR_EVENT}"
             export GITHUB_EVENT_NAME="pull_request"
             EVENT_ACTION="${ROUTED_ACTION}"
           fi
-          DECISION_JSON=$("${RUNNER_TEMP}/fullsend/fullsend" dispatch \
+          if ! DECISION_JSON=$("${RUNNER_TEMP}/fullsend/fullsend" dispatch \
             --input-driver gha-event \
             --config-dir cel-route/.fullsend \
             --event-action "${EVENT_ACTION}" \
-            --route "${ROUTE_AGENT}")
+            --route "${ROUTE_AGENT}"); then
+            if [[ "${MODE_GATE:-false}" != "false" ]]; then
+              echo "::error::Could not check trigger modes. Check the config and use a dispatch CLI that supports trigger_modes (schema 5 or newer)."
+            fi
+            exit 1
+          fi
+          # A pre-schema-5 CLI can route review successfully while silently
+          # ignoring trigger_modes. Accept its decisions only without modes.
+          if [[ "${MODE_GATE:-false}" != "false" ]] &&
+             ! jq -e '(.config_schema | type == "number") and .config_schema >= 5' <<<"${DECISION_JSON}" >/dev/null; then
+            echo "::error::Trigger modes require a dispatch CLI with config schema 5 or newer. Update the vendored CLI and workflow together."
+            exit 1
+          fi
           printf '%s\n' "${DECISION_JSON}"
           DECISION=$(jq -r '.decision // ""' <<<"${DECISION_JSON}")
           case "${DECISION}" in
@@ -1188,29 +1200,22 @@ jobs:
             return 1
           }
 
-          # A trigger_modes block this step could read cannot fall through to
-          # bash when the route command did not succeed. A decision of bash
-          # or skip is a success and is handled below.
-          fail_closed_mode_gate() {
-            if [[ "${MODE_GATE}" == "true" && "${STAGE}" == "${ROUTE_AGENT}" ]]; then
-              STAGE=""
-              TRIGGER_SOURCE=""
-              echo "::error::Trigger mode check failed; skipping $(gha_text "${ROUTE_AGENT}")"
-              return 0
-            fi
-            return 1
-          }
-
-          # The cel-* steps did not run (no routable agent for this event,
-          # or no candidate entry): pass the bash stage through.
-          if [[ "${CEL_OPT_IN_OUTCOME}" == "failure" ]]; then
-            if ! fail_closed_pr_retro_on_cel_error && ! fail_closed_mode_gate; then
-              echo "::error::CEL route opt-in check failed; keeping the bash stage '$(gha_text "${STAGE}")'. See the CEL route steps."
-            fi
-          elif [[ -n "${CEL_CONFIG_OUTCOME}" && "${CEL_CONFIG_OUTCOME}" != "skipped" ]]; then
-            if [[ ! "${ROUTE_AGENT}" =~ ^[a-z][a-z0-9_-]*$ || "${CEL_CONFIG_OUTCOME}" != "success" || "${CEL_ROUTE_OUTCOME}" != "success" ]]; then
-              if ! fail_closed_pr_retro_on_cel_error && ! fail_closed_mode_gate; then
-                echo "::error::CEL route failed; keeping the bash stage '$(gha_text "${STAGE}")'. See the CEL route steps."
+          # The CLI may still resolve a config yq could not read. If neither
+          # succeeds, a missing result is not evidence that modes are absent.
+          if [[ "${CEL_OPT_IN_OUTCOME}" == "failure" ]] ||
+             [[ "${MODE_GATE}" == "true" || "${MODE_GATE}" == "unknown" ]] ||
+             [[ -n "${CEL_CONFIG_OUTCOME}" && "${CEL_CONFIG_OUTCOME}" != "skipped" ]]; then
+            if [[ "${CEL_OPT_IN_OUTCOME}" == "failure" || ! "${ROUTE_AGENT}" =~ ^[a-z][a-z0-9_-]*$ ||
+                  "${CEL_CONFIG_OUTCOME}" != "success" || "${CEL_ROUTE_OUTCOME}" != "success" ||
+                  ! "${CEL_ROUTE_DECISION}" =~ ^(bash|run|skip)$ ]]; then
+              if ! fail_closed_pr_retro_on_cel_error; then
+                if [[ "${CEL_OPT_IN_OUTCOME}" == "failure" || "${MODE_GATE}" != "false" ]]; then
+                  echo "::error::Trigger mode check failed; skipping $(gha_text "${STAGE:-${ROUTE_AGENT}}")"
+                  STAGE=""
+                  TRIGGER_SOURCE=""
+                else
+                  echo "::error::CEL route failed; keeping the bash stage '$(gha_text "${STAGE}")'. See the CEL route steps."
+                fi
               fi
             else
               echo "::notice::CEL route (${ROUTE_AGENT}): bash=$(gha_text "${STAGE:-none}") cel=$(gha_text "${CEL_ROUTE_DECISION}") reason=$(gha_text "${CEL_ROUTE_REASON}") harness=$(gha_text "${CEL_ROUTE_HARNESS}")"
@@ -1228,6 +1233,7 @@ jobs:
                 skip)
                   if [[ "${STAGE}" == "${ROUTE_AGENT}" ]]; then
                     STAGE=""
+                    TRIGGER_SOURCE=""
                   fi
                   ;;
                 *) ROUTE_SOURCE="bash" ;;
@@ -1657,7 +1663,7 @@ jobs:
           # TestValidateAgentsConfigStepTracksHasSettingsFields keeps this
           # mirrored predicate in parity with config.AgentEntry.HasSettings.
           YQ_ERR=$(mktemp)
-          BAD_SOURCE=$(yq '.agents[] | explode(.) | select(type == "!!map" and .enabled != false and (.source == null or .source == "") and (.runtime == null and .model == null and .effort == null and .subagents == null and ((.trigger == null) or (.trigger | tostring | test("^\\s*$"))) and (((.harness | type) != "!!map") or ((.harness | length) == 0)) and (((.entities | type) != "!!map") or ((.entities | length) == 0)))) | ((.enabled // "unset") | tostring) + " " + ((.name // "") | downcase)' .fullsend/config.yaml 2>"$YQ_ERR") || {
+          BAD_SOURCE=$(yq '.agents[] | explode(.) | select(type == "!!map" and .enabled != false and (.source == null or .source == "") and (.runtime == null and .model == null and .effort == null and .subagents == null and ((.trigger == null) or (.trigger | tostring | test("^\\s*$"))) and (.trigger_modes.manual == null and .trigger_modes.human == null and .trigger_modes.bot == null) and (((.harness | type) != "!!map") or ((.harness | length) == 0)) and (((.entities | type) != "!!map") or ((.entities | length) == 0)))) | ((.enabled // "unset") | tostring) + " " + ((.name // "") | downcase)' .fullsend/config.yaml 2>"$YQ_ERR") || {
             echo "::warning::yq failed checking agent entries without a source — see logs"
             cat "$YQ_ERR" >&2
             BAD_SOURCE=""
@@ -1669,7 +1675,7 @@ jobs:
           # entry without a name is named after its source file.
           BASE_ENTRIES=""
           if [[ -n "$BAD_SOURCE" && -f .fullsend/config.base.yaml ]]; then
-            BASE_ENTRIES=$(yq '.agents[] | explode(.) | ((select(type == "!!str") | "complete " + (sub("#[^#]*$", "") | sub("^.*/", "") | sub("\\.[^.]*$", "") | downcase)), (select(type == "!!map") | select(((.source // "") != "") or .runtime != null or .model != null or .effort != null or .subagents != null or ((.trigger != null) and ((.trigger | tostring | test("^\\s*$")) | not)) or (((.harness | type) == "!!map") and ((.harness | length) > 0)) or (((.entities | type) == "!!map") and ((.entities | length) > 0))) | "complete " + ((.name // .source) | sub("#[^#]*$", "") | sub("^.*/", "") | sub("\\.[^.]*$", "") | downcase)), (select(type == "!!map") | select(.enabled == false) | "off " + ((.name // "") | downcase)))' .fullsend/config.base.yaml 2>"$YQ_ERR") || {
+            BASE_ENTRIES=$(yq '.agents[] | explode(.) | ((select(type == "!!str") | "complete " + (sub("#[^#]*$", "") | sub("^.*/", "") | sub("\\.[^.]*$", "") | downcase)), (select(type == "!!map") | select(((.source // "") != "") or .runtime != null or .model != null or .effort != null or .subagents != null or ((.trigger != null) and ((.trigger | tostring | test("^\\s*$")) | not)) or .trigger_modes.manual != null or .trigger_modes.human != null or .trigger_modes.bot != null or (((.harness | type) == "!!map") and ((.harness | length) > 0)) or (((.entities | type) == "!!map") and ((.entities | length) > 0))) | "complete " + ((.name // .source) | sub("#[^#]*$", "") | sub("^.*/", "") | sub("\\.[^.]*$", "") | downcase)), (select(type == "!!map") | select(.enabled == false) | "off " + ((.name // "") | downcase)))' .fullsend/config.base.yaml 2>"$YQ_ERR") || {
               echo "::warning::yq failed reading agent entries from config.base.yaml — see logs"
               cat "$YQ_ERR" >&2
               BAD_SOURCE=""
@@ -1688,7 +1694,7 @@ jobs:
             UNRESOLVED=1
           done <<<"$BAD_SOURCE"
           if [[ -n "$UNRESOLVED" ]]; then
-            echo "::error::config.yaml: enabled agent entry without a source field (an entry with only a name must set runtime, model, effort, subagents, trigger, harness or entities to tune a built-in agent)"
+            echo "::error::config.yaml: enabled agent entry without a source field (an entry with only a name must set runtime, model, effort, subagents, trigger, trigger_modes, harness or entities to tune a built-in agent)"
             exit 1
           fi
           DUPES_ENABLED=$(yq '.agents[] | select(type == "!!map" and .enabled != false) | (.name // "") | select(. != "") | downcase' .fullsend/config.yaml 2>/dev/null | sort | uniq -d)

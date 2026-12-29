@@ -1006,10 +1006,11 @@ func TestRunDispatch_RoutePrintsOneJSONLine(t *testing.T) {
 	var got routeDecision
 	require.NoError(t, json.Unmarshal([]byte(lines[0]), &got))
 	assert.Equal(t, routeDecision{
-		Agent:    "review",
-		Decision: routeRun,
-		Reason:   "trigger matched",
-		Harness:  "config:harness/review.yaml",
+		Agent:        "review",
+		Decision:     routeRun,
+		Reason:       "trigger matched",
+		ConfigSchema: config.ManagedConfigSchemaVersion,
+		Harness:      "config:harness/review.yaml",
 	}, got)
 }
 

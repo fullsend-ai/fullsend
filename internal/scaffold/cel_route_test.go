@@ -398,6 +398,83 @@ func TestCELRouteOptIn(t *testing.T) {
 	}
 }
 
+func TestTriggerModeOptInAndFallback(t *testing.T) {
+	requireYQ(t)
+	const review = "agents:\n  - name: review\n    trigger_modes: {bot: false}\n"
+	const cel = "agents:\n  - name: review\n    trigger: 'true'\n"
+	const invalid = "agents: [unterminated\n"
+	for _, tc := range []struct {
+		name, event, agent, overlay, base, mode, optIn string
+	}{
+		{"explicit false", "pull_request", "review", review, "", "true", "true"},
+		{"base after overlay trigger", "pull_request", "review", cel, review, "true", "true"},
+		{"base before read failure", "pull_request", "review", invalid, review, "unknown", "true"},
+		{"unreadable base", "pull_request", "review", cel, invalid, "unknown", "true"},
+		{"alias", "pull_request", "review", "modes: &m {bot: false}\nagents:\n  - name: review\n    trigger_modes: *m\n", "", "true", "true"},
+		{"typed wrong", "pull_request", "review", "agents:\n  - name: review\n    trigger_modes: {bots: false}\n", "", "true", "true"},
+		{"other agent", "issues", "code", review, "", "false", "false"},
+		{"code label", "issues", "code", "agents:\n  - name: code\n    trigger_modes: {human: false}\n", "", "true", "true"},
+		{"fix review", "pull_request_review", "fix", "", "agents:\n  - name: fix\n    trigger_modes: {bot: false}\n", "true", "true"},
+		{"code CEL alone is inert", "issues", "code", "agents:\n  - name: code\n    trigger: 'false'\n", "", "false", "false"},
+		{"empty block", "pull_request", "review", "agents:\n  - name: review\n    trigger_modes: {}\n", "", "false", "false"},
+		{"ordinary CEL", "pull_request", "review", cel, "", "false", "true"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			files := map[string]string{".fullsend/config.yaml": tc.overlay, ".fullsend/config.base.yaml": tc.base}
+			opt := runRouteStep(t, "Detect CEL route opt-in", optInEnv(tc.event, "false", tc.agent), files)
+			require.Equal(t, tc.mode, opt.outputs["mode_gate"], opt.stdout)
+			require.Equal(t, tc.optIn, opt.outputs["opt_in"], opt.stdout)
+			if tc.mode == "unknown" {
+				assert.Contains(t, opt.stdout, "::warning::")
+			}
+			env := finalizeEnv(tc.agent, "success", "failure", "")
+			env["ROUTE_AGENT"] = opt.outputs["agent"]
+			env["MODE_GATE"] = opt.outputs["mode_gate"]
+			env["BASH_TRIGGER_SOURCE"] = "review[bot]"
+			result := runRouteStep(t, "Finalize stage", env, nil)
+			if tc.mode == "false" {
+				assert.Equal(t, tc.agent, result.outputs["stage"])
+				return
+			}
+			assert.Empty(t, result.outputs["stage"])
+			assert.Empty(t, result.outputs["trigger_source"])
+			assert.Contains(t, result.stdout, "Trigger mode check failed")
+		})
+	}
+}
+
+func TestTriggerModeFinalize(t *testing.T) {
+	for _, tc := range []struct {
+		name, gate, config, route, decision, want string
+	}{
+		{"allowed by CLI", "true", "success", "success", "bash", "fix"},
+		{"CLI resolves unreadable config", "unknown", "success", "success", "bash", "fix"},
+		{"denied by CLI", "true", "success", "success", "skip", ""},
+		{"no checkout", "true", "skipped", "skipped", "", ""},
+		{"failed checkout", "unknown", "failure", "skipped", "", ""},
+		{"missing decision", "true", "success", "success", "", ""},
+		{"missing opt-in outputs", "", "", "", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := finalizeEnv("fix", tc.config, tc.route, tc.decision)
+			env["BASH_TRIGGER_SOURCE"] = "review[bot]"
+			env["ROUTE_AGENT"] = "fix"
+			env["MODE_GATE"] = tc.gate
+			if tc.gate == "" {
+				env["CEL_OPT_IN_OUTCOME"] = "failure"
+				env["ROUTE_AGENT"] = ""
+			}
+			result := runRouteStep(t, "Finalize stage", env, nil)
+			assert.Equal(t, tc.want, result.outputs["stage"], result.stdout)
+			if tc.want == "" {
+				assert.Empty(t, result.outputs["trigger_source"])
+			} else {
+				assert.Equal(t, "review[bot]", result.outputs["trigger_source"])
+			}
+		})
+	}
+}
+
 func TestCELRouteOptIn_EventGate(t *testing.T) {
 	requireYQ(t)
 	files := map[string]string{".fullsend/config.yaml": "agents:\n" +
@@ -622,8 +699,8 @@ func TestFinalizeStage_CELRoute(t *testing.T) {
 			env:  finalizeEnv("review", "failure", "", ""), wantStage: "review", wantLog: "::error::CEL route failed",
 		},
 		{
-			name: "a failed review opt-in check keeps the bash stage and reports an error",
-			env:  withOptIn("failure"), wantStage: "review", wantLog: "::error::CEL route opt-in check failed",
+			name: "a failed opt-in step cannot establish the modes",
+			env:  withOptIn("failure"), wantStage: "", wantLog: "::error::Trigger mode check failed",
 		},
 		{
 			name: "dynamic values cannot inject workflow commands",
@@ -793,6 +870,7 @@ func TestEvaluateCELRouteStep(t *testing.T) {
 		name       string
 		cliOutput  string
 		cliExit    int
+		modeGate   string
 		wantErr    bool
 		wantOutput string
 		wantLog    string
@@ -808,6 +886,21 @@ func TestEvaluateCELRouteStep(t *testing.T) {
 			wantOutput: "decision=bash\nreason=resolved harness has no trigger\nharness=\n",
 		},
 		{name: "unknown decision fails the step", cliOutput: `{"decision":"maybe"}`, wantErr: true},
+		{
+			name: "older CLI can silently ignore a mode on review", modeGate: "true",
+			cliOutput: `{"agent":"review","decision":"bash"}`, wantErr: true,
+			wantLog: "Trigger modes require a dispatch CLI with config schema 5",
+		},
+		{
+			name: "unreadable config requires a compatible CLI", modeGate: "unknown",
+			cliOutput: `{"agent":"review","decision":"run","config_schema":4}`, wantErr: true,
+			wantLog: "Trigger modes require a dispatch CLI with config schema 5",
+		},
+		{
+			name: "current CLI can keep the bash stage after checking modes", modeGate: "true",
+			cliOutput:  `{"agent":"review","decision":"bash","config_schema":5}`,
+			wantOutput: "decision=bash\nreason=\nharness=\n",
+		},
 		{
 			name:      "an unknown decision is escaped in the error",
 			cliOutput: `{"decision":"x\n::error::pwned %0A"}`, wantErr: true,
@@ -834,6 +927,7 @@ func TestEvaluateCELRouteStep(t *testing.T) {
 				"GITHUB_OUTPUT=" + outPath,
 				"EVENT_ACTION=opened",
 				"ROUTE_AGENT=review",
+				"MODE_GATE=" + tc.modeGate,
 			}
 			out, err := cmd.CombinedOutput()
 			if tc.wantErr {
@@ -955,6 +1049,9 @@ func TestValidateAgentsConfigStep_AcceptsOverrideOnlySettings(t *testing.T) {
 		wantErr bool
 	}{
 		{"trigger only", "agents:\n  - name: review\n    trigger: >-\n      event.transition.kind == \"comment_added\"\n", false},
+		{"modes only", "agents:\n  - name: review\n    trigger_modes: {bot: false}\n", false},
+		{"empty modes", "agents:\n  - name: review\n    trigger_modes: {}\n", true},
+		{"null modes", "agents:\n  - name: review\n    trigger_modes: {human: null}\n", true},
 		{"subagents only", "agents:\n  - name: review\n    subagents:\n      default: sonnet\n", false},
 		{"entities only", "agents:\n  - name: code\n    entities:\n      source: [jira]\n      target: [native]\n", false},
 		{"model only", "agents:\n  - name: triage\n    model: opus\n", false},
@@ -990,7 +1087,7 @@ func TestValidateAgentsConfigStep_AcceptsOverrideOnlySettings(t *testing.T) {
 			if tc.wantErr {
 				require.Error(t, err, "%s", out)
 				assert.Contains(t, out, "without a source field")
-				assert.Contains(t, out, "trigger, harness or entities")
+				assert.Contains(t, out, "trigger, trigger_modes, harness or entities")
 				return
 			}
 			require.NoError(t, err, "%s", out)
@@ -1006,6 +1103,8 @@ func TestValidateAgentsConfigStep_AcceptsOverrideOnlySettings(t *testing.T) {
 		wantErr bool
 	}{
 		{"base block", "agents:\n  - name: lint\n    harness:\n      timeout_minutes: 30\n", nameOnly, false},
+		{"base modes", "agents:\n  - name: lint\n    trigger_modes: {manual: false}\n", nameOnly, false},
+		{"base empty modes", "agents:\n  - name: lint\n    trigger_modes: {}\n", nameOnly, true},
 		{"base entities", "agents:\n  - name: lint\n    entities:\n      source: [jira]\n      target: [native]\n", nameOnly, false},
 		{"base empty entities block", "agents:\n  - name: lint\n    entities: {}\n", nameOnly, true},
 		{"base null entities block", "agents:\n  - name: lint\n    entities: ~\n", nameOnly, true},
@@ -1021,7 +1120,7 @@ func TestValidateAgentsConfigStep_AcceptsOverrideOnlySettings(t *testing.T) {
 			if tc.wantErr {
 				require.Error(t, err, "%s", out)
 				assert.Contains(t, out, "without a source field")
-				assert.Contains(t, out, "trigger, harness or entities")
+				assert.Contains(t, out, "trigger, trigger_modes, harness or entities")
 				return
 			}
 			require.NoError(t, err, "%s", out)

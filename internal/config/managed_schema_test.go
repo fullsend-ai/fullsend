@@ -255,6 +255,19 @@ func TestRenderManagedConfigSchemaTriggerModes(t *testing.T) {
 	require.NoError(t, CheckManagedConfigSchemaCompat(block, ManagedConfigSchemaVersion))
 	assert.True(t, ManagedConfigSchemaDependent(block))
 
+	// A shorthand source next to the override, or an aliased modes block,
+	// must not hide the setting from the version check.
+	for _, in := range []string{
+		"agents:\n  - harness/triage.yaml\n  - source: harness/review.yaml\n    trigger_modes: {bot: false}\n",
+		"modes: &modes {manual: false}\nagents:\n  - name: review\n    trigger_modes: *modes\n",
+	} {
+		data := []byte(in)
+		assert.True(t, ManagedConfigSchemaDependent(data), in)
+		require.ErrorContains(t, CheckManagedConfigSchemaCompat(data, ManagedConfigSchemaEntities), `trigger_modes: block on the agents entry "review"`, in)
+		_, err := RenderManagedConfigSchema(data, ManagedConfigSchemaEntities)
+		require.ErrorContains(t, err, `agents entry "review": a trigger_modes: block cannot be expressed`, in)
+	}
+
 	// An empty or absent block sets nothing, so older schemas read it the same.
 	for _, in := range []string{
 		"agents:\n  - name: review\n    trigger_modes: {}\n",

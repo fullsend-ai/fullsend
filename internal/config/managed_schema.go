@@ -87,9 +87,9 @@ type legacyCreateIssuesOut struct {
 // schema version reads. The current schema returns data unchanged. An older
 // schema cannot express an agents: entry's harness: block. For the legacy
 // schema the tracker mapping is also rewritten to the scalar tracker key
-// plus create_issues.allow_targets. Settings a schema cannot express (a
-// harness: block, GitLab groups, any Jira setting) return an error rather
-// than being dropped. An unknown version returns an error.
+// plus create_issues.allow_targets. Settings a schema cannot express, such
+// as trigger_modes: before schema 5, return an error rather than being
+// dropped. An unknown version returns an error.
 func RenderManagedConfigSchema(data []byte, version int) ([]byte, error) {
 	switch version {
 	case ManagedConfigSchemaVersion:
@@ -258,17 +258,27 @@ func harnessBlockEntry(data []byte) (string, bool) {
 // rejects it. Unparseable content has none.
 func triggerModesEntry(data []byte) (string, bool) {
 	var doc struct {
-		Agents []struct {
-			Name         string    `yaml:"name"`
-			Source       string    `yaml:"source"`
-			TriggerModes yaml.Node `yaml:"trigger_modes"`
-		} `yaml:"agents"`
+		Agents []yaml.Node `yaml:"agents"`
 	}
 	if err := yaml.Unmarshal(data, &doc); err != nil {
 		return "", false
 	}
-	for _, a := range doc.Agents {
-		if a.TriggerModes.Kind == yaml.MappingNode && len(a.TriggerModes.Content) > 0 {
+	// Decode entries independently: source-only strings can coexist with
+	// mappings and must not prevent us from checking the remaining agents.
+	for _, entry := range doc.Agents {
+		var a struct {
+			Name         string    `yaml:"name"`
+			Source       string    `yaml:"source"`
+			TriggerModes yaml.Node `yaml:"trigger_modes"`
+		}
+		if err := entry.Decode(&a); err != nil {
+			continue
+		}
+		modes := &a.TriggerModes
+		if modes.Kind == yaml.AliasNode {
+			modes = modes.Alias
+		}
+		if modes.Kind == yaml.MappingNode && len(modes.Content) > 0 {
 			return AgentEntry{Name: a.Name, Source: a.Source}.DerivedName(), true
 		}
 	}
