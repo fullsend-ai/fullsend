@@ -2286,6 +2286,10 @@ suiteRunner := godog.TestSuite{
 
 **`ci.RunLister` optional interface:** `ListRecentRuns(ctx, owner, repo string, limit int) ([]forge.WorkflowRun, error)` lists a repository's most recent workflow runs across all workflows. Failure log collection uses it to find runs that no step resolved. It is a separate interface, not a `ci.Driver` method, so external `ci.Driver` implementations keep compiling. Without it, failed scenarios still get a failure summary but only the run a step resolved has its logs collected. The GitHub Actions and GitLab CI reference drivers implement it.
 
+**`scm.FilesCommitter` optional interface and `scm.CommitFiles`:** `CommitFiles(ctx, owner, repo, message string, files []forge.TreeFile) error` commits several files to the default branch in one commit. The custom harness steps call it through `scm.CommitFiles`. It is a separate interface, not an `scm.Driver` method, so external `scm.Driver` implementations keep compiling. Without it, `scm.CommitFiles` makes one commit per file. The GitHub and GitLab reference drivers implement it.
+
+**`world.World.CommittedFiles` addition:** The new `CommittedFiles map[string][]byte` field holds what the scenario last committed to a file, by `owner/repo/path`. Steps that change `.fullsend/config.yaml` or `.fullsend/config.base.yaml` build on it instead of reading the file again. An external step that commits one of these files itself keeps compiling, but it must update or delete the entry, or the next built-in step undoes its change.
+
 **`world.World.MintProbe` addition:** The new `MintProbe *world.MintProbe` field (with the `world.MintProbe` and `world.MintProbeResult` types) holds the state of the [GitHub mint scope scenarios](#github-mint-scope-scenarios). It is a non-breaking addition. The mint probe steps need a CI driver that implements the optional `ci.RunLister` interface, as the GitHub Actions driver does.
 
 **`install.MintProbeHostRepoSuffix` addition:** The suffix (`-mint-host`) of each pool slot's mint-probe host repository. The CF mint drivers add those names to the mint's `--workflow-host-repos`.

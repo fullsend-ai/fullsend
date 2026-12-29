@@ -389,6 +389,7 @@ func TestAddLocalHarness_CommitConfigError(t *testing.T) {
 	err := addTestHarness(w)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "committing harness")
+	assert.Empty(t, w.CommittedFiles, "a commit that failed is not remembered")
 }
 
 func TestAddLocalHarness_UpdatesExistingAgent(t *testing.T) {

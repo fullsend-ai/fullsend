@@ -138,7 +138,7 @@ func TestReadRepoFile_Errors(t *testing.T) {
 func TestConfigFiles_OnlyThroughRepoFileHelpers(t *testing.T) {
 	sources, err := filepath.Glob("*.go")
 	require.NoError(t, err)
-	direct := regexp.MustCompile(`SCM\.(GetFileContent|CommitFile)\([^{]*(cfgPath|config\.(base\.)?yaml)`)
+	direct := regexp.MustCompile(`\.(GetFileContent|CommitFile)\([^{]*(cfgPath|[cC]onfigPath|config\.(base\.)?yaml|(Overlay|Base)ConfigFile)`)
 	for _, src := range sources {
 		// ValidateSlotClean, in cleanup.go, checks the slot when it is leased.
 		if strings.HasSuffix(src, "_test.go") || src == "cleanup.go" {

@@ -117,9 +117,8 @@ func snapshotAllowedResources(w *world.World) error {
 // multiple harness steps in the same scenario do not overwrite the
 // original value with an already-modified copy.
 //
-// Called before any cfg.SetAgents() call (dispatch.go, url_dispatch.go,
-// base_dispatch.go). CleanupScenario uses the snapshot to restore the
-// original agents when the scenario is done.
+// Every step calls it before cfg.SetAgents(). CleanupScenario uses the
+// snapshot to restore the original agents when the scenario is done.
 func snapshotAgents(w *world.World) error {
 	if w.AgentsOverridden {
 		return nil // already snapshotted this scenario
