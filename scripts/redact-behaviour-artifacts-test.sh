@@ -323,6 +323,16 @@ printf '%s\n' '{"plain":"fake\"key&v\\x","go":"fake\"key\u'"0026"'v\\x"}' >"${TM
 redact_log_with E2E_INFERENCE_GATEWAY_TEST_KEY='fake"key&v\x'
 run_test "redacts-json-escaped-secret" "fake" '{"plain":"[REDACTED]","go":"[REDACTED]"}'
 
+# Go's strconv.Quote (fmt %q) writes ESC as \x1b, where JSON writes \u001b.
+printf '%s\n' 'go-quoted: "fake\x1bsecret" json: "fake\u'"001b"'secret" raw: '$'fake\x1bsecret' >"${TMPDIR}/artifact.log"
+redact_log_with CLOUDFLARE_API_TOKEN=$'fake\x1bsecret'
+run_test "redacts-go-quoted-control-character-secret" "fake" 'go-quoted: "[REDACTED]" json: "[REDACTED]" raw: [REDACTED]'
+
+printf '%s\n' 'go-quoted: "fake\x7f \U0001d173\xffsecret"' >"${TMPDIR}/artifact.log"
+# U+1D173 (a format character) as UTF-8 bytes, then a byte that is not UTF-8.
+redact_log_with CLOUDFLARE_API_TOKEN=$'fake\x7f \xf0\x9d\x85\xb3\xffsecret'
+run_test "redacts-go-quoted-non-printable-secret" "fake" 'go-quoted: "[REDACTED]"'
+
 echo 'url x-access-token:fakepw@fake-tail@host' >"${TMPDIR}/artifact.log"
 redact_log_with CLOUDFLARE_API_TOKEN=fakepw@fake-tail
 run_test "redacts-exact-secrets-before-patterns" "fake-tail" "url x-access-token:[REDACTED]@host"
