@@ -581,16 +581,29 @@ runs:
         # be importing, so installs are serialized on a machine-wide lock.
         install_lock=/tmp/fullsend-jsonschema-install.lock
         # Holds the install lock on fd 9; returns non-zero when it cannot be
-        # taken. The file is opened read-only, so a lock file another user
-        # created still works.
+        # taken. /tmp is world-writable, so another user may have put a FIFO
+        # or other special file at the lock path. The file is opened read-write
+        # (which never blocks on a FIFO, unlike a read-only open) and created
+        # world-writable so that runners of other users can open it too. The
+        # opened file must be a regular file, checked on the descriptor rather
+        # than on the path so nothing can swap it in between.
         lock_install() {
+          local old_umask
           if ! command -v flock >/dev/null 2>&1; then
             echo "flock is not available; installing jsonschema without the install lock"
             return 1
           fi
-          [ -e "$install_lock" ] || { : >> "$install_lock"; } 2>/dev/null || true
-          if ! { exec 9<"$install_lock"; } 2>/dev/null; then
+          old_umask="$(umask)"
+          umask 000
+          if ! { exec 9<>"$install_lock"; } 2>/dev/null; then
+            umask "$old_umask"
             echo "Cannot open $install_lock; installing jsonschema without the install lock"
+            return 1
+          fi
+          umask "$old_umask"
+          if [ ! -f /dev/fd/9 ]; then
+            exec 9<&-
+            echo "$install_lock is not a regular file; installing jsonschema without the install lock"
             return 1
           fi
           if ! flock -w 300 9; then

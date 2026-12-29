@@ -5,7 +5,9 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -678,5 +680,36 @@ func TestActionInstallValidationDependenciesStep(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, calls, 1)
 		assert.Contains(t, out, "installing jsonschema without the install lock")
+	})
+
+	t.Run("a FIFO at the lock path cannot hang the step", func(t *testing.T) {
+		// /tmp is world-writable, so another user can plant a FIFO at the
+		// lock path. A blocking open of it would stall the step before any
+		// lock timeout applies.
+		if _, err := exec.LookPath("flock"); err != nil {
+			t.Skip("flock is not installed on this host")
+		}
+		fifo := filepath.Join(t.TempDir(), "install.lock")
+		require.NoError(t, syscall.Mkfifo(fifo, 0o666))
+		script := strings.Replace(step.Run, "install_lock=/tmp/fullsend-jsonschema-install.lock",
+			"install_lock=/tmp/fullsend-jsonschema-install.lock\ninstall_lock="+fifo, 1)
+		type result struct {
+			calls []string
+			out   string
+			err   error
+		}
+		done := make(chan result, 1)
+		go func() {
+			calls, out, err := runInstallValidationDeps(t, script, validationDepsEnv{})
+			done <- result{calls, out, err}
+		}()
+		select {
+		case r := <-done:
+			require.NoError(t, r.err, r.out)
+			require.Len(t, r.calls, 1)
+			assert.Contains(t, r.out, "is not a regular file; installing jsonschema without the install lock")
+		case <-time.After(60 * time.Second):
+			t.Fatal("the step hung on a FIFO at the lock path")
+		}
 	})
 }
