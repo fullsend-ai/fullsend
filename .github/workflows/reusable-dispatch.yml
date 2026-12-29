@@ -3257,6 +3257,27 @@ jobs:
             echo 'matrix={"include":[]}' >> "${GITHUB_OUTPUT}"
             exit 0
           fi
+          # The matrix has no schema field. An older vendored or cached CLI
+          # may ignore trigger_modes, so only let it dispatch when both layers
+          # are known to set no modes. Use the same null and invalid-key rules
+          # as Detect CEL route opt-in, across all registered agents.
+          if ! schema=$(fullsend dispatch --print-config-schema 2>/dev/null) ||
+             [[ ! "$schema" =~ ^[1-9][0-9]*$ ]] || (( schema < 5 )); then
+            # shellcheck disable=SC2016
+            mode_query='[.agents[]? | (.trigger_modes | has("<<")) as $merge
+              | explode(.) | select(tag == "!!map")
+              | .trigger_modes | explode(.) | select(tag != "!!null")
+              | select($merge or tag != "!!map" or (keys | unique | length) != length or
+                  (to_entries | any_c((.key != "manual" and .key != "human" and .key != "bot")
+                    or (.value | tag != "!!null"))))] | length'
+            for f in .fullsend/config.yaml .fullsend/config.base.yaml; do
+              [[ -f "$f" ]] || continue
+              if ! count=$(yq "$mode_query" "$f" 2>/dev/null) || [[ "$count" != "0" ]]; then
+                echo "::error::Trigger modes require a dispatch CLI with config schema 5 or newer. Upgrade the CLI and workflow together."
+                exit 1
+              fi
+            done
+          fi
           MATRIX=$(fullsend dispatch \
             --input-driver gha-event \
             --output-driver gha-matrix \

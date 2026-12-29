@@ -8,6 +8,12 @@ Evaluate harness CEL triggers for one forge event and print the dispatch matrix
 (`--output-driver gha-matrix` or `json`). The dispatch workflow's
 `Harness dispatch` job uses it.
 
+`fullsend dispatch --print-config-schema` prints the supported configuration
+schema number and exits without reading an event. The GitHub workflow uses
+this check before generating a custom-agent matrix. If it cannot confirm
+schema 5 or newer, it proceeds only when both configuration layers are known
+to set no trigger modes. The matrix format stays unchanged.
+
 ## Usage
 
 ```bash

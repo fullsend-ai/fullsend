@@ -9,6 +9,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/fullsend-ai/fullsend/internal/config"
 	"github.com/fullsend-ai/fullsend/internal/fetch"
 	"github.com/fullsend-ai/fullsend/internal/forge"
 	"github.com/fullsend-ai/fullsend/internal/harnessdispatch"
@@ -29,12 +30,17 @@ func newDispatchCmd() *cobra.Command {
 		eventAction  string
 		forgeToken   string
 		route        string
+		printSchema  bool
 	)
 
 	cmd := &cobra.Command{
 		Use:   "dispatch",
 		Short: "Evaluate harness CEL triggers and produce dispatch matrix",
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if printSchema {
+				_, err := fmt.Fprintln(cmd.OutOrStdout(), config.ManagedConfigSchemaVersion)
+				return err
+			}
 			return runDispatch(cmd.Context(), dispatchOpts{
 				inputDriver:  inputDriver,
 				outputDriver: outputDriver,
@@ -50,6 +56,7 @@ func newDispatchCmd() *cobra.Command {
 	}
 
 	cmd.Flags().StringVar(&inputDriver, "input-driver", "", "Input driver: gha-event, forgejo-event, json (default: forgejo-event on a Forgejo Actions runner, else gha-event when GITHUB_EVENT_PATH is set)")
+	cmd.Flags().BoolVar(&printSchema, "print-config-schema", false, "Print the supported configuration schema number and exit without reading an event")
 	cmd.Flags().StringVar(&outputDriver, "output-driver", "gha-matrix", "Output driver: gha-matrix, json")
 	cmd.Flags().StringVar(&inputFile, "input-file", "", "JSON input file for json driver (use - for stdin)")
 	cmd.Flags().StringVar(&configDir, "config-dir", ".fullsend", "Fullsend config directory")

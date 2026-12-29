@@ -1043,6 +1043,66 @@ func runReviewDedupWorkflowStep(t *testing.T, stepName, decision string, exitCod
 	return routeStepRun{outputs: outputs, stdout: string(out)}
 }
 
+func TestHarnessDispatchTriggerModeSchema(t *testing.T) {
+	requireYQ(t)
+	script := extractReusableDispatchStepScript(t, "harness-dispatch", "Run fullsend dispatch")
+	script = strings.ReplaceAll(script, "${{ steps.triggers.outputs.has_triggers }}", "true")
+	const agent = "agents:\n  - name: Lint\n    source: harness/lint.yaml\n"
+	const restricted = agent + "    trigger_modes: {manual: false}\n"
+	const matrix = `{"include":[{"agent":"Lint"}]}`
+	for _, tc := range []struct {
+		name, overlay, base, schema string
+		block                       bool
+	}{
+		{"old CLI returns a matrix", restricted, "", matrix, true},
+		{"unknown flag", restricted, "", "", true},
+		{"old schema in base", agent, restricted, "4", true},
+		{"malformed response", restricted, "", "5x", true},
+		{"unreadable base", agent, "agents: [", "4", true},
+		{"aliased suppression", "modes: &m {bot: false}\n" + agent + "    trigger_modes: *m\n", "", "4", true},
+		{"no modes", agent, "", "", false},
+		{"inherited defaults", agent + "    trigger_modes: {human: null}\n", "", "", false},
+		{"current CLI", restricted, "", "5", false},
+		{"newer CLI", agent, restricted, "10", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			cfg := filepath.Join(dir, ".fullsend")
+			require.NoError(t, os.Mkdir(cfg, 0o755))
+			require.NoError(t, os.WriteFile(filepath.Join(cfg, "config.yaml"), []byte(tc.overlay), 0o644))
+			if tc.base != "" {
+				require.NoError(t, os.WriteFile(filepath.Join(cfg, "config.base.yaml"), []byte(tc.base), 0o644))
+			}
+			const stub = `#!/bin/sh
+if [ "$2" = "--print-config-schema" ]; then
+  [ -n "$SCHEMA" ] || exit 1
+  echo "$SCHEMA"
+else
+  echo '` + matrix + `'
+fi
+`
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "fullsend"), []byte(stub), 0o755))
+			outPath := filepath.Join(dir, "output")
+			require.NoError(t, os.WriteFile(outPath, nil, 0o644))
+			cmd := exec.Command("bash", "-c", script)
+			cmd.Dir = dir
+			cmd.Env = []string{"PATH=" + dir + ":" + os.Getenv("PATH"), "EVENT_ACTION=created",
+				"GITHUB_OUTPUT=" + outPath, "SCHEMA=" + tc.schema}
+			log, err := cmd.CombinedOutput()
+			out, readErr := os.ReadFile(outPath)
+			require.NoError(t, readErr)
+			if tc.block {
+				require.Error(t, err)
+				assert.Contains(t, string(log), "config schema 5")
+				assert.Empty(t, out, "never publish a matrix from an incompatible CLI")
+				return
+			}
+			require.NoError(t, err, "%s", log)
+			assert.Contains(t, string(out), matrix)
+		})
+	}
+}
+
 func TestReviewDedupWorkflowGlue(t *testing.T) {
 	content, err := os.ReadFile(filepath.Join("..", "..", ".github", "workflows", "reusable-dispatch.yml"))
 	require.NoError(t, err)
