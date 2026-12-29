@@ -38,7 +38,9 @@ func check(workspace, slug, server, sha string) error {
 	if target == "" {
 		target = repos.DefaultGitHubURL
 	}
-	if strings.TrimSuffix(target, "/") != strings.TrimSuffix(server, "/") {
+	// Validate limits github.url to an HTTPS origin. Hostnames ignore case,
+	// and comparing the whole origin still requires the same scheme and port.
+	if !strings.EqualFold(strings.TrimSuffix(target, "/"), strings.TrimSuffix(server, "/")) {
 		return fmt.Errorf("repos.yaml must target this GitHub server")
 	}
 	// Only exact, single-repository manifests are supported initially.
@@ -49,7 +51,10 @@ func check(workspace, slug, server, sha string) error {
 	if cfg.Config != "" {
 		return fmt.Errorf("apply cannot verify configuration presets yet")
 	}
-	if cfg.FullsendRepo != config.DefaultUpstreamRepo || cfg.FullsendRef != sha {
+	if cfg.RequireInferenceAuth() != nil {
+		return fmt.Errorf("expected a valid GitHub repos.yaml with inference.auth or a complete inference gateway")
+	}
+	if !strings.EqualFold(cfg.FullsendRepo, config.DefaultUpstreamRepo) || cfg.FullsendRef != sha {
 		return fmt.Errorf("pin fullsend_ref to the upstream workflow commit")
 	}
 	return nil

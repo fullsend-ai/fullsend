@@ -18,7 +18,8 @@ const before = '1'.repeat(40), after = '2'.repeat(40), later = '3'.repeat(40), p
 const ref = 'refs/heads/release/Main';
 const repo = {owner: 'acme', repo: 'api'};
 const repository = {id: 5, full_name: 'acme/api', fork: false, default_branch: 'release/Main'};
-const manifest = Buffer.from('version: 1\ngithub:\n  fullsend_ref: ' + pin + '\n  repos:\n    - name: acme/api\n');
+const noAuth = 'version: 1\ngithub:\n  fullsend_ref: ' + pin + '\n  repos:\n    - name: acme/api\n';
+const manifest = Buffer.from(noAuth + '  inference:\n    auth: vertex-wif\n');
 const blobId = bytes => createHash('sha1').update('blob ' + bytes.length + '\0').update(bytes).digest('hex');
 const sha = blobId(manifest);
 const file = {path: 'repos.yaml', mode: '100644', type: 'blob', sha, size: manifest.length};
@@ -124,18 +125,34 @@ async function check(name, change, expected) {
   console.log('ok', name);
 }
 
+function setManifest(f, yaml) {
+  const bytes = Buffer.from(yaml);
+  Object.assign(f.trees[after][0], {size: bytes.length, sha: blobId(bytes)});
+  f.content = bytes.toString('base64');
+}
+
 async function main() {
   await check('reviewed change', () => {}, 'allow');
   await check('first manifest', f => { f.trees[before] = []; }, 'allow');
+  await check('replace a directory with a manifest', f => {
+    f.trees[before] = [{path: 'repos.yaml', type: 'tree', mode: '040000', sha: before}];
+  }, 'allow');
+  await check('replace a symlink with a regular file using the same blob', f => {
+    f.trees[before] = [{...file, mode: '120000'}];
+  }, 'allow');
   await check('new default branch has no base to compare', f => {
     f.context.payload.created = true;
     f.context.payload.before = '0'.repeat(40);
   }, 'skip creation');
   await check('invalid inference auth stops before request preparation', f => {
-    const invalid = Buffer.concat([manifest, Buffer.from('  inference:\n    auth: invalid\n')]);
-    Object.assign(f.trees[after][0], {size: invalid.length, sha: blobId(invalid)});
-    f.content = invalid.toString('base64');
+    setManifest(f, noAuth + '  inference:\n    auth: invalid\n');
   }, 'invalid manifest');
+  await check('missing inference auth stops before request preparation', f => {
+    setManifest(f, noAuth);
+  }, 'invalid manifest');
+  await check('gateway only', f => {
+    setManifest(f, noAuth + '      config:\n        inference:\n          gateway:\n            url: https://gateway.example.org\n            audience: fullsend-gateway\n');
+  }, 'allow');
   await check('rerun after unrelated push', f => { f.head = later; f.env.GITHUB_RUN_ATTEMPT = '2'; }, 'allow');
   await check('mint denial', f => { f.deny = true; }, 'denied');
   await check('unchanged root', f => { f.trees[before] = [file]; }, 'skip');
@@ -171,8 +188,12 @@ async function main() {
       f.env.CALLER_SHA = before;
     },
     'unavailable before': f => { delete f.trees[before]; },
+    'invalid previous object ID': f => { f.trees[before][0].sha = 'invalid'; },
     'truncated tree': f => { f.truncated = true; },
     symlink: f => { f.trees[after][0].mode = '120000'; },
+    'pushed directory': f => { Object.assign(f.trees[after][0], {type: 'tree', mode: '040000'}); },
+    'current symlink': f => { f.head = later; f.trees[later][0].mode = '120000'; },
+    'current directory': f => { f.head = later; Object.assign(f.trees[later][0], {type: 'tree', mode: '040000'}); },
     oversized: f => { f.trees[after][0].size = 1024 * 1024 + 1; },
     'wrong bytes': f => { f.content = Buffer.alloc(manifest.length).toString('base64'); },
     'wrong CLI pin': f => { f.env.WORKFLOW_SHA = before; },

@@ -10,16 +10,24 @@ function isSHA(value) {
 
 // Read the root tree, since a push payload or a paginated file comparison
 // can omit a changed manifest. A missing entry is valid before bootstrap.
-async function manifestAt(github, repo, sha) {
+async function manifestEntryAt(github, repo, sha) {
   if (!isSHA(sha)) throw new Error('Expected a commit SHA.');
   const {data: commit} = await github.rest.git.getCommit({...repo, commit_sha: sha});
   if (commit.sha !== sha || !isSHA(commit.tree.sha)) throw new Error('Unexpected push commit.');
   const {data: tree} = await github.rest.git.getTree({...repo, tree_sha: commit.tree.sha});
   if (tree.sha !== commit.tree.sha || tree.truncated !== false) throw new Error('Incomplete root tree.');
-  const file = tree.tree.find(entry => entry.path === 'repos.yaml');
-  if (file && (file.type !== 'blob' || !['100644', '100755'].includes(file.mode) || !isSHA(file.sha))) {
-    throw new Error('Expected a regular repos.yaml.');
-  }
+  const entry = tree.tree.find(entry => entry.path === 'repos.yaml');
+  if (entry && !isSHA(entry.sha)) throw new Error('Invalid repos.yaml object ID.');
+  return entry;
+}
+
+function isRegularFile(entry) {
+  return entry?.type === 'blob' && ['100644', '100755'].includes(entry.mode);
+}
+
+async function manifestAt(github, repo, sha) {
+  const file = await manifestEntryAt(github, repo, sha);
+  if (file && !isRegularFile(file)) throw new Error('Expected a regular repos.yaml.');
   return file;
 }
 
@@ -48,9 +56,11 @@ async function snapshot(github, context, env) {
   }
   if (created === true || !isSHA(before)) throw new Error('Expected a valid push base commit.');
 
-  const previous = await manifestAt(github, context.repo, before);
+  // A push can replace a directory or symlink with the first real manifest.
+  // Only the pushed and current versions must be regular files.
+  const previous = await manifestEntryAt(github, context.repo, before);
   const file = await manifestAt(github, context.repo, after);
-  if (!file || file.sha === previous?.sha) return '';
+  if (!file || (isRegularFile(previous) && file.sha === previous.sha)) return '';
   if (!Number.isSafeInteger(file.size) || file.size < 1 || file.size > 1024 * 1024) {
     throw new Error('Expected a nonempty repos.yaml of at most 1 MiB.');
   }
