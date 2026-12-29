@@ -673,7 +673,29 @@ func TestActionInstallValidationDependenciesStep(t *testing.T) {
 		assert.Contains(t, out, finalError)
 	})
 
-	t.Run("an unopenable lock file falls back to installing without the lock", func(t *testing.T) {
+	t.Run("the lock is a directory opened read-only without creating anything", func(t *testing.T) {
+		// A lock file made by one user cannot be reopened for writing by
+		// another under fs.protected_regular, so the step locks a directory,
+		// which any user can open read-only. Make the directory unwritable
+		// to the opener to show the open does not need write access.
+		if _, err := exec.LookPath("flock"); err != nil {
+			t.Skip("flock is not installed on this host")
+		}
+		lockDir := filepath.Join(t.TempDir(), "install.lock")
+		require.NoError(t, os.Mkdir(lockDir, 0o755))
+		require.NoError(t, os.Chmod(lockDir, 0o555))
+		script := strings.Replace(step.Run, "install_lock=/tmp/fullsend-jsonschema-install.lock",
+			"install_lock=/tmp/fullsend-jsonschema-install.lock\ninstall_lock="+lockDir, 1)
+		calls, out, err := runInstallValidationDeps(t, script, validationDepsEnv{})
+		require.NoError(t, err, out)
+		require.Len(t, calls, 1)
+		assert.NotContains(t, out, "without the install lock")
+		entries, err := os.ReadDir(lockDir)
+		require.NoError(t, err)
+		assert.Empty(t, entries, "taking the lock must not create files in the lock directory")
+	})
+
+	t.Run("an unopenable lock falls back to installing without the lock", func(t *testing.T) {
 		script := strings.Replace(step.Run, "install_lock=/tmp/fullsend-jsonschema-install.lock",
 			"install_lock=/tmp/fullsend-jsonschema-install.lock\ninstall_lock=/nonexistent/dir/install.lock", 1)
 		calls, out, err := runInstallValidationDeps(t, script, validationDepsEnv{})
@@ -707,7 +729,7 @@ func TestActionInstallValidationDependenciesStep(t *testing.T) {
 		case r := <-done:
 			require.NoError(t, r.err, r.out)
 			require.Len(t, r.calls, 1)
-			assert.Contains(t, r.out, "is not a regular file; installing jsonschema without the install lock")
+			assert.Contains(t, r.out, "as a directory; installing jsonschema without the install lock")
 		case <-time.After(60 * time.Second):
 			t.Fatal("the step hung on a FIFO at the lock path")
 		}
