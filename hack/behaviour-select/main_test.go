@@ -228,6 +228,51 @@ func TestSelectScenarios(t *testing.T) {
 	}
 }
 
+// One blocker must not hide the others: removing it alone would narrow nothing.
+func TestEveryBlockerIsReported(t *testing.T) {
+	r, rec := newRepo(t)
+	base := r.commit(map[string]string{"internal/app/late.go": "package app\n\nfunc Late() {\n\t_ = 1\n}\n"})
+	head := r.commit(map[string]string{
+		"docs/a.md":                     "b\n",
+		suiteDir + "suite_test.go":      "package x\n",
+		"internal/app/app.go":           strings.NewReplacer(`"shared"`, `"s"`, `"one"`, `"1"`, `fmt.Println("never")`, "_ = 1\n\tfmt.Println(\"never\")\n\t_ = 2").Replace(appGo), // Never changes in two places
+		suiteDir + "features/a.feature": "Feature: a\n  Scenario: renamed\n",
+		"internal/app/late.go":          "package app\n\nfunc Late() {\n\t_ = 2\n}\n",
+		"internal/app/own.go":           "",
+		"internal/app/run.sh":           "false\n",
+		"internal/other/other.go":       "package other\n\nfunc F() { _ = 1 }\n",
+	})
+	want := []blocker{
+		{byRule, suiteDir + "suite_test.go", ""},
+		{sharedCode, "Shared in internal/app/app.go", ""},
+		{neverRun, "Never in internal/app/app.go", ""},
+		{newer, "internal/app/late.go", ""},
+		{newImports, "internal/app/own.go", ""},
+		{notGo, "internal/app/run.sh", ""},
+		{notCompiled, "internal/other/other.go", ""},
+		{noBasic, "a", ""},
+	}
+	sel, err := selectScenarios(r.dir, base, head, rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !sel.All || len(sel.Scenarios) != sel.Total || len(sel.Blockers) == 0 || sel.Reason != sel.Blockers[0].Reason {
+		t.Fatalf("all %v (%s), %d of %d", sel.All, sel.Reason, len(sel.Scenarios), sel.Total)
+	}
+	for i := range sel.Blockers {
+		if sel.Blockers[i].Reason == "" {
+			t.Errorf("%s has no reason", sel.Blockers[i].What)
+		}
+		sel.Blockers[i].Reason = ""
+	}
+	if !slices.Equal(sel.Blockers, want) {
+		t.Errorf("blockers\n%v\nwant\n%v", sel.Blockers, want)
+	}
+	if sel, err = selectScenarios(r.dir, base, head, recording{}); err != nil || len(sel.Blockers) != 6 || sel.Blockers[1].Code != noRecording {
+		t.Errorf("without a recording: %v, %v", sel.Blockers, err)
+	}
+}
+
 // A scenario whose recording holds only shared code tests something the
 // recording cannot see.
 func TestScenarioWithoutCodeOfItsOwnIsAlwaysSelected(t *testing.T) {

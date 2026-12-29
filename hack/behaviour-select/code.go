@@ -176,14 +176,15 @@ type use struct {
 	by   []int
 }
 
-// goFile returns what a change to one Go file touches. known is false when
-// the recording cannot say who runs that code.
+// goFile returns what a change to one Go file touches. unknown is the code of
+// the blocker when the recording cannot say who runs that code.
 //
 // recorded, before and after are the file at the recording's commit, at the
 // change's base and with the change, empty where it does not exist. since are
 // the hunks between the first two, and change those between the last two.
-func (rec recording) goFile(file, recorded, before, after string, since, change []hunk) (uses []use, known bool, err error) {
+func (rec recording) goFile(file, recorded, before, after string, since, change []hunk) (uses []use, unknown string, err error) {
 	var pkg []int
+	known := false
 	for other, blocks := range rec.Files {
 		if path.Dir(other) == path.Dir(file) {
 			known = true
@@ -193,19 +194,19 @@ func (rec recording) goFile(file, recorded, before, after string, since, change 
 		}
 	}
 	if !known {
-		return nil, false, nil
+		return nil, notCompiled, nil
 	}
 	then, err := parseSource(recorded)
 	if err != nil {
-		return nil, false, fmt.Errorf("%s: %w", file, err)
+		return nil, "", fmt.Errorf("%s: %w", file, err)
 	}
 	old, err := parseSource(before)
 	if err != nil {
-		return nil, false, fmt.Errorf("%s: %w", file, err)
+		return nil, "", fmt.Errorf("%s: %w", file, err)
 	}
 	cur, err := parseSource(after)
 	if err != nil {
-		return nil, false, fmt.Errorf("%s: %w", file, err)
+		return nil, "", fmt.Errorf("%s: %w", file, err)
 	}
 	blocks := rec.Files[file]
 
@@ -289,7 +290,7 @@ func (rec recording) goFile(file, recorded, before, after string, since, change 
 		}
 	}
 	if missing {
-		return nil, false, nil
+		return nil, newer, nil
 	}
 	if outside { // a type, variable or constant: whoever runs the package
 		uses = append(uses, use{"a declaration in " + file, pkg})
@@ -298,5 +299,5 @@ func (rec recording) goFile(file, recorded, before, after string, since, change 
 		slices.Sort(uses[i].by)
 		uses[i].by = slices.Compact(uses[i].by)
 	}
-	return uses, true, nil
+	return uses, "", nil
 }

@@ -56,13 +56,39 @@ type selection struct {
 	Head     string `json:"head"`
 	Recorded string `json:"recorded"` // the recording's commit; empty without one
 
-	// All is set when every scenario is needed, with the Reason.
-	All    bool   `json:"all"`
-	Reason string `json:"reason,omitempty"`
+	// All is set when every scenario is needed, with the Reason: that of the
+	// first of the Blockers. They are the causes found, each once. Without an
+	// answer from the recording for any file, the basic scenarios are not checked.
+	All      bool      `json:"all"`
+	Reason   string    `json:"reason,omitempty"`
+	Blockers []blocker `json:"blockers,omitempty"`
 
 	Total     int    `json:"total"`
 	Scenarios []pick `json:"scenarios"`
 }
+
+// blocker is one cause for selecting every scenario. While a change has
+// several, removing one of them narrows nothing.
+type blocker struct {
+	Code   string `json:"code"`
+	What   string `json:"what"` // the file, or the code in it
+	Reason string `json:"reason"`
+}
+
+// The blocker codes. The reasons are for people and may change.
+const (
+	byRule      = "rule"         // a rule in selection.txt says so
+	noScenario  = "no-scenario"  // a feature file that has none left
+	notGo       = "not-go"       // no rule, and only Go code is recorded
+	noRecording = "no-recording" // nothing to look up in
+	newImports  = "imports"      // it changes which packages the programs contain
+	notCompiled = "not-compiled" // its package is in neither recorded program
+	newer       = "newer"        // code the recording is too old to know
+	neverRun    = "never-run"    // compiled, but no recorded scenario runs it
+	sharedCode  = "shared"       // nearly every recorded scenario runs it
+	noBasic     = "no-basic"     // a basic scenario is not found
+	failed      = "error"        // looking it up failed
+)
 
 type pick struct {
 	Path string `json:"path"`
@@ -157,9 +183,10 @@ func selectScenarios(repo, base, head string, rec recording) (selection, error) 
 		return sel, err
 	}
 
-	all := func(why string) (selection, error) {
-		sel.All, sel.Reason, sel.Scenarios = true, why, scenarios
-		return sel, nil
+	block := func(code, what, why string) {
+		if b := (blocker{code, what, why}); !slices.Contains(sel.Blockers, b) {
+			sel.Blockers = append(sel.Blockers, b)
+		}
 	}
 	needed := map[string]string{} // path -> why
 	need := func(path, why string) {
@@ -172,7 +199,7 @@ func selectScenarios(repo, base, head string, rec recording) (selection, error) 
 	for _, file := range strings.FieldsFunc(names, func(r rune) bool { return r == 0 }) {
 		if ru, ok := rules.match(file); ok {
 			if ru.all {
-				return all(fmt.Sprintf("%s matches the rule on line %d", file, ru.line))
+				block(byRule, file, fmt.Sprintf("%s matches the rule on line %d", file, ru.line))
 			}
 			for _, p := range ru.paths {
 				found := false
@@ -183,7 +210,7 @@ func selectScenarios(repo, base, head string, rec recording) (selection, error) 
 					}
 				}
 				if !found {
-					return all(p + " has no scenario")
+					block(noScenario, file, p+" has no scenario")
 				}
 			}
 			continue
@@ -192,24 +219,29 @@ func selectScenarios(repo, base, head string, rec recording) (selection, error) 
 			if live != nil && !live.MatchString(file) {
 				continue
 			}
-			return all("no rule covers " + file + ", and only Go code is recorded")
+			block(notGo, file, "no rule covers "+file+", and only Go code is recorded")
+			continue
 		}
 		if rec.Commit == "" {
-			return all("there is no recording to look up " + file)
+			block(noRecording, file, "there is no recording to look up "+file)
+			continue
 		}
-		found, known, err := rec.lookUp(repo, base, head, file)
+		found, unknown, err := rec.lookUp(repo, base, head, file)
 		if err != nil {
-			return sel, err
+			if len(sel.Blockers) == 0 {
+				return sel, err
+			}
+			unknown = failed
 		}
-		if !known {
-			return all("the recording has no answer for " + file)
+		if unknown != "" {
+			block(unknown, file, "the recording has no answer for "+file)
+			continue
 		}
 		for _, u := range found {
 			if len(u.by) == 0 { // a live run may still need it
-				return all("no recorded scenario runs " + u.what)
-			}
-			if rec.shared(u.by) {
-				return all("nearly every scenario runs " + u.what)
+				block(neverRun, u.what, "no recorded scenario runs "+u.what)
+			} else if rec.shared(u.by) {
+				block(sharedCode, u.what, "nearly every scenario runs "+u.what)
 			}
 		}
 		uses, asked = append(uses, found...), true
@@ -219,10 +251,17 @@ func selectScenarios(repo, base, head string, rec recording) (selection, error) 
 		for _, name := range rules.basics {
 			found := named(scenarios, name)
 			if len(found) != 1 {
-				return all(fmt.Sprintf("%d scenarios have the basic one's name %q", len(found), name))
+				block(noBasic, name, fmt.Sprintf("%d scenarios have the basic one's name %q", len(found), name))
+				continue
 			}
 			need(found[0].Path, "always runs")
 		}
+	}
+	if len(sel.Blockers) > 0 {
+		sel.All, sel.Reason, sel.Scenarios = true, sel.Blockers[0].Reason, scenarios
+		return sel, nil
+	}
+	if asked {
 		// Line numbers move, so a recorded scenario is found by its name.
 		now, err := rec.scenariosNow(repo, scenarios)
 		if err != nil {
@@ -262,31 +301,32 @@ func named(scenarios []pick, name string) []pick {
 	return out
 }
 
-// lookUp asks the recording about one changed Go file.
-func (rec recording) lookUp(repo, base, head, file string) ([]use, bool, error) {
+// lookUp asks the recording about one changed Go file. unknown is the code of
+// the blocker when it has no answer.
+func (rec recording) lookUp(repo, base, head, file string) (uses []use, unknown string, err error) {
 	var texts [3]string
 	for i, ref := range []string{rec.Commit, base, head} {
 		names, err := git(repo, "ls-tree", "--name-only", ref, "--", file)
 		if err != nil {
-			return nil, false, err
+			return nil, "", err
 		}
 		if names == "" {
 			continue
 		}
 		if texts[i], err = git(repo, "show", ref+":"+file); err != nil {
-			return nil, false, err
+			return nil, "", err
 		}
 	}
 	var hunks [2][]hunk
 	for i, refs := range [][2]string{{rec.Commit, base}, {base, head}} {
 		diff, err := git(repo, "diff", "-U0", "--no-renames", "--no-ext-diff", "--no-color", refs[0], refs[1], "--", file)
 		if err != nil {
-			return nil, false, err
+			return nil, "", err
 		}
 		hunks[i] = parseHunks(diff)
 	}
 	if pkgChanged, err := rec.changesPackages(repo, base, head, file, texts[1], texts[2]); err != nil || pkgChanged {
-		return nil, false, err
+		return nil, newImports, err
 	}
 	return rec.goFile(file, texts[0], texts[1], texts[2], hunks[0], hunks[1])
 }
