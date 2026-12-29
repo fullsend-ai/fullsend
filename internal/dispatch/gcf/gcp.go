@@ -97,6 +97,9 @@ type WIFProviderInfo struct {
 	// OIDC discovery document, which is what GitHub Actions providers
 	// need: static keys go stale when the issuer rotates them.
 	JWKSJSON string
+	// DiscoveryURI is the provider's oidc.discoveryUri override. It is empty
+	// when the provider uses the issuer's default discovery document.
+	DiscoveryURI string
 }
 
 // ProjectIAMRoleBinding is one binding for a role in a project IAM policy.
@@ -517,6 +520,7 @@ func (c *LiveGCFClient) GetWIFProvider(ctx context.Context, projectNumber, poolI
 			IssuerURI        string   `json:"issuerUri"`
 			AllowedAudiences []string `json:"allowedAudiences"`
 			JWKSJSON         string   `json:"jwksJson"`
+			DiscoveryURI     string   `json:"discoveryUri"`
 		} `json:"oidc"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&provider); err != nil {
@@ -531,6 +535,7 @@ func (c *LiveGCFClient) GetWIFProvider(ctx context.Context, projectNumber, poolI
 		State:              provider.State,
 		Disabled:           provider.Disabled,
 		JWKSJSON:           provider.OIDC.JWKSJSON,
+		DiscoveryURI:       provider.OIDC.DiscoveryURI,
 	}, nil
 }
 
@@ -1172,6 +1177,14 @@ func (c *LiveGCFClient) trySetValidatedIAMBinding(ctx context.Context, getURL, s
 	}
 	if alreadyGranted {
 		return false, nil
+	}
+
+	// The etag is what makes the write conditional on the snapshot just
+	// validated. Without one, setIamPolicy would overwrite the policy
+	// unconditionally, so refuse to write. This is not a conflict, so it is
+	// not retried.
+	if etag, _ := policy["etag"].(string); etag == "" {
+		return false, fmt.Errorf("IAM policy for project returned no etag; refusing an unconditional write")
 	}
 
 	// Add the member to the role's unconditional binding, or create one.

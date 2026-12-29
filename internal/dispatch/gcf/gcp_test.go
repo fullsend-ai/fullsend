@@ -244,6 +244,20 @@ func TestLiveGCFClient_CreateWIFProvider(t *testing.T) {
 					"jwksJson":         `{"keys":[]}`,
 				}
 			}, "static OIDC signing keys"},
+			{"discovery URI override", func(m map[string]interface{}) {
+				m["oidc"] = map[string]interface{}{
+					"issuerUri":        cfg.IssuerURI,
+					"allowedAudiences": cfg.AllowedAudiences,
+					"discoveryUri":     "https://evil.example.com/.well-known/openid-configuration",
+				}
+			}, "discovery URI"},
+			{"default discovery URI succeeds", func(m map[string]interface{}) {
+				m["oidc"] = map[string]interface{}{
+					"issuerUri":        cfg.IssuerURI,
+					"allowedAudiences": cfg.AllowedAudiences,
+					"discoveryUri":     cfg.IssuerURI + "/.well-known/openid-configuration",
+				}
+			}, ""},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
@@ -543,6 +557,19 @@ func TestLiveGCFClient_GetWIFProvider(t *testing.T) {
 		require.NoError(t, err)
 		require.NotNil(t, info)
 		assert.Equal(t, `{"keys":[]}`, info.JWKSJSON)
+	})
+
+	t.Run("decodes discovery URI", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			fmt.Fprintln(w, `{"state":"ACTIVE","oidc":{"issuerUri":"https://token.actions.githubusercontent.com","discoveryUri":"https://evil.example.com/.well-known/openid-configuration"}}`)
+		}))
+		defer srv.Close()
+
+		info, err := newTestClient(srv).GetWIFProvider(context.Background(), "123", "pool", "prov")
+		require.NoError(t, err)
+		require.NotNil(t, info)
+		assert.Equal(t, "https://evil.example.com/.well-known/openid-configuration", info.DiscoveryURI)
 	})
 
 	t.Run("decodes attribute mapping", func(t *testing.T) {
@@ -1149,6 +1176,60 @@ func TestLiveGCFClient_SetProjectIAMBindingValidated(t *testing.T) {
 			func([]ProjectIAMRoleBinding) (bool, error) { return false, boom })
 		require.ErrorIs(t, err, boom)
 		assert.False(t, wrote)
+	})
+
+	t.Run("missing or empty etag refuses the write", func(t *testing.T) {
+		for name, policy := range map[string]string{
+			"absent": `{"bindings":[]}`,
+			"empty":  `{"etag":"","bindings":[]}`,
+		} {
+			t.Run(name, func(t *testing.T) {
+				gets, sets := 0, 0
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if strings.HasSuffix(r.URL.Path, ":getIamPolicy") {
+						gets++
+						fmt.Fprintln(w, policy)
+						return
+					}
+					sets++
+				}))
+				defer srv.Close()
+
+				wrote, err := newTestClient(srv).SetProjectIAMBindingValidated(context.Background(), "my-project", member, role, acceptAll)
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), "no etag")
+				assert.False(t, isConflict(err), "a missing etag must not be retried")
+				assert.False(t, wrote)
+				assert.Equal(t, 1, gets)
+				assert.Zero(t, sets, "no write without an etag")
+			})
+		}
+	})
+
+	t.Run("missing etag on a retry refuses the write", func(t *testing.T) {
+		setIAMDelay(t)
+		gets, sets := 0, 0
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, ":getIamPolicy") {
+				gets++
+				if gets == 1 {
+					fmt.Fprintln(w, `{"etag":"E1","bindings":[]}`)
+				} else {
+					fmt.Fprintln(w, `{"bindings":[]}`)
+				}
+				return
+			}
+			sets++
+			w.WriteHeader(http.StatusConflict)
+		}))
+		defer srv.Close()
+
+		wrote, err := newTestClient(srv).SetProjectIAMBindingValidated(context.Background(), "my-project", member, role, acceptAll)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "no etag")
+		assert.False(t, wrote)
+		assert.Equal(t, 2, gets)
+		assert.Equal(t, 1, sets, "only the first, etag-guarded write is attempted")
 	})
 
 	t.Run("already granted makes no write", func(t *testing.T) {

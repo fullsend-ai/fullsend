@@ -246,6 +246,12 @@ func qualifiedProviderMismatches(providerID string, existing *WIFProviderInfo, d
 	if existing.JWKSJSON != "" {
 		out = append(out, fmt.Sprintf("WIF provider %s uses static OIDC signing keys (jwksJson), want keys discovered from issuer %s", providerID, desired.IssuerURI))
 	}
+	// An explicit discovery URI can point key discovery away from the issuer.
+	// Only the default (unset, or the issuer's standard discovery document)
+	// is accepted.
+	if !defaultDiscoveryURI(existing.DiscoveryURI, desired.IssuerURI) {
+		out = append(out, fmt.Sprintf("WIF provider %s discovery URI is %q, want the default discovery for issuer %s", providerID, existing.DiscoveryURI, desired.IssuerURI))
+	}
 	if existing.IssuerURI != desired.IssuerURI {
 		out = append(out, fmt.Sprintf("WIF provider %s issuer is %q, want %q", providerID, existing.IssuerURI, desired.IssuerURI))
 	}
@@ -263,6 +269,13 @@ func qualifiedProviderMismatches(providerID string, existing *WIFProviderInfo, d
 		out = append(out, fmt.Sprintf("WIF provider %s allowed audiences are %q, want %q", providerID, have, want))
 	}
 	return out
+}
+
+// defaultDiscoveryURI reports whether uri is the default OIDC discovery
+// configuration for issuer: unset, or the issuer's standard
+// /.well-known/openid-configuration document.
+func defaultDiscoveryURI(uri, issuer string) bool {
+	return uri == "" || uri == strings.TrimSuffix(issuer, "/")+"/.well-known/openid-configuration"
 }
 
 // qualifiedBindingState reports whether principal already holds an

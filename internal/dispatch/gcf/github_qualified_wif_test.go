@@ -189,6 +189,11 @@ func TestProvisionQualifiedGitHubRepoWIF_ProviderMismatchMakesNoWrites(t *testin
 			mutate:  func(p *WIFProviderInfo) { p.JWKSJSON = `{"keys":[]}` },
 			wantMsg: "static OIDC signing keys",
 		},
+		{
+			name:    "discovery URI override",
+			mutate:  func(p *WIFProviderInfo) { p.DiscoveryURI = "https://evil.example.com/.well-known/openid-configuration" },
+			wantMsg: "discovery URI",
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
