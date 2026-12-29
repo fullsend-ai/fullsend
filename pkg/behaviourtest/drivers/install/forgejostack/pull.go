@@ -2,9 +2,10 @@ package forgejostack
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
-	"math/rand/v2"
+	"math/big"
 	"strings"
 	"time"
 )
@@ -101,11 +102,16 @@ func transientPullError(err error) bool {
 }
 
 // pullJitter returns a random duration in [d/2, d), so concurrent
-// retries do not hit the registry in lockstep.
+// retries do not hit the registry in lockstep. If no random value can be
+// read it returns d/2.
 func pullJitter(d time.Duration) time.Duration {
 	if d <= 1 {
 		return d
 	}
 	half := d / 2
-	return half + rand.N(d-half)
+	n, err := rand.Int(rand.Reader, big.NewInt(int64(d-half)))
+	if err != nil {
+		return half
+	}
+	return half + time.Duration(n.Int64())
 }
