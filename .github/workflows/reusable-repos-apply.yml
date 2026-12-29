@@ -1,0 +1,92 @@
+# Called by fullsend-repos.yml on a default-branch push. This first stage
+# checks eligibility only. Do not grant OIDC or run install here.
+name: Check fullsend repository apply prerequisites
+
+on:
+  workflow_call:
+
+permissions: {}
+
+jobs:
+  preflight:
+    if: >-
+      github.event_name == 'push' &&
+      github.event.deleted == false &&
+      github.event.repository.fork == false &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    concurrency:
+      group: fullsend-repos-apply-${{ github.repository }}
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Require the trusted upstream workflow
+        shell: bash
+        env:
+          WORKFLOW_REPO: ${{ job.workflow_repository }}
+          WORKFLOW_SHA: ${{ job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$WORKFLOW_REPO" == fullsend-ai/fullsend && "$WORKFLOW_SHA" =~ ^[a-f0-9]{40}$ && "$WORKFLOW_SHA" != 0000000000000000000000000000000000000000 ]]
+
+      - name: Check out only the upstream workflow source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: fullsend-ai/fullsend
+          ref: ${{ job.workflow_sha }}
+          path: fullsend
+          persist-credentials: false
+
+      - name: Verify the checkout before executing any of its code
+        shell: bash
+        working-directory: fullsend
+        env:
+          WORKFLOW_SHA: ${{ job.workflow_sha }}
+        run: test "$(git rev-parse HEAD)" = "$WORKFLOW_SHA"
+
+      - name: Verify the managed caller and read the exact push snapshot
+        id: snapshot
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          CALLER_REF: ${{ github.workflow_ref }}
+          CALLER_SHA: ${{ github.workflow_sha }}
+        with:
+          result-encoding: string
+          script: |
+            const {snapshot} = require('./fullsend/hack/check-repos-apply/push.cjs');
+            return await snapshot(github, context, process.env);
+
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        if: steps.snapshot.outputs.result != ''
+        with:
+          go-version-file: fullsend/go.mod
+          cache: false
+
+      - name: Check the reviewed pin and build the matching CLI
+        if: steps.snapshot.outputs.result != ''
+        id: build
+        working-directory: fullsend
+        shell: bash
+        env:
+          WORKFLOW_SHA: ${{ job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          go run -mod=readonly ./hack/check-repos-apply
+          pkg=github.com/fullsend-ai/fullsend/internal/cli
+          go build -mod=readonly -ldflags "-X $pkg.upstreamRefOverride=$WORKFLOW_SHA" -o "$RUNNER_TEMP/fullsend" ./cmd/fullsend
+
+      # Recheck after the build, including on reruns. Stop at the request
+      # boundary until the installer policy and sandbox checks are ready.
+      - name: Check freshness and prepare the installer request (read-only)
+        if: steps.build.outcome == 'success'
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          MANIFEST_BLOB: ${{ steps.snapshot.outputs.result }}
+        with:
+          script: |
+            const {prepareRequest} = require('./fullsend/hack/check-repos-apply/push.cjs');
+            const request = await prepareRequest(github, context, process.env.MANIFEST_BLOB);
+            core.warning('Preflight only. No installer token requested and no changes applied.');
+            return request;
