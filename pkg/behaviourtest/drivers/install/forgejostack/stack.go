@@ -106,8 +106,9 @@ type startedContainer struct {
 	id   string
 }
 
-// Start pulls the pinned images, starts Forgejo and a registered runner
-// with capacity RunnerCapacity, and waits until the stack is ready:
+// Start pulls the pinned images, retrying transient registry failures
+// with backoff, starts Forgejo and a registered runner with capacity
+// RunnerCapacity, and waits until the stack is ready:
 // Forgejo answers its health check at the canonical URL, and an Actions
 // job, picked up by the runner and run in a job container, reached the
 // canonical URL too. On failure it tears down whatever it started and
@@ -191,7 +192,7 @@ func (s *Stack) start(ctx context.Context) error {
 	}
 	for _, ref := range []string{ForgejoImage, RunnerImage} {
 		logf("forgejo-dev: pulling %s", ref)
-		if err := s.cfg.Engine.PullImage(ctx, ref); err != nil {
+		if err := pullWithRetry(ctx, s.cfg.Engine, ref, pullRetryDelays, logf); err != nil {
 			return fmt.Errorf("startup: %w", err)
 		}
 	}
