@@ -244,6 +244,21 @@ jobs:
         with:
           go-version-file: go.mod
 
+      # Every dev scenario vendors a runner built from this checkout, and the
+      # first wave of them builds at the same moment. One build beforehand
+      # leaves the packages in the Go cache, so those builds only link. The
+      # flags match crossCompileArgs (internal/binary); if they drift apart,
+      # this step stops helping and nothing else changes. The stage run (push)
+      # vendors no build.
+      - name: Fill the Go cache for the vendored runner
+        if: steps.changes.outputs.relevant != 'false' && github.event_name != 'push'
+        continue-on-error: true
+        env:
+          GOOS: linux
+          GOARCH: amd64
+          CGO_ENABLED: "0"
+        run: go build -trimpath -tags fullsend_runner -ldflags "-s -w" -o /dev/null ./cmd/fullsend/
+
       - name: Authenticate to GCP
         if: steps.changes.outputs.relevant != 'false'
         uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
