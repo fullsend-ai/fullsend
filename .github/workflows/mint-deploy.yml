@@ -1,5 +1,5 @@
 # Deploys the public mint Worker only after the live STAGE behaviour suite
-# passes. Automatic runs use the default hostname; manual runs select a hostname.
+# passes. Automatic runs promote to production; manual runs select a hostname.
 name: Deploy Mint
 
 on:
@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
     inputs:
       domain:
-        description: Transitional hostname input; trusted code currently allows only the two supported mint domains.
+        description: Deployment hostname; production is automatic after the initial manual cutover.
         required: true
         type: string
         default: pre-prod-mint.fullsend.sh
@@ -18,7 +18,7 @@ on:
 permissions: {}
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'workflow_run' && 'pre-prod-mint.fullsend.sh' || inputs.domain }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'workflow_run' && 'mint.fullsend.sh' || inputs.domain }}
   cancel-in-progress: false
 
 jobs:
@@ -34,8 +34,8 @@ jobs:
       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
     runs-on: ubuntu-24.04
     timeout-minutes: 45
-    # Use prod for both hostnames. The pre-prod hostname is a temporary target
-    # for validating the GCP-to-Cloudflare migration, not a separate environment.
+    # Use prod for both hostnames. Automatic deployments promote to production;
+    # pre-prod remains available as a manual validation target.
     environment: prod
     permissions:
       actions: read
@@ -52,7 +52,7 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           GH_TOKEN: ${{ github.token }}
-          DOMAIN: ${{ github.event_name == 'workflow_run' && 'pre-prod-mint.fullsend.sh' || inputs.domain }}
+          DOMAIN: ${{ github.event_name == 'workflow_run' && 'mint.fullsend.sh' || inputs.domain }}
           DEPLOY_SHA: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
           RUN_EVENT: ${{ github.event.workflow_run.event }}
           RUN_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
@@ -82,7 +82,7 @@ jobs:
           if [[ "$EVENT_NAME" == "workflow_run" ]]; then
             if [[ "$RUN_EVENT" != "push" || "$RUN_CONCLUSION" != "success" || \
               "$RUN_HEAD_BRANCH" != "main" || "$RUN_REPOSITORY" != "$GITHUB_REPOSITORY" || \
-              "$RUN_HEAD_REPOSITORY" != "$GITHUB_REPOSITORY" || "$DOMAIN" != "pre-prod-mint.fullsend.sh" ]]; then
+              "$RUN_HEAD_REPOSITORY" != "$GITHUB_REPOSITORY" || "$DOMAIN" != "mint.fullsend.sh" ]]; then
               echo "::error::Refusing an E2E run that is not a successful same-repository push to main"
               exit 1
             fi
@@ -106,10 +106,6 @@ jobs:
               worker_name="pre-prod-mint"
               ;;
             mint.fullsend.sh)
-              if [[ "$EVENT_NAME" != "workflow_dispatch" ]]; then
-                echo "::error::The production hostname is available only through manual dispatch"
-                exit 1
-              fi
               worker_name="fullsend-mint"
               ;;
             *)
