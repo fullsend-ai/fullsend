@@ -259,7 +259,7 @@ func readUserJiraCallerWorkflow(ctx context.Context, resolved ResolvedConfig, re
 	if !hasRef || len(parts) != 3 || refResolver == nil {
 		return nil, false, nil
 	}
-	content, err = refResolver.client.GetFileContentAtRef(ctx, parts[0], parts[1], parts[2], ref)
+	content, err = refResolver.GetFileContentAtRef(ctx, parts[0], parts[1], parts[2], ref)
 	return content, true, err
 }
 

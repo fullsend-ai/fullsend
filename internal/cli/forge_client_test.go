@@ -3,6 +3,7 @@ package cli
 import (
 	"testing"
 
+	gh "github.com/fullsend-ai/fullsend/internal/forge/github"
 	gl "github.com/fullsend-ai/fullsend/internal/forge/gitlab"
 	"github.com/fullsend-ai/fullsend/internal/repos"
 	"github.com/spf13/cobra"
@@ -141,6 +142,25 @@ func TestNewForgeClientFactory_WithManifestURLs(t *testing.T) {
 	glCfg, err := factory.ConfigFor(repos.ForgeGitLab)
 	require.NoError(t, err)
 	assert.NotNil(t, glCfg.Client)
+}
+
+func TestForgeClientFactory_AnonymousUpstreamClient(t *testing.T) {
+	// No GitHub token: the anonymous client still targets the configured
+	// GitHub host and carries no credentials (#10512).
+	t.Setenv("GH_TOKEN", "")
+	t.Setenv("GITHUB_TOKEN", "")
+	t.Setenv("GITHUB_API_URL", "")
+	m := &repos.Manifest{Version: 1, GitHub: &repos.PlatformConfig{URL: "https://ghes.example.com"}}
+
+	factory, ok := newForgeClientFactory("", m).(repos.AnonymousUpstreamClientFactory)
+	require.True(t, ok, "the CLI factory builds anonymous upstream clients")
+	client, ok := factory.AnonymousUpstreamClient().(*gh.LiveClient)
+	require.True(t, ok)
+	assert.Equal(t, "https://ghes.example.com/api/v3", client.BaseURL())
+	assert.True(t, client.PrefersGitProtocolRefLookup(), "the client has no token")
+
+	defaultFactory := newForgeClientFactory("", nil).(repos.AnonymousUpstreamClientFactory)
+	assert.Equal(t, "https://api.github.com", defaultFactory.AnonymousUpstreamClient().(*gh.LiveClient).BaseURL())
 }
 
 func TestNewForgeClientFactory_CapturesManifestGitLabURL(t *testing.T) {

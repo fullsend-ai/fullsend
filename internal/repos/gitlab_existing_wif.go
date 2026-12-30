@@ -210,7 +210,7 @@ func checkPinnedServiceAccountSupport(ctx context.Context, resolved ResolvedConf
 		return nil
 	}
 	repo := resolved.Owner + "/" + resolved.Repo
-	content, err := refResolver.client.GetFileContentAtRef(ctx, shimOwner, shimRepo, gitlabAgentJobScriptUpstreamPath, rref.manifestRef)
+	content, err := refResolver.GetFileContentAtRef(ctx, shimOwner, shimRepo, gitlabAgentJobScriptUpstreamPath, rref.manifestRef)
 	if err != nil {
 		return fmt.Errorf("%s: fetching %s at %s to verify inference.service_account support: %w", repo, gitlabAgentJobScriptPath, rref.manifestRef, err)
 	}

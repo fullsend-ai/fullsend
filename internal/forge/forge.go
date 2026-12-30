@@ -553,6 +553,23 @@ func IsDefinitiveRejection(err error) bool {
 	return false
 }
 
+// IsRateLimited reports whether err is a forge rate-limit rejection, such
+// as an exhausted GitHub request quota. Forge-specific error types
+// implement IsRateLimited() bool to report this.
+func IsRateLimited(err error) bool {
+	if err == nil {
+		return false
+	}
+	type rateLimitReporter interface {
+		IsRateLimited() bool
+	}
+	var rr rateLimitReporter
+	if errors.As(err, &rr) {
+		return rr.IsRateLimited()
+	}
+	return false
+}
+
 // ErrNotSupported indicates that the forge implementation does not
 // support the requested operation.
 var ErrNotSupported = errors.New("operation not supported by this forge")

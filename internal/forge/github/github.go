@@ -450,6 +450,13 @@ func IsRateLimitError(err error) bool {
 	return false
 }
 
+// IsRateLimited reports whether the API error is a rate-limit rejection
+// (see IsRateLimitError). This method satisfies the rateLimitReporter
+// interface used by forge.IsRateLimited.
+func (e *APIError) IsRateLimited() bool {
+	return IsRateLimitError(e)
+}
+
 // graphQLServerErrorPrefix starts the message GitHub sends, with an
 // empty type, when a GraphQL query fails on its side ("Something went
 // wrong while executing your query on <time>. Please include `<id>`
