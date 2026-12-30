@@ -1048,6 +1048,125 @@ func TestLookupHostAtNameservers(t *testing.T) {
 	require.ErrorContains(t, err, "no nameservers found for trycloudflare.com")
 }
 
+// stalledNameserver accepts TCP connections and never answers. It
+// returns the server's port.
+func stalledNameserver(t *testing.T) string {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	var mu sync.Mutex
+	var conns []net.Conn
+	t.Cleanup(func() {
+		_ = l.Close()
+		mu.Lock()
+		defer mu.Unlock()
+		for _, c := range conns {
+			_ = c.Close()
+		}
+	})
+	go func() {
+		for {
+			conn, err := l.Accept()
+			if err != nil {
+				return
+			}
+			mu.Lock()
+			conns = append(conns, conn)
+			mu.Unlock()
+		}
+	}()
+	_, port, err := net.SplitHostPort(l.Addr().String())
+	require.NoError(t, err)
+	return port
+}
+
+func TestAwaitQuickTunnelHost_LookupBudget(t *testing.T) {
+	// stalls returns a lookup that gives up with a plain timeout error
+	// (not marked unreachable) once its own context is done.
+	stalls := func(ctx context.Context, _ string) ([]string, error) {
+		<-ctx.Done()
+		return nil, &net.DNSError{Err: "i/o timeout", IsTimeout: true}
+	}
+	poll := func(ctx context.Context) func(string, func() (bool, error)) error {
+		return func(_ string, check func() (bool, error)) error {
+			for ctx.Err() == nil {
+				done, err := check()
+				if err != nil || done {
+					return err
+				}
+			}
+			return ctx.Err()
+		}
+	}
+
+	t.Run("per-lookup timeout with a live outer context falls back", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		system := 0
+		fallback := func(context.Context, string) ([]string, error) {
+			system++
+			return []string{"192.0.2.1"}, nil
+		}
+		require.NoError(t, awaitQuickTunnelHost(ctx, "abc-def.trycloudflare.com", stalls, fallback,
+			50*time.Millisecond, func(string, ...any) {}, poll(ctx)))
+		assert.Equal(t, 1, system)
+	})
+	t.Run("outer deadline does not fall back", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+		fallback := func(context.Context, string) ([]string, error) {
+			t.Error("fallback used after the outer deadline")
+			return nil, errors.New("unexpected")
+		}
+		err := awaitQuickTunnelHost(ctx, "abc-def.trycloudflare.com", stalls, fallback,
+			time.Minute, func(string, ...any) {}, poll(ctx))
+		require.Error(t, err)
+		assert.True(t, quickTunnelHostUnresolved(err))
+	})
+}
+
+func TestAwaitQuickTunnelHost_StalledNameserverFallsBack(t *testing.T) {
+	port := stalledNameserver(t)
+	nss := func(context.Context, string) ([]*net.NS, error) {
+		return []*net.NS{{Host: "127.0.0.1."}}, nil
+	}
+	direct := func(ctx context.Context, host string) ([]string, error) {
+		return lookupHostAtNameservers(ctx, nss, port, host)
+	}
+
+	// A per-lookup budget that runs out while the caller's context is
+	// live falls back to the system resolver instead of polling the
+	// stalled nameserver again.
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	var logs []string
+	logf := func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) }
+	poll := func(_ string, check func() (bool, error)) error {
+		for ctx.Err() == nil {
+			done, err := check()
+			if err != nil || done {
+				return err
+			}
+		}
+		return ctx.Err()
+	}
+	directCalls, system := 0, 0
+	countingDirect := func(ctx context.Context, host string) ([]string, error) {
+		directCalls++
+		return direct(ctx, host)
+	}
+	fallback := func(context.Context, string) ([]string, error) {
+		system++
+		return []string{"192.0.2.1"}, nil
+	}
+	require.NoError(t, awaitQuickTunnelHost(ctx, "abc-def.trycloudflare.com", countingDirect, fallback,
+		200*time.Millisecond, logf, poll))
+	assert.Equal(t, 1, directCalls)
+	assert.Equal(t, 1, system)
+	require.Len(t, logs, 1)
+	assert.Contains(t, logs[0], "cannot reach the trycloudflare.com nameservers")
+}
+
 func TestScrubTokenInTree_FailsClosed(t *testing.T) {
 	dir := t.TempDir()
 	token := "s3cr3t-token-value"

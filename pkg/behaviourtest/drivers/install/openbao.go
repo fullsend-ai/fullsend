@@ -804,7 +804,7 @@ func (b *openBao) awaitTunnel(ctx context.Context, metricsURL string) (string, e
 	logf := func(format string, args ...any) {
 		b.logf("[openbao] "+format, args...)
 	}
-	err = awaitQuickTunnelHost(ctx, host, b.lookupHost, b.systemLookupHost, logf,
+	err = awaitQuickTunnelHost(ctx, host, b.lookupHost, b.systemLookupHost, quickTunnelLookupTimeout, logf,
 		func(what string, check func() (bool, error)) error {
 			return b.poll(ctx, what, b.tunnelTimeout, check)
 		})

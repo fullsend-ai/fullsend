@@ -235,6 +235,17 @@ func lookupSystemHost(ctx context.Context, host string) ([]string, error) {
 	return net.DefaultResolver.LookupHost(ctx, host)
 }
 
+// contextDone reports whether ctx is cancelled or past its deadline. A
+// network read stopped by the deadline can return before the context's
+// own timer marks it done, so the deadline is compared to the clock too.
+func contextDone(ctx context.Context) bool {
+	if ctx.Err() != nil {
+		return true
+	}
+	deadline, ok := ctx.Deadline()
+	return ok && !time.Now().Before(deadline)
+}
+
 // lookupHostAtNameservers looks host up at every nameserver of
 // quickTunnelZone (found with lookupNS, queried on port) and returns its
 // addresses only when every nameserver has them. Queries use DNS over
@@ -279,7 +290,7 @@ func lookupHostAtNameservers(ctx context.Context, lookupNS func(context.Context,
 			// answer in time is unreachable too, unless the caller's
 			// own deadline is what ran out.
 			var dnsErr *net.DNSError
-			if errors.As(err, &dnsErr) && dnsErr.IsTimeout && ctx.Err() == nil {
+			if errors.As(err, &dnsErr) && dnsErr.IsTimeout && !contextDone(ctx) {
 				unreachable = true
 			}
 			if unreachable {
@@ -717,7 +728,7 @@ func (c *traceCollector) awaitHostResolves(ctx context.Context, host string) err
 	logf := func(format string, args ...any) {
 		c.logf("[trace-collector] "+format, args...)
 	}
-	return awaitQuickTunnelHost(ctx, host, c.lookupHost, c.systemLookupHost, logf,
+	return awaitQuickTunnelHost(ctx, host, c.lookupHost, c.systemLookupHost, quickTunnelLookupTimeout, logf,
 		func(what string, check func() (bool, error)) error { return c.poll(ctx, what, check) })
 }
 
@@ -725,28 +736,41 @@ func (c *traceCollector) awaitHostResolves(ctx context.Context, host string) err
 // lookup cannot reach the quick-tunnel nameservers (blocked outbound DNS,
 // for example), it logs that once and checks with fallback instead; with
 // no fallback the failure is an ordinary unresolved lookup. poll runs
-// check until it reports done or its timeout elapses.
+// check until it reports done or its timeout elapses. Each check gets
+// lookupTimeout.
+//
+// A direct lookup that runs out of lookupTimeout while ctx is still live
+// is treated as unreachable nameservers too (as when one stalled
+// nameserver uses up the whole budget), so the wait falls back instead
+// of retrying direct DNS until its own timeout.
 //
 // A timeout, or a deadline of ctx, is returned marked as an
 // infrastructure failure (quickTunnelUnresolvedReason) that names the
 // host and the last lookup error. A cancelled ctx returns its error
 // unmarked.
-func awaitQuickTunnelHost(ctx context.Context, host string, lookup, fallback hostResolver, logf func(string, ...any), poll func(what string, check func() (bool, error)) error) error {
+func awaitQuickTunnelHost(ctx context.Context, host string, lookup, fallback hostResolver, lookupTimeout time.Duration, logf func(string, ...any), poll func(what string, check func() (bool, error)) error) error {
 	var lastErr error
 	direct := true
 	what := fmt.Sprintf("cloudflared quick tunnel host %q to resolve", host)
 	err := poll(what, func() (bool, error) {
-		lctx, cancel := context.WithTimeout(ctx, quickTunnelLookupTimeout)
+		lctx, cancel := context.WithTimeout(ctx, lookupTimeout)
 		defer cancel()
 		resolve := lookup
 		if !direct {
 			resolve = fallback
 		}
 		addrs, err := resolve(lctx, host)
+		// The per-lookup budget ran out while the caller's context is
+		// still live: a nameserver accepted the connection but never
+		// answered, which is unreachable, not "no such host".
+		if direct && err != nil && !contextDone(ctx) && contextDone(lctx) &&
+			!errors.Is(err, errNameserversUnreachable) {
+			err = fmt.Errorf("%w: %w", errNameserversUnreachable, err)
+		}
 		if direct && fallback != nil && errors.Is(err, errNameserversUnreachable) {
 			direct = false
 			logf("cannot reach the %s nameservers (%v); checking the tunnel host with the system resolver instead", quickTunnelZone, err)
-			fctx, fcancel := context.WithTimeout(ctx, quickTunnelLookupTimeout)
+			fctx, fcancel := context.WithTimeout(ctx, lookupTimeout)
 			defer fcancel()
 			addrs, err = fallback(fctx, host)
 		}
