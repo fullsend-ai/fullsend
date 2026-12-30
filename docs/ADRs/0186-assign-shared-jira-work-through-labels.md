@@ -93,8 +93,8 @@ the setting, nothing changes.
    step not done within the backfill window stops with `needs-human`. Each
    candidate removes its own `candidate:` label once it has nothing left to do
    for the request: the step stopped with `needs-human`, or targets are set and
-   it is not one, or it acted on the request as a target. A new request
-   registers candidates again.
+   it is not one, or it saved its checkpoint past the request as a target. A
+   new request registers candidates again.
 3. **Lead failures are bounded.** The next elected lead retries a temporary
    failure. A fatal failure, or five failed turns, stops the step with
    `needs-human` and a comment. A new request starts fresh. If no eligible
@@ -113,14 +113,15 @@ the setting, nothing changes.
    original addition of `fs:code:ready` in Jira's changelog, not on the
    current labels. Until targets are set, `repo-finder` is the open step, and
    item 2's search finds the issue. Each target keeps its checkpoint before
-   that addition until it acts on the request. Its own checkpoint gives
-   at-least-once delivery, as for all polling
-   ([ADR 0063](0063-polling-based-work-discovery.md),
-   [ADR 0132](0132-occurrence-aware-shared-poller-state.md)): the same addition
-   is dispatched again only if the poller persists the dispatch and then fails
-   to save its checkpoint. That cycle fails visibly, and
+   that addition until it acts on the request. Delivery has the guarantees of
+   Jira polling today, neither exactly once nor at least once. A target
+   dispatches the same addition again if it saves the dispatch batch and then
+   fails to save its checkpoint; that cycle fails visibly, and
    [ADR 0106](0106-serialize-agent-runs-and-coalesce-subsequent-events.md)
-   runs the second run after the first. No agent repeats the request, so the
+   runs the second run after the first. A target loses the request in the
+   hand-off cases that ADR 0085 accepts on GitHub: the dispatch step fails
+   after checkpoints are committed, or GitHub discards the job output. No
+   agent repeats the request, so the
    existing dispatch authorization applies unchanged and
    [ADR 0172](0172-let-bot-added-labels-start-agents-on-jira.md) needs no
    exception. On an issue without a target, it starts `repo-finder` first.
@@ -166,9 +167,12 @@ covered, because fullsend does not read Jira for it.
 - The lock is best effort, because Jira has no conditional update. A rare double
   run wastes tokens and can add a second comment; the check before writing leaves
   only a brief window in which both could set targets.
-- Delivery is at least once. A failed checkpoint write can start a second code
-  run in the same target, so code runs must stay safe to repeat, as ADR 0063
-  already expects.
+- Delivery is neither exactly once nor at least once. A failed checkpoint write
+  can start a second code run in the same target, so code runs must stay safe
+  to repeat, as ADR 0063 already expects. A lost request shows as a target
+  with no run. A person recovers it by adding `fs:code:ready` again with
+  `force-target:` naming only that repository; otherwise every target runs the
+  request again.
 - Triage never waits for a particular kind of repository. If any candidate is
   private, `repo-finder` needs a private candidate that keeps polling. When
   none takes the lead, `repo-finder` waits for a person with `needs-human`,
