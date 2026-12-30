@@ -310,6 +310,7 @@ jobs:
 
           ACTION=""
           CLOSER=""
+          READY_BY=""
           case "${STATE}" in
             closed)
               CLOSED_AT=$(jq -r '.closed_at // ""' "${PR_FILE}")
@@ -328,12 +329,17 @@ jobs:
               fi
               ;;
             open)
-              READY_AT=$(jq -r '.created_at // ""' <<<"$(last_event '.event == "ready_for_review"')")
+              READY_EVENT=$(last_event '.event == "ready_for_review"')
+              READY_AT=$(jq -r '.created_at // ""' <<<"${READY_EVENT}")
               CREATED_AT=$(jq -r '.created_at // ""' "${PR_FILE}")
               if [[ -n "${CREATED_AT}" ]] && within "${CREATED_AT}"; then
                 ACTION="opened"
               elif [[ -n "${READY_AT}" ]] && within "${READY_AT}"; then
                 ACTION="ready_for_review"
+                # Only the matched timeline event identifies who marked it
+                # ready. Missing evidence leaves the trigger mode unknown.
+                READY_BY=$(jq -r '.actor.login // ""' <<<"${READY_EVENT}")
+                [[ "${READY_BY}" =~ ^[A-Za-z0-9-]+(\[bot\])?$ ]] || READY_BY=""
               else
                 ACTION="synchronize"
               fi
@@ -361,6 +367,7 @@ jobs:
             echo "action=${ACTION}"
             echo "author=${AUTHOR}"
             echo "closer=${CLOSER}"
+            echo "ready_by=${READY_BY}"
             echo "pr_file=${PR_FILE}"
             echo "pr_json<<${DELIM}"
             echo "${PR_JSON}"
@@ -1095,6 +1102,7 @@ jobs:
           ROUTE_AGENT: ${{ steps.cel-opt-in.outputs.agent }}
           FULLSEND_MINT_URL: ${{ inputs.mint_url }}
           FORK_PR_FILE: ${{ steps.fork-pr.outputs.pr_file }}
+          FORK_PR_READY_BY: ${{ steps.fork-pr.outputs.ready_by }}
           ROUTED_ACTION: ${{ steps.bash-route.outputs.event_action }}
           ROUTED_SENDER: ${{ steps.bash-route.outputs.event_sender }}
           WR_ACTOR_LOGIN: ${{ github.event.workflow_run.actor.login }}
@@ -1117,13 +1125,15 @@ jobs:
           # "Determine stage" rebuilt from the API (see "Resolve fork pull
           # request"): the PR as the API returns it, the action, and the
           # author or closer as the sender for authorization and CEL.
-          # For modes, pass GitHub's original stub actor separately. The
-          # rerun initiator and fork-controlled artifacts are never used.
+          # For modes, the CLI checks the original run actor against the
+          # API record of the action. A run alone cannot prove who pushed.
           if [[ "${GITHUB_EVENT_NAME:-}" == "workflow_run" ]]; then
             FORK_PR_EVENT="$(dirname "${FORK_PR_FILE}")/event.json"
             jq -n --slurpfile pr "${FORK_PR_FILE}" --arg action "${ROUTED_ACTION}" --arg sender "${ROUTED_SENDER}" \
+              --arg ready_by "${FORK_PR_READY_BY:-}" \
               --arg login "${WR_ACTOR_LOGIN:-}" --arg type "${WR_ACTOR_TYPE:-}" '
               {action: $action, pull_request: $pr[0],
+               ready_for_review_by: $ready_by,
                workflow_run: {actor: {login: $login, type: $type}},
                repository: $pr[0].base.repo,
                sender: {login: $sender, type: (if ($sender | endswith("[bot]")) then "Bot" else "User" end)}}' > "${FORK_PR_EVENT}"

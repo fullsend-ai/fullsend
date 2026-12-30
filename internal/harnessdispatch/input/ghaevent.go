@@ -245,17 +245,8 @@ func mapPREvent(ev *normevent.Event, raw map[string]any, action, actorID string)
 	ev.Actor.IsEntityAssignee = isAssignee(pr, actorID)
 	ev.State.Labels = labelNames(pr)
 	ev.State.ChangeProposal = changeProposalFromPR(pr)
-	// The fork workflow keeps the author/closer as sender for the existing
-	// authorization and CEL contract. Only the original run's actor tells
-	// us who triggered the event. A rerun or a PR author is no substitute.
 	if run := nestedMap(raw, "workflow_run"); run != nil && ev.State.ChangeProposal.IsFork {
-		login := stringField(run, "actor", "login")
-		ev.TriggerActor = &normevent.Actor{
-			ID: login, Kind: githubActorKind(login, stringField(run, "actor", "type")),
-		}
-		if action == "closed" && !strings.EqualFold(login, actorID) {
-			ev.TriggerActor = &normevent.Actor{}
-		}
+		ev.TriggerActor = forkTriggerActor(raw, run, action)
 	}
 
 	switch action {
@@ -294,6 +285,27 @@ func mapPREvent(ev *normevent.Event, raw map[string]any, action, actorID string)
 		ev.Transition.Kind = normevent.TransitionUpdated
 	}
 	return ev, nil
+}
+
+// A fork controls which events start the stub. Only use its original run
+// actor when GitHub's record of the reconstructed action confirms the login.
+// An inferred synchronize has no push record. An empty actor (never nil)
+// keeps modes from falling back to the sender used by authorization and CEL.
+func forkTriggerActor(raw, run map[string]any, action string) *normevent.Actor {
+	var expected string
+	switch action {
+	case "opened":
+		expected = stringField(raw, "pull_request", "user", "login")
+	case "ready_for_review":
+		expected = stringField(raw, "ready_for_review_by")
+	case "closed":
+		expected = stringField(raw, "sender", "login") // API-verified closer
+	}
+	login := stringField(run, "actor", "login")
+	if expected == "" || !strings.EqualFold(login, expected) {
+		return &normevent.Actor{}
+	}
+	return &normevent.Actor{ID: login, Kind: githubActorKind(login, stringField(run, "actor", "type"))}
 }
 
 func mapIssueCommentEvent(ctx context.Context, opts GHAEventOptions, ev *normevent.Event, raw map[string]any, action, actorID string) (*normevent.Event, error) {

@@ -608,9 +608,13 @@ on, routing is unchanged. When both are off, every automatic event is skipped.
 Triage adding `fs:code:ready` is a bot event for Code, so `bot: false` on Code
 skips that handoff.
 
-For a fork pull request, the workflow uses the original run's actor to
-classify the event. The existing permission checks still use the pull
-request author or closer. If the workflow cannot read either configuration
+For a reconstructed fork pull request, the original run's actor must match
+the opener, the account that marked the PR ready, or the closer for the
+corresponding action. The workflow cannot verify who pushed an inferred
+`synchronize` event, so it skips that event when only one of `human` and
+`bot` is on. Permission checks still use the PR author or closer.
+
+If the workflow cannot read either configuration
 layer, it asks the CLI to decide. If that also fails, it skips the stage.
 Before using these settings, update the workflow and CLI together, including
 any vendored binary. See [Pinned configuration schemas](../../cli/repos.md#configuration-schema-of-a-pinned-ref).

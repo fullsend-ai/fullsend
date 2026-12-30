@@ -905,17 +905,21 @@ func TestLoadGHAEvent_UnclassifiedActorKind(t *testing.T) {
 
 func TestLoadGHAEvent_ForkRunActor(t *testing.T) {
 	for _, tc := range []struct {
-		name, head, action string
-		human, bot         bool
+		name, head, action, readyBy string
+		human, bot                  bool
 	}{
-		{"fork pusher is distinct from author", "fork/r", "synchronize", false, true},
-		{"run does not confirm the closer", "fork/r", "closed", false, false},
-		{"same-repo PR uses its sender", "o/r", "synchronize", true, false},
+		{"inferred sync does not prove who pushed", "fork/r", "synchronize", "", false, false},
+		{"run does not confirm the opener", "fork/r", "opened", "", false, false},
+		{"missing ready event actor", "fork/r", "ready_for_review", "", false, false},
+		{"ready event confirms the bot", "fork/r", "ready_for_review", "Robot", false, true},
+		{"run does not confirm the closer", "fork/r", "closed", "", false, false},
+		{"same-repo PR uses its sender", "o/r", "synchronize", "", true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			raw := map[string]any{
-				"action": tc.action,
-				"sender": map[string]any{"login": "alice", "type": "User"},
+				"action":              tc.action,
+				"ready_for_review_by": tc.readyBy,
+				"sender":              map[string]any{"login": "alice", "type": "User"},
 				"workflow_run": map[string]any{
 					"actor":            map[string]any{"login": "robot", "type": "Bot"},
 					"triggering_actor": map[string]any{"login": "maintainer", "type": "User"},
@@ -934,6 +938,7 @@ func TestLoadGHAEvent_ForkRunActor(t *testing.T) {
 			assert.Equal(t, "alice", ev.Actor.ID)
 			assert.Equal(t, tc.human, triggermode.Decide("review", triggermode.Modes{Human: true}, ev).Allow)
 			assert.Equal(t, tc.bot, triggermode.Decide("review", triggermode.Modes{Bot: true}, ev).Allow)
+			assert.True(t, triggermode.Decide("review", triggermode.Modes{Human: true, Bot: true}, ev).Allow)
 		})
 	}
 }
