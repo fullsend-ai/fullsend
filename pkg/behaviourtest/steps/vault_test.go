@@ -395,6 +395,7 @@ func TestThenTraceCollectorReceived(t *testing.T) {
 	err := thenTraceCollectorReceived(ctx, w, "a")
 	require.ErrorContains(t, err, "received no trace")
 	assert.Contains(t, err.Error(), "openbao")
+	assert.Contains(t, err.Error(), "quick tunnel")
 
 	w.Driver = &fakeTraceDriver{running: true, err: errors.New("io")}
 	require.ErrorContains(t, thenTraceCollectorReceived(ctx, w, "a"), "io")

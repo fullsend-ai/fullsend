@@ -1337,14 +1337,33 @@ The tested fullsend workflows run on separate GitHub-hosted runners, so the suit
 1. Generate a random bearer token for the job. The token is registered with the process secret redactor. It is never placed on a command line, in a file or on stdout. In particular it is not announced with `::add-mask::`: the step log is tee'd into the artifact directory, and a suite killed by the timeout never runs the scrub, so that line would leave the raw token in the uploaded log.
 2. Start the OpenTelemetry Collector (`otelcol-contrib`) with Podman. Its OTLP/HTTP receiver is published on `127.0.0.1` of the CI worker and requires the token through the `bearertokenauth` extension. The file exporter writes received traces as OTLP/JSON lines, one file per trace ID (`/traces/trace-<trace ID>.jsonl`). The file exporter can only route by a resource attribute, so the traces pipeline first copies each span's trace ID into a temporary `bt.trace_id` span attribute (`transform` processor) and promotes it to a resource attribute (`groupbyattrs` processor). Spans of one trace that arrive in different OTLP requests are appended to the same file, and different trace IDs never share a file.
 3. Probe the receiver. Startup fails unless a request without a token and a request with a wrong token are both rejected and the job token is accepted.
-4. Start a Cloudflare quick tunnel (`cloudflared` container) that gives the receiver a public HTTPS endpoint under `trycloudflare.com`, so the token is protected by TLS in transit.
+4. Start a Cloudflare quick tunnel (`cloudflared` container) that gives the
+   receiver a public HTTPS endpoint under `trycloudflare.com`, so TLS protects
+   the token in transit. After `cloudflared` registers the tunnel, wait until
+   its hostname resolves at the `trycloudflare.com` authoritative nameservers.
+   The suite bypasses the worker's caching resolver, so the worker cannot cache
+   an early "no such host" answer. Cloudflare can take minutes to publish a
+   registered tunnel's hostname. If the hostname does not resolve within the
+   wait, the suite replaces the tunnel once. If the replacement fails the same
+   way, or the start deadline runs out, startup fails with an error that names
+   the hostname, and no repository points at the tunnel. If the worker cannot
+   reach the nameservers (for example, outbound DNS is blocked), the suite logs
+   that and checks the hostname with the system resolver instead.
 5. On every `AllocateLease`, set the leased repository's `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` variable to the tunnel endpoint (path `/v1/traces`) and its `OTEL_EXPORTER_OTLP_TRACES_HEADERS` secret to `Authorization=Bearer%20<token>`. The reusable workflows already forward both to `fullsend`. Deleting the repository at deallocation removes both.
 
 `NewRepoPoolCFMintPreviews` starts the collector before it deploys the preview mint and points the mint at it too: it writes `Authorization=Bearer%20<token>` to a private (`0600`) temporary file, runs `fullsend mint deploy` with `--otlp-traces-endpoint <tunnel endpoint>` and `--otlp-headers-file <file>`, and deletes the file once the deploy returns. The token reaches the Worker only as the version-scoped `MINT_OTLP_HEADERS` secret (see [`mint deploy` tracing](../../cli/mint.md#tracing)). Workflow and mint spans share trace IDs through `traceparent` propagation, so each `trace-<trace ID>.jsonl` file holds the mint's server and stage spans next to the workflow spans that called it. If the mint deploy fails, the collector is stopped before the factory returns. `NewRepoPoolCFMintStage` does not configure its mint: the stage mint is a durable Worker shared across runs, so it is not pointed at a per-job collector.
 
 `Driver.Finalize` stops the tunnel, then stops the Collector with a grace period so it flushes, and removes both containers. It then copies every `trace-<trace ID>.jsonl` file and `collector.log` to `otel-collector/` under `BEHAVIOUR_ARTIFACT_DIR` (mode `0600`) and overwrites every literal occurrence of the token in files under `BEHAVIOUR_ARTIFACT_DIR` with a mask of the same length. The scrub matches raw bytes only, so it does not look inside compressed or archived files. Existing files and symlinks at the destination are replaced, never written through. If the traces cannot be copied, the source files are kept and the next `Stop` call retries the copy. If the collector fails to start and its cleanup also fails, `Finalize` retries that cleanup. The overwrite is done in place, so a file that did capture the token keeps its size and offsets. Cleanup runs under its own bounded timeout, and if removing a container fails it is retried by the next `Stop` call. Finalize runs in `t.Cleanup` within the `make behaviour-test` step, which ends before the workflow's redaction and `behaviour-artifacts-*` upload steps, whether the suite passed or failed. The trace files then pass through the redaction step like any other artifact. The trace files work with `hack/upload-traces.sh` (see [tracing.md](tracing.md)) if you want to replay them into a trace backend.
 
-`BEHAVIOUR_TRACE_COLLECTOR` controls the collector. When unset, it runs only in GitHub Actions and only when `BEHAVIOUR_ARTIFACT_DIR` is set. Set it to `true` to run the collector locally (requires Podman and `BEHAVIOUR_ARTIFACT_DIR`), or `false` to turn it off. Trace collection is diagnostic: if the collector cannot start (no Podman, image pull or tunnel failure), the suite logs a warning and runs without it. If a repository cannot be configured, the suite logs that and continues. A suite killed by the `go test` timeout skips `t.Cleanup`, so no trace files are saved for that run.
+`BEHAVIOUR_TRACE_COLLECTOR` controls the collector. When unset, it runs only in
+GitHub Actions and only when `BEHAVIOUR_ARTIFACT_DIR` is set. Set it to `true`
+to run the collector locally (requires Podman and `BEHAVIOUR_ARTIFACT_DIR`), or
+`false` to turn it off. Trace collection is diagnostic: if the collector cannot
+start (no Podman, image pull or tunnel failure, including a tunnel hostname
+that does not resolve), the suite logs a warning and runs without it. If a
+repository cannot be configured, the suite logs that and continues. A suite
+killed by the `go test` timeout skips `t.Cleanup`, so no trace files are saved
+for that run.
 
 To check the per-trace routing against the pinned Collector image, run `BT_OTELCOL_INTEGRATION=1 go test ./pkg/behaviourtest/drivers/install -run PerTraceFilesWithRealCollector` (requires Podman). The test sends interleaved spans of two trace IDs across several export requests and verifies that every span is preserved and each trace ID has its own file. The test is skipped otherwise.
 
@@ -1371,8 +1390,11 @@ start it.
 4. Start a Cloudflare tunnel to give the server a public HTTPS address, as
    Vault connections require: a per-run [named tunnel](#named-tunnel) when
    `CLOUDFLARE_TUNNEL_API_TOKEN` and `CLOUDFLARE_TUNNEL_ZONE` are both set,
-   otherwise a quick tunnel. The address goes into trusted base
-   configuration as the connection's `vault_address`.
+   otherwise a quick tunnel. A quick tunnel's hostname must resolve before
+   the suite uses it, as in
+   [trace collection](#job-scoped-trace-collection); a hostname that does not
+   resolve in time makes the suite replace the tunnel. The address goes into
+   trusted base configuration as the connection's `vault_address`.
 5. Enable a stdout audit device and record the `traceparent` and `tracestate`
    request headers unhashed. OpenBao has no OpenTelemetry support, so this
    is how a request is correlated with a trace: the Fullsend Vault client

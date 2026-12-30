@@ -295,6 +295,9 @@ func newTestOpenBao(t *testing.T, f *fakeBao, p *fakePodman) (*openBao, *[]strin
 		tunnelAttempts: openBaoTunnelAttempts,
 		tunnelTimeout:  5 * time.Second,
 		sleep:          func(context.Context, time.Duration) error { return nil },
+		lookupHost: func(context.Context, string) ([]string, error) {
+			return []string{"192.0.2.1"}, nil
+		},
 	}
 	return b, &logs
 }
@@ -589,6 +592,59 @@ func TestOpenBaoStart_RetriesStalledTunnel(t *testing.T) {
 	assert.Contains(t, joined, b.tunnelName+" output after attempt 1 of 3:\nERR failed to request quick tunnel (tunnel 1)")
 	assert.Contains(t, joined, "attempt 1 of 3 failed: timed out after 100ms waiting for cloudflared quick tunnel; retrying with a new tunnel")
 	assert.NotContains(t, joined, b.rootToken)
+}
+
+func TestOpenBaoStart_WaitsForTunnelHostToResolve(t *testing.T) {
+	f := newFakeBao(t)
+	p := &fakePodman{}
+	b, _ := newTestOpenBao(t, f, p)
+	r := &flakyResolver{failures: 3}
+	b.lookupHost = r.lookup
+
+	require.NoError(t, b.Start(context.Background()))
+	t.Cleanup(func() { _ = b.Stop(context.Background()) })
+	assert.Len(t, r.calls(), 4, "the address is used only once the tunnel host resolves")
+	assert.Equal(t, 1, countContaining(p.joined(), cloudflaredImage))
+}
+
+func TestOpenBaoStart_ReplacesTunnelWhoseHostNeverResolves(t *testing.T) {
+	f := newFakeBao(t)
+	p := &fakePodman{}
+	b, logs := newTestOpenBao(t, f, p)
+	b.tunnelTimeout = 100 * time.Millisecond
+	r := &flakyResolver{failures: 1 << 30}
+	b.lookupHost = r.lookup
+
+	err := b.Start(context.Background())
+	require.Error(t, err)
+	require.ErrorIs(t, err, errOpenBaoPollTimeout)
+	var infra *behaviourfail.InfraError
+	require.ErrorAs(t, err, &infra, "an unresolved tunnel host is an infrastructure failure")
+	assert.Equal(t, quickTunnelUnresolvedReason, infra.Reason)
+	assert.Contains(t, err.Error(), "last lookup:")
+	assert.Equal(t, openBaoTunnelAttempts, countContaining(p.joined(), cloudflaredImage),
+		"the tunnel is replaced until the attempts run out")
+	assert.Contains(t, strings.Join(*logs, "\n"), "retrying with a new tunnel")
+	assert.Empty(t, b.Address())
+}
+
+func TestOpenBaoStart_UsesSystemResolverWhenNameserversUnreachable(t *testing.T) {
+	f := newFakeBao(t)
+	p := &fakePodman{}
+	b, logs := newTestOpenBao(t, f, p)
+	b.lookupHost = func(context.Context, string) ([]string, error) {
+		return nil, fmt.Errorf("nameserver: %w", errNameserversUnreachable)
+	}
+	var fallbackHosts []string
+	b.systemLookupHost = func(_ context.Context, host string) ([]string, error) {
+		fallbackHosts = append(fallbackHosts, host)
+		return []string{"192.0.2.1"}, nil
+	}
+
+	require.NoError(t, b.Start(context.Background()))
+	t.Cleanup(func() { _ = b.Stop(context.Background()) })
+	assert.Len(t, fallbackHosts, 1)
+	assert.Contains(t, strings.Join(*logs, "\n"), "[openbao] cannot reach the trycloudflare.com nameservers")
 }
 
 func TestOpenBaoStart_TunnelAttemptsExhausted(t *testing.T) {
