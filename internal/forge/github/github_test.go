@@ -3494,6 +3494,26 @@ func TestNew_OwnTransport(t *testing.T) {
 	assert.Same(t, transport, a.WithSameOriginRedirects().http.Transport)
 }
 
+// roundTripperFunc adapts a function to http.RoundTripper.
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// TestNew_NonStandardDefaultTransport checks that New does not panic when
+// http.DefaultTransport has been replaced by something other than an
+// *http.Transport, and that the client then follows the replacement.
+func TestNew_NonStandardDefaultTransport(t *testing.T) {
+	orig := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = orig })
+	http.DefaultTransport = roundTripperFunc(func(*http.Request) (*http.Response, error) {
+		return nil, errors.New("replaced default transport")
+	})
+
+	var client *LiveClient
+	require.NotPanics(t, func() { client = New("token") })
+	assert.Nil(t, client.http.Transport)
+}
+
 func TestWithBaseURL(t *testing.T) {
 	client := New("token").WithBaseURL("https://custom.api.com/")
 	// Trailing slash should be trimmed

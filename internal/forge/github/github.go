@@ -249,13 +249,17 @@ func (c *LiveClient) observeRateLimit(h http.Header) {
 // Each client gets its own copy of http.DefaultTransport, which keeps the
 // default proxy and timeout settings, so a CloseIdleConnections call on the
 // shared default transport (httptest.Server.Close makes one) cannot break
-// a connection this client is about to reuse.
+// a connection this client is about to reuse. When http.DefaultTransport has
+// been replaced by something other than an *http.Transport (a test double or
+// instrumentation wrapper), the client keeps no transport of its own and
+// follows http.DefaultTransport at request time.
 func New(token string) *LiveClient {
+	httpClient := &http.Client{Timeout: 60 * time.Second}
+	if base, ok := http.DefaultTransport.(*http.Transport); ok {
+		httpClient.Transport = base.Clone()
+	}
 	return &LiveClient{
-		http: &http.Client{
-			Timeout:   60 * time.Second,
-			Transport: http.DefaultTransport.(*http.Transport).Clone(),
-		},
+		http:      httpClient,
 		token:     token,
 		baseURL:   "https://api.github.com",
 		afterFunc: time.After,
