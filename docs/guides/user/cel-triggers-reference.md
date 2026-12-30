@@ -63,6 +63,8 @@ agents only; CEL dispatch of custom agents and the Jira poller use the harness
 
 A harness with no `trigger` field (or an empty trigger) is manual-only — it runs via `fullsend run` but is never selected by dispatch.
 
+`agents[].trigger_modes` turns existing routes on or off without a CEL expression. On GitHub that covers built-in jobs, including Code and Fix, and custom harness dispatch. `agents[].trigger` still only routes review, retro, triage, and prioritize. A `trigger` on a code or fix entry is not evaluated. See [Turning routes on or off](customizing-agents.md#turning-routes-on-or-off).
+
 ### NormalizedEvent fields
 
 The `event` variable has the following top-level fields:
@@ -438,7 +440,8 @@ the review entry is disabled.
 | `cel=skip reason=bot-role lookup failed` | The bot-role lookup could not complete, so the bot is denied | Check the route step's warning for the lookup error |
 | `cel=skip reason=harness unavailable; actor below write` | The review harness could not be fetched or loaded, so only write access passes | Check the route step's warning for the harness error |
 | `cel=skip reason=trigger evaluation failed: …` | The trigger compiles but failed on this event, for example it reads a field the event lacks without `has()`; this counts as no match | Guard optional fields with `has()` |
-| `CEL route failed; keeping the bash stage` | A CEL route step failed or the configuration is invalid; for events other than a closed pull request, the Bash stage remains selected | Open the failed "… CEL route" step for the error, for example an invalid `trigger` or another invalid `agents:` entry |
+| `CEL route failed; keeping the bash stage` | Opt-in detection ruled out trigger modes for this agent before a later CEL step failed. Closed-PR retro is excluded | Open the failed CEL route step and check the agent entry and trigger |
+| `Trigger mode check failed; skipping` | If "Detect CEL route opt-in" fails, the workflow skips the Bash stage even in repositories with no `trigger_modes` or CEL triggers. A later route failure also skips the stage if modes were found or remain unknown | Check the opt-in step for temporary file or `GITHUB_OUTPUT` errors. If it succeeded, check both config layers and the CLI's schema 5 support |
 | `CEL routing failed for a closed pull request; skipping retro` | CEL routing failed for a closed pull request, so retro is skipped instead of falling back to Bash | Open the failed "… CEL route" step for the error |
 | `CEL retro run denied because the Bash route did not authorize retro` | CEL selected retro, but the Bash route did not authorize retro for this event | Check the event actor's write access and use `/fs-retro` if an authorized manual run is needed |
 | `cel=skip reason=closed pull request retro requires write` | The actor closing or merging the pull request lacked write access | Have a write-authorized user close or merge the pull request, or run `/fs-retro` |

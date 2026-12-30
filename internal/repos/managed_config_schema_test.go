@@ -74,6 +74,10 @@ func TestResolveManagedConfigSchema(t *testing.T) {
 
 		fc.FileContentsRef[schemaDeclKey(schemaTestCurrentSHA)] = []byte("4\n")
 		s = resolveManagedConfigSchema(ctx, "v0.9.0", "", "", NewRefResolver(fc))
+		assert.Equal(t, managedConfigSchema{Ref: "v0.9.0", Version: config.ManagedConfigSchemaEntities}, s)
+
+		fc.FileContentsRef[schemaDeclKey(schemaTestCurrentSHA)] = []byte("5\n")
+		s = resolveManagedConfigSchema(ctx, "v0.9.0", "", "", NewRefResolver(fc))
 		assert.Equal(t, managedConfigSchema{Ref: "v0.9.0", Version: config.ManagedConfigSchemaVersion}, s)
 	})
 
@@ -129,6 +133,11 @@ func TestSelectManagedConfigSchema(t *testing.T) {
 
 	// No schema-dependent keys: no lookup, even without a resolver.
 	s := selectManagedConfigSchema(ctx, cfg, nil, "", "", nil)
+	assert.Equal(t, managedConfigSchema{Ref: "v0.1.0"}, s)
+
+	// A null-only overlay inherits every mode and needs no pinned-ref lookup.
+	overlay := []byte("agents:\n  - name: review\n    model: sonnet\n    trigger_modes: {human: null}\n")
+	s = selectManagedConfigSchema(ctx, cfg, overlay, "", "", nil)
 	assert.Equal(t, managedConfigSchema{Ref: "v0.1.0"}, s)
 
 	// An installed overlay with the tracker mapping needs the ref's schema.

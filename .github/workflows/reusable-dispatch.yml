@@ -310,6 +310,7 @@ jobs:
 
           ACTION=""
           CLOSER=""
+          READY_BY=""
           case "${STATE}" in
             closed)
               CLOSED_AT=$(jq -r '.closed_at // ""' "${PR_FILE}")
@@ -328,12 +329,17 @@ jobs:
               fi
               ;;
             open)
-              READY_AT=$(jq -r '.created_at // ""' <<<"$(last_event '.event == "ready_for_review"')")
+              READY_EVENT=$(last_event '.event == "ready_for_review"')
+              READY_AT=$(jq -r '.created_at // ""' <<<"${READY_EVENT}")
               CREATED_AT=$(jq -r '.created_at // ""' "${PR_FILE}")
               if [[ -n "${CREATED_AT}" ]] && within "${CREATED_AT}"; then
                 ACTION="opened"
               elif [[ -n "${READY_AT}" ]] && within "${READY_AT}"; then
                 ACTION="ready_for_review"
+                # Only the matched timeline event identifies who marked it
+                # ready. Missing evidence leaves the trigger mode unknown.
+                READY_BY=$(jq -r '.actor.login // ""' <<<"${READY_EVENT}")
+                [[ "${READY_BY}" =~ ^[A-Za-z0-9-]+(\[bot\])?$ ]] || READY_BY=""
               else
                 ACTION="synchronize"
               fi
@@ -361,6 +367,7 @@ jobs:
             echo "action=${ACTION}"
             echo "author=${AUTHOR}"
             echo "closer=${CLOSER}"
+            echo "ready_by=${READY_BY}"
             echo "pr_file=${PR_FILE}"
             echo "pr_json<<${DELIM}"
             echo "${PR_JSON}"
@@ -771,19 +778,22 @@ jobs:
       # The opt-in step picks the agent whose CEL route covers this event
       # (review, retro, triage or prioritize) and looks for that entry; only
       # then do the other cel-* steps install the CLI and let `fullsend
-      # dispatch --route <agent>` decide. Every cel-* step continues on error.
-      # For ordinary events, "Finalize stage" keeps the bash stage when a
-      # step or config fails; for closed-PR retro, it fails closed and clears
-      # the stage. A trigger that compiles but fails to evaluate on the event
-      # is a CEL decision (skip), not a step failure. Without a candidate
-      # entry "Finalize stage" passes the authorized bash stage through.
+      # dispatch --route <agent>` decide. Code and fix have no CEL route.
+      # When bash chose one of them, this step still opts in if that entry
+      # sets trigger_modes, and --route only applies those modes (ADR 0110).
+      # Every cel-* step continues on error.
+      # On a route failure, keep the authorized bash stage only when both
+      # config layers were checked and neither sets modes for this agent.
+      # Closed-PR retro always fails closed. A trigger that fails to evaluate on
+      # the event is a CEL decision (skip), not a step failure. Without a
+      # candidate entry "Finalize stage" passes the authorized bash stage through.
       - name: Detect CEL route opt-in
         id: cel-opt-in
         # A fork or Dependabot PR on pull_request is never routed (see
         # "Determine stage"), by CEL either. A fork PR is routed through the
         # workflow_run event the shim gets once the fork PR stub completes,
         # as the pull_request event "Determine stage" rebuilt from the API.
-        if: ${{ github.event_name == 'pull_request_target' || (github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name == github.event.pull_request.base.repo.full_name && github.actor != 'dependabot[bot]')) || github.event_name == 'issue_comment' || github.event_name == 'issues' || (github.event_name == 'workflow_run' && steps.bash-route.outputs.event_action != '') }}
+        if: ${{ github.event_name == 'pull_request_target' || (github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name == github.event.pull_request.base.repo.full_name && github.actor != 'dependabot[bot]')) || github.event_name == 'pull_request_review' || github.event_name == 'issue_comment' || github.event_name == 'issues' || (github.event_name == 'workflow_run' && steps.bash-route.outputs.event_action != '') }}
         continue-on-error: true
         shell: bash
         env:
@@ -849,7 +859,11 @@ jobs:
             fits+=" prioritize"
           fi
           agent=""
-          if [[ -n "${BASH_STAGE}" ]]; then
+          # Code and fix are not in fits. Bash already chose the stage;
+          # --route only applies trigger_modes and otherwise leaves it.
+          if [[ "${BASH_STAGE}" == "code" || "${BASH_STAGE}" == "fix" ]]; then
+            agent="${BASH_STAGE}"
+          elif [[ -n "${BASH_STAGE}" ]]; then
             if [[ "${fits} " == *" ${BASH_STAGE} "* ]]; then
               agent="${BASH_STAGE}"
             fi
@@ -874,18 +888,32 @@ jobs:
             agent="review"
           fi
 
-          # A candidate is the agent's entry with an agents[].trigger, the only
-          # opt-in (a harness trigger: never routes a built-in), matched the
-          # way config.AgentEntry.DerivedName names entries: the name, else
-          # the source file name without its last #fragment and extension,
+          # A candidate is the agent's entry with an agents[].trigger, or with
+          # a trigger_modes setting (ADR 0110). A harness trigger: never routes
+          # a built-in. Names match config.AgentEntry.DerivedName: the name,
+          # else the source file name without its last #fragment and extension,
           # case-insensitive. `fullsend dispatch --route` makes the decision.
+          # Scan both layers even after finding a trigger. A read failure
+          # leaves the modes unknown until the CLI can resolve the config.
           # shellcheck disable=SC2016
-          query='[.agents[]? | select((tag == "!!map")
-            and has("trigger") and ((.trigger | tostring) != "") and ((.trigger | tostring) != "null")
-            and ((has("name") and ((.name | tostring | downcase) == strenv(AGENT)))
+          name_match='((has("name") and ((.name | tostring | downcase) == strenv(AGENT)))
               or (((has("name") | not) or ((.name | tostring) == "") or ((.name | tostring) == "null"))
                 and has("source")
-                and (.source | tostring | sub("#[^#]*$"; "") | test("(?i)(^|/)" + strenv(AGENT) + "(\\.[^./]*)?$")))))] | length'
+                and (.source | tostring | sub("#[^#]*$"; "") | test("(?i)(^|/)" + strenv(AGENT) + "(\\.[^./]*)?$"))))'
+          query='[.agents[]? | explode(.) | select((tag == "!!map")
+            and has("trigger") and ((.trigger | tostring) != "") and ((.trigger | tostring) != "null")
+            and ('"${name_match}"'))] | length'
+          # Match TriggerModes.Set(): an empty map or only inherited (null)
+          # switches must leave the Bash route alone. Send malformed blocks
+          # to the CLI too. Check for unsupported merge keys before explode
+          # resolves aliases and removes the keys.
+          # shellcheck disable=SC2016
+          mode_query='[.agents[]? | (.trigger_modes | has("<<")) as $merge
+            | explode(.) | select(tag == "!!map" and ('"${name_match}"'))
+            | .trigger_modes | explode(.) | select(tag != "!!null")
+            | select($merge or tag != "!!map" or (keys | unique | length) != length or
+                (to_entries | any_c((.key != "manual" and .key != "human" and .key != "bot")
+                  or (.value | tag != "!!null"))))] | length'
           # gha_text makes a value safe inside a ::notice::/::warning::/::error::
           # message: it drops control characters (CR/LF included), encodes %
           # and breaks up ::. Copied verbatim into each CEL route step that
@@ -898,6 +926,7 @@ jobs:
             printf '%s' "${v}"
           }
           opt_in=false
+          mode_gate=false
           if [[ -n "${agent}" && ! "${agent}" =~ ^[a-z][a-z0-9_-]*$ ]]; then
             echo "::error::CEL route: invalid agent name '$(gha_text "${agent}")' in the opt-in gate"
             exit 1
@@ -908,15 +937,19 @@ jobs:
               if [[ ! -f "${f}" ]]; then
                 continue
               fi
-              # An unreadable file lets the CLI decide and report it.
-              if ! count=$(AGENT="${agent}" yq "${query}" "${f}" 2>"${yq_err}"); then
-                echo "::warning::CEL route: could not read ${f} with yq ($(gha_text "$(head -c 300 "${yq_err}")")); letting fullsend dispatch decide"
+              if ! count=$(AGENT="${agent}" yq "${query}" "${f}" 2>"${yq_err}") ||
+                 ! mode_count=$(AGENT="${agent}" yq "${mode_query}" "${f}" 2>"${yq_err}"); then
+                echo "::warning::CEL route: could not read ${f} with yq ($(gha_text "$(head -c 300 "${yq_err}")")); requiring a CLI decision"
                 opt_in=true
+                mode_gate=unknown
                 break
               fi
-              if [[ "${count}" != "0" ]]; then
+              if [[ "${count}" != "0" && "${agent}" != "code" && "${agent}" != "fix" ]]; then
                 opt_in=true
-                break
+              fi
+              if [[ "${mode_count}" != "0" ]]; then
+                opt_in=true
+                mode_gate=true
               fi
             done
             rm -f "${yq_err}"
@@ -924,6 +957,7 @@ jobs:
           {
             echo "agent=${agent}"
             echo "opt_in=${opt_in}"
+            echo "mode_gate=${mode_gate}"
           } >> "${GITHUB_OUTPUT}"
 
       - name: Checkout config for CEL route
@@ -1068,8 +1102,12 @@ jobs:
           ROUTE_AGENT: ${{ steps.cel-opt-in.outputs.agent }}
           FULLSEND_MINT_URL: ${{ inputs.mint_url }}
           FORK_PR_FILE: ${{ steps.fork-pr.outputs.pr_file }}
+          FORK_PR_READY_BY: ${{ steps.fork-pr.outputs.ready_by }}
           ROUTED_ACTION: ${{ steps.bash-route.outputs.event_action }}
           ROUTED_SENDER: ${{ steps.bash-route.outputs.event_sender }}
+          WR_ACTOR_LOGIN: ${{ github.event.workflow_run.actor.login }}
+          WR_ACTOR_TYPE: ${{ github.event.workflow_run.actor.type }}
+          MODE_GATE: ${{ steps.cel-opt-in.outputs.mode_gate }}
         run: |
           set -euo pipefail
           # gha_text makes a value safe inside a ::notice::/::warning::/::error::
@@ -1086,22 +1124,40 @@ jobs:
           # A fork PR's workflow_run is evaluated as the pull_request event
           # "Determine stage" rebuilt from the API (see "Resolve fork pull
           # request"): the PR as the API returns it, the action, and the
-          # author or closer as the sender.
+          # author or closer as the sender for authorization and CEL.
+          # For modes, the CLI checks the original run actor against the
+          # API record of the action. A run alone cannot prove who pushed.
           if [[ "${GITHUB_EVENT_NAME:-}" == "workflow_run" ]]; then
             FORK_PR_EVENT="$(dirname "${FORK_PR_FILE}")/event.json"
-            jq -n --slurpfile pr "${FORK_PR_FILE}" --arg action "${ROUTED_ACTION}" --arg sender "${ROUTED_SENDER}" '
+            jq -n --slurpfile pr "${FORK_PR_FILE}" --arg action "${ROUTED_ACTION}" --arg sender "${ROUTED_SENDER}" \
+              --arg ready_by "${FORK_PR_READY_BY:-}" \
+              --arg login "${WR_ACTOR_LOGIN:-}" --arg type "${WR_ACTOR_TYPE:-}" '
               {action: $action, pull_request: $pr[0],
+               ready_for_review_by: $ready_by,
+               workflow_run: {actor: {login: $login, type: $type}},
                repository: $pr[0].base.repo,
                sender: {login: $sender, type: (if ($sender | endswith("[bot]")) then "Bot" else "User" end)}}' > "${FORK_PR_EVENT}"
             export GITHUB_EVENT_PATH="${FORK_PR_EVENT}"
             export GITHUB_EVENT_NAME="pull_request"
             EVENT_ACTION="${ROUTED_ACTION}"
           fi
-          DECISION_JSON=$("${RUNNER_TEMP}/fullsend/fullsend" dispatch \
+          if ! DECISION_JSON=$("${RUNNER_TEMP}/fullsend/fullsend" dispatch \
             --input-driver gha-event \
             --config-dir cel-route/.fullsend \
             --event-action "${EVENT_ACTION}" \
-            --route "${ROUTE_AGENT}")
+            --route "${ROUTE_AGENT}"); then
+            if [[ "${MODE_GATE:-false}" != "false" ]]; then
+              echo "::error::Could not check trigger modes. Check the config and use a dispatch CLI that supports trigger_modes (schema 5 or newer)."
+            fi
+            exit 1
+          fi
+          # A pre-schema-5 CLI can route review successfully while silently
+          # ignoring trigger_modes. Accept its decisions only without modes.
+          if [[ "${MODE_GATE:-false}" != "false" ]] &&
+             ! jq -e '(.config_schema | type == "number") and .config_schema >= 5' <<<"${DECISION_JSON}" >/dev/null; then
+            echo "::error::Trigger modes require a dispatch CLI with config schema 5 or newer. Update the vendored CLI and workflow together."
+            exit 1
+          fi
           printf '%s\n' "${DECISION_JSON}"
           DECISION=$(jq -r '.decision // ""' <<<"${DECISION_JSON}")
           case "${DECISION}" in
@@ -1133,6 +1189,7 @@ jobs:
           CEL_ROUTE_DECISION: ${{ steps.cel-route.outputs.decision }}
           CEL_ROUTE_REASON: ${{ steps.cel-route.outputs.reason }}
           CEL_ROUTE_HARNESS: ${{ steps.cel-route.outputs.harness }}
+          MODE_GATE: ${{ steps.cel-opt-in.outputs.mode_gate }}
         run: |
           set -euo pipefail
           # gha_text makes a value safe inside a ::notice::/::warning::/::error::
@@ -1160,16 +1217,22 @@ jobs:
             return 1
           }
 
-          # The cel-* steps did not run (no routable agent for this event,
-          # or no candidate entry): pass the bash stage through.
-          if [[ "${CEL_OPT_IN_OUTCOME}" == "failure" ]]; then
-            if ! fail_closed_pr_retro_on_cel_error; then
-              echo "::error::CEL route opt-in check failed; keeping the bash stage '$(gha_text "${STAGE}")'. See the CEL route steps."
-            fi
-          elif [[ -n "${CEL_CONFIG_OUTCOME}" && "${CEL_CONFIG_OUTCOME}" != "skipped" ]]; then
-            if [[ ! "${ROUTE_AGENT}" =~ ^[a-z][a-z0-9_-]*$ || "${CEL_CONFIG_OUTCOME}" != "success" || "${CEL_ROUTE_OUTCOME}" != "success" ]]; then
+          # The CLI may still resolve a config yq could not read. If neither
+          # succeeds, a missing result is not evidence that modes are absent.
+          if [[ "${CEL_OPT_IN_OUTCOME}" == "failure" ]] ||
+             [[ "${MODE_GATE}" == "true" || "${MODE_GATE}" == "unknown" ]] ||
+             [[ -n "${CEL_CONFIG_OUTCOME}" && "${CEL_CONFIG_OUTCOME}" != "skipped" ]]; then
+            if [[ "${CEL_OPT_IN_OUTCOME}" == "failure" || ! "${ROUTE_AGENT}" =~ ^[a-z][a-z0-9_-]*$ ||
+                  "${CEL_CONFIG_OUTCOME}" != "success" || "${CEL_ROUTE_OUTCOME}" != "success" ||
+                  ! "${CEL_ROUTE_DECISION}" =~ ^(bash|run|skip)$ ]]; then
               if ! fail_closed_pr_retro_on_cel_error; then
-                echo "::error::CEL route failed; keeping the bash stage '$(gha_text "${STAGE}")'. See the CEL route steps."
+                if [[ "${CEL_OPT_IN_OUTCOME}" == "failure" || "${MODE_GATE}" != "false" ]]; then
+                  echo "::error::Trigger mode check failed; skipping $(gha_text "${STAGE:-${ROUTE_AGENT}}")"
+                  STAGE=""
+                  TRIGGER_SOURCE=""
+                else
+                  echo "::error::CEL route failed; keeping the bash stage '$(gha_text "${STAGE}")'. See the CEL route steps."
+                fi
               fi
             else
               echo "::notice::CEL route (${ROUTE_AGENT}): bash=$(gha_text "${STAGE:-none}") cel=$(gha_text "${CEL_ROUTE_DECISION}") reason=$(gha_text "${CEL_ROUTE_REASON}") harness=$(gha_text "${CEL_ROUTE_HARNESS}")"
@@ -1187,6 +1250,7 @@ jobs:
                 skip)
                   if [[ "${STAGE}" == "${ROUTE_AGENT}" ]]; then
                     STAGE=""
+                    TRIGGER_SOURCE=""
                   fi
                   ;;
                 *) ROUTE_SOURCE="bash" ;;
@@ -1616,7 +1680,7 @@ jobs:
           # TestValidateAgentsConfigStepTracksHasSettingsFields keeps this
           # mirrored predicate in parity with config.AgentEntry.HasSettings.
           YQ_ERR=$(mktemp)
-          BAD_SOURCE=$(yq '.agents[] | explode(.) | select(type == "!!map" and .enabled != false and (.source == null or .source == "") and (.runtime == null and .model == null and .effort == null and .subagents == null and ((.trigger == null) or (.trigger | tostring | test("^\\s*$"))) and (((.harness | type) != "!!map") or ((.harness | length) == 0)) and (((.entities | type) != "!!map") or ((.entities | length) == 0)))) | ((.enabled // "unset") | tostring) + " " + ((.name // "") | downcase)' .fullsend/config.yaml 2>"$YQ_ERR") || {
+          BAD_SOURCE=$(yq '.agents[] | explode(.) | select(type == "!!map" and .enabled != false and (.source == null or .source == "") and (.runtime == null and .model == null and .effort == null and .subagents == null and ((.trigger == null) or (.trigger | tostring | test("^\\s*$"))) and (.trigger_modes.manual == null and .trigger_modes.human == null and .trigger_modes.bot == null) and (((.harness | type) != "!!map") or ((.harness | length) == 0)) and (((.entities | type) != "!!map") or ((.entities | length) == 0)))) | ((.enabled // "unset") | tostring) + " " + ((.name // "") | downcase)' .fullsend/config.yaml 2>"$YQ_ERR") || {
             echo "::warning::yq failed checking agent entries without a source — see logs"
             cat "$YQ_ERR" >&2
             BAD_SOURCE=""
@@ -1628,7 +1692,7 @@ jobs:
           # entry without a name is named after its source file.
           BASE_ENTRIES=""
           if [[ -n "$BAD_SOURCE" && -f .fullsend/config.base.yaml ]]; then
-            BASE_ENTRIES=$(yq '.agents[] | explode(.) | ((select(type == "!!str") | "complete " + (sub("#[^#]*$", "") | sub("^.*/", "") | sub("\\.[^.]*$", "") | downcase)), (select(type == "!!map") | select(((.source // "") != "") or .runtime != null or .model != null or .effort != null or .subagents != null or ((.trigger != null) and ((.trigger | tostring | test("^\\s*$")) | not)) or (((.harness | type) == "!!map") and ((.harness | length) > 0)) or (((.entities | type) == "!!map") and ((.entities | length) > 0))) | "complete " + ((.name // .source) | sub("#[^#]*$", "") | sub("^.*/", "") | sub("\\.[^.]*$", "") | downcase)), (select(type == "!!map") | select(.enabled == false) | "off " + ((.name // "") | downcase)))' .fullsend/config.base.yaml 2>"$YQ_ERR") || {
+            BASE_ENTRIES=$(yq '.agents[] | explode(.) | ((select(type == "!!str") | "complete " + (sub("#[^#]*$", "") | sub("^.*/", "") | sub("\\.[^.]*$", "") | downcase)), (select(type == "!!map") | select(((.source // "") != "") or .runtime != null or .model != null or .effort != null or .subagents != null or ((.trigger != null) and ((.trigger | tostring | test("^\\s*$")) | not)) or .trigger_modes.manual != null or .trigger_modes.human != null or .trigger_modes.bot != null or (((.harness | type) == "!!map") and ((.harness | length) > 0)) or (((.entities | type) == "!!map") and ((.entities | length) > 0))) | "complete " + ((.name // .source) | sub("#[^#]*$", "") | sub("^.*/", "") | sub("\\.[^.]*$", "") | downcase)), (select(type == "!!map") | select(.enabled == false) | "off " + ((.name // "") | downcase)))' .fullsend/config.base.yaml 2>"$YQ_ERR") || {
               echo "::warning::yq failed reading agent entries from config.base.yaml — see logs"
               cat "$YQ_ERR" >&2
               BAD_SOURCE=""
@@ -1647,7 +1711,7 @@ jobs:
             UNRESOLVED=1
           done <<<"$BAD_SOURCE"
           if [[ -n "$UNRESOLVED" ]]; then
-            echo "::error::config.yaml: enabled agent entry without a source field (an entry with only a name must set runtime, model, effort, subagents, trigger, harness or entities to tune a built-in agent)"
+            echo "::error::config.yaml: enabled agent entry without a source field (an entry with only a name must set runtime, model, effort, subagents, trigger, trigger_modes, harness or entities to tune a built-in agent)"
             exit 1
           fi
           DUPES_ENABLED=$(yq '.agents[] | select(type == "!!map" and .enabled != false) | (.name // "") | select(. != "") | downcase' .fullsend/config.yaml 2>/dev/null | sort | uniq -d)
@@ -3202,6 +3266,45 @@ jobs:
           if [[ "${{ steps.triggers.outputs.has_triggers }}" != "true" ]]; then
             echo 'matrix={"include":[]}' >> "${GITHUB_OUTPUT}"
             exit 0
+          fi
+          # The matrix has no schema field. An older vendored or cached CLI
+          # may ignore trigger_modes, so only let it dispatch when both layers
+          # are known to set no modes. Use the same null and invalid-key rules
+          # as Detect CEL route opt-in, across all registered agents.
+          # Keep this sanitizer identical to the copies in the CEL route steps.
+          gha_text() {
+            local v
+            v=$(printf '%s' "$1" | LC_ALL=C tr -d '\000-\037\177')
+            v=${v//\%/%25}
+            while [[ "${v}" == *::* ]]; do v=${v//::/: :}; done
+            printf '%s' "${v}"
+          }
+          if ! schema=$(fullsend dispatch --print-config-schema 2>/dev/null) ||
+             [[ ! "$schema" =~ ^[1-9][0-9]*$ ]] || (( schema < 5 )); then
+            # shellcheck disable=SC2016
+            mode_query='[.agents[]? | (.trigger_modes | has("<<")) as $merge
+              | explode(.) | select(tag == "!!map")
+              | .trigger_modes | explode(.) | select(tag != "!!null")
+              | select($merge or tag != "!!map" or (keys | unique | length) != length or
+                  (to_entries | any_c((.key != "manual" and .key != "human" and .key != "bot")
+                    or (.value | tag != "!!null"))))] | length'
+            yq_err=$(mktemp)
+            trap 'rm -f "$yq_err"' EXIT
+            for f in .fullsend/config.yaml .fullsend/config.base.yaml; do
+              [[ -f "$f" ]] || continue
+              if ! count=$(yq "$mode_query" "$f" 2>"$yq_err"); then
+                echo "::error::Harness dispatch: could not read $f with yq ($(gha_text "$(head -c 300 "$yq_err")"))"
+                exit 1
+              fi
+              if [[ ! "$count" =~ ^[0-9]+$ ]]; then
+                echo "::error::Harness dispatch: invalid yq result for $f. Expected one numeric trigger mode count."
+                exit 1
+              fi
+              if [[ "$count" != "0" ]]; then
+                echo "::error::Trigger modes require a dispatch CLI with config schema 5 or newer. Upgrade the CLI and workflow together."
+                exit 1
+              fi
+            done
           fi
           MATRIX=$(fullsend dispatch \
             --input-driver gha-event \

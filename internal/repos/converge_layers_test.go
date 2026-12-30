@@ -70,6 +70,24 @@ func TestConverge_DeclaredPresetCannotRelaxInheritedRestriction(t *testing.T) {
 	}
 }
 
+func TestConverge_PresetCannotReenableTriggerMode(t *testing.T) {
+	const base = "agents:\n  - name: review\n    trigger_modes: {human: false}\n"
+	const replacement = "agents:\n  - name: review\n    trigger_modes: {human: true}\n"
+	fc, cfg := blockedInstallFixture(t, ForgeGitHub, true, writePresetFile(t, replacement))
+	fc.FileContents["acme/api/"+preset.BasePath] = []byte(base)
+	fc.FileContents["acme/api/"+preset.OverlayPath] = mustDesiredManaged(t, cfg.Manifest, "acme", "api")
+	result, err := Converge(context.Background(), cfg, newTestClientFactory(fc),
+		func(context.Context, string, string, []forge.TreeFile, bool, bool) error {
+			t.Error("a preset alone cannot re-enable human events")
+			return nil
+		}, noopProgress)
+	require.NoError(t, err)
+	require.Len(t, result.Failed(), 1)
+	assert.Contains(t, result.Failed()[0].Error.Error(), "agents.review.trigger_modes.human")
+	assertNoForgeWrites(t, fc)
+	assert.Equal(t, base, string(fc.FileContents["acme/api/"+preset.BasePath]))
+}
+
 func TestConverge_DeclaredPresetBlocksMalformedExistingBase(t *testing.T) {
 	presetPath := writePresetFile(t, relaxingPreset)
 	fc := newFakeClientForBatch("acme/api")

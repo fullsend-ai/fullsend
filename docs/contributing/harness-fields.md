@@ -288,6 +288,11 @@ Overlay `when` expressions are evaluated with:
 | `runtime.forge` | `string` | Effective forge platform (precedence: CLI flag > config.forge > CI env vars) |
 | `config` | `map[string]any` | Full per-repo config from `config.yaml`, with `allowed_remote_resources` as the effective list the command families that run or edit agents resolve — run/lint/lock, harness dispatch, `dispatch --route`, the Jira poll and the agent-editing commands (the layered chain with fullsend's default prefixes ensured on a non-empty result); the key is omitted when the resolved list is empty, so an explicit `[]` stays deny-all |
 
+GitHub dispatch checks [trigger modes](../ADRs/0110-per-agent-trigger-modes.md)
+separately from CEL. The adapter's local evidence about the change actor
+stays outside the serialized `event` and the overlay environment. See
+[GitHub actor mapping](../normative/normalized-event/v1/README.md#actor-role-mapping-github).
+
 #### Why the default prefixes are ensured
 
 `config.allowed_remote_resources` resolves to the layered chain with

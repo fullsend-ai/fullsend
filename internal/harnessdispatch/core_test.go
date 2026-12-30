@@ -106,6 +106,87 @@ func TestDispatch_GitHubBuiltinAgentDropped(t *testing.T) {
 	}
 }
 
+func TestDispatch_GitHubTriggerModes(t *testing.T) {
+	off := false
+	t.Run("bot off skips a bot actor", func(t *testing.T) {
+		dir := t.TempDir()
+		writeNamedHarnessConfig(t, dir, "issue-ping", issuePingHarnessYAML(), func(w config.PerRepoConfigWriter) {
+			w.SetAgents([]config.AgentEntry{{
+				Name:         "issue-ping",
+				Source:       "harness/issue-ping.yaml",
+				TriggerModes: config.TriggerModes{Bot: &off},
+			}})
+		})
+		refs, err := Dispatch(context.Background(), Options{ConfigDir: dir, Event: readyForPingEvent(t)})
+		require.NoError(t, err)
+		assert.Empty(t, refs)
+	})
+	t.Run("bot off still runs for a human actor", func(t *testing.T) {
+		dir := t.TempDir()
+		writeNamedHarnessConfig(t, dir, "issue-ping", issuePingHarnessYAML(), func(w config.PerRepoConfigWriter) {
+			w.SetAgents([]config.AgentEntry{{
+				Name:         "issue-ping",
+				Source:       "harness/issue-ping.yaml",
+				TriggerModes: config.TriggerModes{Bot: &off},
+			}})
+		})
+		ev := readyForPingEvent(t)
+		ev.Actor.ID = "alice"
+		ev.Actor.Kind = normevent.ActorHuman
+		refs, err := Dispatch(context.Background(), Options{ConfigDir: dir, Event: ev})
+		require.NoError(t, err)
+		require.Len(t, refs, 1)
+		assert.Equal(t, "issue-ping", refs[0].Agent)
+	})
+}
+
+func TestDispatch_GitHubMixedCaseCustomCommand(t *testing.T) {
+	const lint = `agent: agents/triage.md
+role: triage
+slug: fullsend-ai-issue-ping
+model: opus
+image: ghcr.io/fullsend-ai/fullsend-sandbox:latest
+trigger: |
+  event.transition.comment.command == "/fs-Lint"
+`
+	for _, tc := range []struct {
+		name               string
+		manual, human, bot bool
+		want               int
+	}{
+		{"manual off", false, true, true, 0},
+		{"manual only", true, false, false, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeNamedHarnessConfig(t, dir, "Lint", lint, func(w config.PerRepoConfigWriter) {
+				w.SetAgents([]config.AgentEntry{{
+					Name: "Lint", Source: "harness/issue-ping.yaml",
+					TriggerModes: config.TriggerModes{Manual: &tc.manual, Human: &tc.human, Bot: &tc.bot},
+				}})
+			})
+			ev := mustEvent(t, "fs-code-assignee-comment.json")
+			ev.Transition.Comment = &normevent.Comment{Command: "/fs-Lint", Body: "/fs-Lint"}
+			refs, err := Dispatch(context.Background(), Options{ConfigDir: dir, Event: ev})
+			require.NoError(t, err)
+			assert.Len(t, refs, tc.want)
+		})
+	}
+}
+
+func TestDropGitHubTriggerModes_OtherForgeIgnored(t *testing.T) {
+	off := false
+	cfg := config.NewPerRepoConfig(nil, "o/r")
+	cfg.SetAgents([]config.AgentEntry{{
+		Name:         "issue-ping",
+		TriggerModes: config.TriggerModes{Bot: &off},
+	}})
+	ev := readyForPingEvent(t)
+	ev.Source.System = normevent.SystemJira
+	kept := dropGitHubTriggerModes([]TriggeredHarness{{Name: "issue-ping"}}, cfg, ev)
+	require.Len(t, kept, 1)
+}
+
 func TestDispatch_GitHubCustomAgentNotDropped(t *testing.T) {
 	dir := t.TempDir()
 	writeNamedHarnessConfig(t, dir, "review-extra", issuePingHarnessYAML())

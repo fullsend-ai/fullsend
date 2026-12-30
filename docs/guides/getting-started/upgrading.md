@@ -84,6 +84,17 @@ upgrade them in this order:
    only after every repository that reads the configuration runs a release
    that knows it.
 
+**GitHub trigger modes.** Before enabling
+[`trigger_modes`](../user/customizing-agents.md#turning-routes-on-or-off),
+upgrade the reusable dispatch workflow and any vendored CLI together. The
+workflow requires a [schema 5 or newer](../../cli/repos.md#configuration-schema-of-a-pinned-ref)
+route decision when it detects modes. With an older binary it skips the
+stage, including Code or Fix, and reports an error. For custom agents, the
+workflow checks `fullsend dispatch --print-config-schema` before publishing
+the matrix. If either layer sets modes and the CLI cannot confirm schema 5
+or newer, the job fails without starting any custom agent. Reinstall the
+vendored CLI from the same release as the workflow before retrying.
+
 **Exception: Jira label consumption.** A release that removes the label that
 started a Jira run, before the run (see
 [Jira Integration § The label that asks for a run comes off](../user/jira-integration.md#the-label-that-asks-for-a-run-comes-off)),

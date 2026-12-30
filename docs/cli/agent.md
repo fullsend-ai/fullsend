@@ -399,8 +399,9 @@ the `#sha256=...` integrity hash suffix is stripped from the displayed source
 for readability. Disabled agents (`enabled: false`) are included in the listing.
 A built-in agent tuned by an entry without `source:` shows `(built-in)`. An
 entry's settings follow in brackets, for example `[model=sonnet effort=high]`;
-an entry with an `agents[].trigger` shows `trigger` there, and one with a
-`harness:` block shows `harness`.
+an entry with an `agents[].trigger` shows `trigger` there, one that sets
+`trigger_modes` shows `trigger_modes`, and one with a `harness:` block shows
+`harness`. The JSON document does not include `trigger_modes` in schema version 1.
 
 Example output:
 ```

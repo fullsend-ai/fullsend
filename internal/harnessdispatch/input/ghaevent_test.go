@@ -14,6 +14,7 @@ import (
 	"github.com/fullsend-ai/fullsend/internal/forge"
 	"github.com/fullsend-ai/fullsend/internal/harnessdispatch/input"
 	"github.com/fullsend-ai/fullsend/internal/normevent"
+	"github.com/fullsend-ai/fullsend/internal/triggermode"
 )
 
 func TestLoadGHAEvent_IssuesLabeled(t *testing.T) {
@@ -850,4 +851,138 @@ func writeEventFile(t *testing.T, raw map[string]any) string {
 	path := filepath.Join(t.TempDir(), "event.json")
 	require.NoError(t, os.WriteFile(path, data, 0o644))
 	return path
+}
+
+// Preserve the v1 human default for CEL, but never use it as evidence
+// that an automatic event satisfies a human-only mode.
+func TestLoadGHAEvent_UnclassifiedActorKind(t *testing.T) {
+	for name, sender := range map[string]map[string]any{
+		"missing type": {"login": "alice"},
+		"unknown type": {"login": "alice", "type": "Mannequin"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			raw := map[string]any{
+				"action": "opened",
+				"pull_request": map[string]any{
+					"number":   float64(102),
+					"html_url": "https://github.com/o/r/pull/102",
+					"user":     map[string]any{"login": "alice"},
+					"labels":   []any{},
+					"head": map[string]any{
+						"ref":  "feature",
+						"sha":  "dddddddddddddddddddddddddddddddddddddddd",
+						"repo": map[string]any{"full_name": "fork/r"},
+					},
+					"base": map[string]any{
+						"ref":  "main",
+						"repo": map[string]any{"full_name": "o/r"},
+					},
+				},
+				"sender": sender,
+			}
+			ev, err := input.LoadGHAEvent(context.Background(), input.GHAEventOptions{
+				EventPath:  writeEventFile(t, raw),
+				EventName:  "pull_request_target",
+				Repository: "o/r",
+				Forge:      forge.NewFakeClient(),
+			})
+			require.NoError(t, err)
+			assert.Equal(t, normevent.ActorHuman, ev.Actor.Kind)
+			eventMap, err := ev.ToMap()
+			require.NoError(t, err)
+			assert.Equal(t, "human", eventMap["actor"].(map[string]any)["kind"])
+			assert.NotContains(t, eventMap, "TriggerActor")
+
+			humanOnly := triggermode.Modes{Manual: true, Human: true, Bot: false}
+			botOnly := triggermode.Modes{Manual: true, Human: false, Bot: true}
+			both := triggermode.Modes{Manual: true, Human: true, Bot: true}
+			assert.False(t, triggermode.Decide("review", humanOnly, ev).Allow)
+			assert.False(t, triggermode.Decide("review", botOnly, ev).Allow)
+			assert.True(t, triggermode.Decide("review", both, ev).Allow)
+		})
+	}
+}
+
+func TestLoadGHAEvent_ForkRunActor(t *testing.T) {
+	for _, tc := range []struct {
+		name, head, action, readyBy string
+		human, bot                  bool
+	}{
+		{"inferred sync does not prove who pushed", "fork/r", "synchronize", "", false, false},
+		{"run does not confirm the opener", "fork/r", "opened", "", false, false},
+		{"missing ready event actor", "fork/r", "ready_for_review", "", false, false},
+		{"ready event confirms the bot", "fork/r", "ready_for_review", "Robot", false, true},
+		{"run does not confirm the closer", "fork/r", "closed", "", false, false},
+		{"same-repo PR uses its sender", "o/r", "synchronize", "", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := map[string]any{
+				"action":              tc.action,
+				"ready_for_review_by": tc.readyBy,
+				"sender":              map[string]any{"login": "alice", "type": "User"},
+				"workflow_run": map[string]any{
+					"actor":            map[string]any{"login": "robot", "type": "Bot"},
+					"triggering_actor": map[string]any{"login": "maintainer", "type": "User"},
+				},
+				"pull_request": map[string]any{
+					"number": 7, "html_url": "https://github.com/o/r/pull/7",
+					"user": map[string]any{"login": "alice"},
+					"base": map[string]any{"repo": map[string]any{"full_name": "o/r"}},
+					"head": map[string]any{"repo": map[string]any{"full_name": tc.head}},
+				},
+			}
+			ev, err := input.LoadGHAEvent(context.Background(), input.GHAEventOptions{
+				EventPath: writeEventFile(t, raw), EventName: "pull_request", Repository: "o/r",
+			})
+			require.NoError(t, err)
+			assert.Equal(t, "alice", ev.Actor.ID)
+			assert.Equal(t, tc.human, triggermode.Decide("review", triggermode.Modes{Human: true}, ev).Allow)
+			assert.Equal(t, tc.bot, triggermode.Decide("review", triggermode.Modes{Bot: true}, ev).Allow)
+			assert.True(t, triggermode.Decide("review", triggermode.Modes{Human: true, Bot: true}, ev).Allow)
+		})
+	}
+}
+
+func TestLoadGHAEvent_CommentTriggerActor(t *testing.T) {
+	for _, tc := range []struct {
+		name, login, accountType string
+		human, bot               bool
+	}{
+		{"missing type", "alice", "", false, false},
+		{"unknown type", "alice", "Mannequin", false, false},
+		{"missing login", "", "User", false, false},
+		{"human", "alice", "User", true, false},
+		{"bot", "robot", "Bot", false, true},
+		{"bot login", "robot[bot]", "", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := map[string]any{
+				"action":  "created",
+				"issue":   map[string]any{"number": 1, "html_url": "https://github.com/o/r/issues/1"},
+				"comment": map[string]any{"body": "please check the logs"},
+				"sender":  map[string]any{"login": tc.login, "type": tc.accountType},
+			}
+			ev, err := input.LoadGHAEvent(context.Background(), input.GHAEventOptions{
+				EventPath: writeEventFile(t, raw), EventName: "issue_comment", Repository: "o/r", GitHubActor: "fallback",
+			})
+			require.NoError(t, err)
+			assert.Equal(t, tc.human, triggermode.Decide("lint", triggermode.Modes{Human: true}, ev).Allow)
+			assert.Equal(t, tc.bot, triggermode.Decide("lint", triggermode.Modes{Bot: true}, ev).Allow)
+			assert.True(t, triggermode.Decide("lint", triggermode.Modes{Human: true, Bot: true}, ev).Allow)
+		})
+	}
+}
+
+func TestLoadGHAEvent_UserSenderIsHuman(t *testing.T) {
+	raw := map[string]any{
+		"action":     "opened",
+		"issue":      map[string]any{"number": float64(5), "html_url": "https://github.com/o/r/issues/5", "user": map[string]any{"login": "alice"}, "labels": []any{}},
+		"sender":     map[string]any{"login": "alice", "type": "User"},
+		"repository": map[string]any{"full_name": "o/r"},
+	}
+	ev, err := input.LoadGHAEvent(context.Background(), input.GHAEventOptions{
+		EventPath: writeEventFile(t, raw), EventName: "issues", Repository: "o/r", Forge: forge.NewFakeClient(),
+	})
+	require.NoError(t, err)
+	assert.Equal(t, normevent.ActorHuman, ev.Actor.Kind)
 }

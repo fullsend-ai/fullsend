@@ -19,6 +19,12 @@ type Event struct {
 	Actor      Actor      `json:"actor"`
 	State      State      `json:"state"`
 	Source     Source     `json:"source"`
+
+	// TriggerActor is local evidence for trigger modes when the adapter
+	// cannot use Actor (e.g. a reconstructed fork event). Nil uses Actor.
+	// An unclassified actor must stay distinct from a legacy human default.
+	// Never project this override into CEL, authorization or a child job.
+	TriggerActor *Actor `json:"-"`
 }
 
 // EntityKind identifies work items, change proposals, or conversations.

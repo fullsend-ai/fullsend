@@ -589,6 +589,9 @@ func runAgentList(fullsendDir string, printer *ui.Printer) error {
 			if strings.TrimSpace(a.Trigger) != "" {
 				settings = append(settings, "trigger")
 			}
+			if a.TriggerModes.Set() {
+				settings = append(settings, "trigger_modes")
+			}
 			if len(a.HarnessBlocks()) > 0 {
 				settings = append(settings, "harness")
 			}

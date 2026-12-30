@@ -50,6 +50,10 @@ var validConfigAgentName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]*$`)
 // using the harness trigger:. An omitted or empty value inherits the parent
 // layer's.
 //
+// TriggerModes turns existing routes on or off without replacing them
+// (ADR 0110). Each boolean inherits independently. Nil means inherit; a
+// fully omitted block means all three stay on.
+//
 // Subagents maps persona names to model references, controlling which
 // model each sub-agent persona runs on. The "default" key sets the
 // fallback for personas without an explicit entry. A nil *string value
@@ -61,16 +65,17 @@ var validConfigAgentName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]*$`)
 // layer (ADR 0162); see AgentHarness. The keyed merge keeps a parent
 // layer's block as a layer of its own beneath the overlay's.
 type AgentEntry struct {
-	Name      string             `yaml:"name,omitempty"`
-	Source    string             `yaml:"source,omitempty"`
-	Ref       string             `yaml:"ref,omitempty"`
-	Enabled   *bool              `yaml:"enabled,omitempty"`
-	Runtime   string             `yaml:"runtime,omitempty"`
-	Model     string             `yaml:"model,omitempty"`
-	Effort    string             `yaml:"effort,omitempty"`
-	Subagents map[string]*string `yaml:"subagents,omitempty"`
-	Trigger   string             `yaml:"trigger,omitempty"`
-	Harness   *AgentHarness      `yaml:"harness,omitempty"`
+	Name         string             `yaml:"name,omitempty"`
+	Source       string             `yaml:"source,omitempty"`
+	Ref          string             `yaml:"ref,omitempty"`
+	Enabled      *bool              `yaml:"enabled,omitempty"`
+	Runtime      string             `yaml:"runtime,omitempty"`
+	Model        string             `yaml:"model,omitempty"`
+	Effort       string             `yaml:"effort,omitempty"`
+	Subagents    map[string]*string `yaml:"subagents,omitempty"`
+	Trigger      string             `yaml:"trigger,omitempty"`
+	TriggerModes TriggerModes       `yaml:"trigger_modes,omitempty"`
+	Harness      *AgentHarness      `yaml:"harness,omitempty"`
 	// Entities binds the agent's harness entity slots to lists of entity
 	// source names (entity-source configuration v1). It composes by slot
 	// name across layers: an explicit list replaces that slot's list.
@@ -82,9 +87,97 @@ type AgentEntry struct {
 }
 
 // HasSettings reports whether the entry tunes runtime, model, effort,
-// subagents, trigger, harness or entities fields.
+// subagents, trigger, trigger modes, harness or entities fields.
 func (a AgentEntry) HasSettings() bool {
-	return a.Runtime != "" || a.Model != "" || a.Effort != "" || len(a.Subagents) > 0 || strings.TrimSpace(a.Trigger) != "" || len(a.HarnessBlocks()) > 0 || len(a.Entities) > 0
+	return a.Runtime != "" || a.Model != "" || a.Effort != "" || len(a.Subagents) > 0 || strings.TrimSpace(a.Trigger) != "" || a.TriggerModes.Set() || len(a.HarnessBlocks()) > 0 || len(a.Entities) > 0
+}
+
+// TriggerModes is the per-agent on/off switch for commands, human events,
+// and bot events (ADR 0110). A nil field inherits from the parent layer.
+type TriggerModes struct {
+	Manual *bool `yaml:"manual,omitempty"`
+	Human  *bool `yaml:"human,omitempty"`
+	Bot    *bool `yaml:"bot,omitempty"`
+}
+
+// Set reports whether the block sets any mode.
+func (m TriggerModes) Set() bool {
+	return m.Manual != nil || m.Human != nil || m.Bot != nil
+}
+
+// UnmarshalYAML rejects unknown and repeated keys. Track presence separately
+// from the decoded value since null, like an omitted key, inherits.
+func (m *TriggerModes) UnmarshalYAML(value *yaml.Node) error {
+	if value.Kind == yaml.AliasNode && value.Alias != nil {
+		value = value.Alias
+	}
+	if value.Kind == yaml.ScalarNode && value.Tag == "!!null" {
+		return nil
+	}
+	if value.Kind != yaml.MappingNode {
+		return fmt.Errorf("trigger_modes must be a mapping of manual, human and bot booleans, got %v", value.Kind)
+	}
+	var out TriggerModes
+	seen := make(map[string]bool, 3)
+	for i := 0; i+1 < len(value.Content); i += 2 {
+		key := value.Content[i].Value
+		if seen[key] {
+			return fmt.Errorf("trigger_modes: duplicate key %q", key)
+		}
+		seen[key] = true
+		var target **bool
+		switch key {
+		case "manual":
+			target = &out.Manual
+		case "human":
+			target = &out.Human
+		case "bot":
+			target = &out.Bot
+		default:
+			return fmt.Errorf("trigger_modes: unknown key %q (supported: manual, human, bot)", key)
+		}
+		var v *bool
+		if err := value.Content[i+1].Decode(&v); err != nil {
+			return fmt.Errorf("trigger_modes.%s must be a boolean: %w", key, err)
+		}
+		*target = v
+	}
+	*m = out
+	return nil
+}
+
+// mergeTriggerModes copies each mode the overlay sets. Unset overlay fields
+// keep the parent's value. Every copied bool is a new pointer, so the merge
+// does not alias the parent layer.
+func mergeTriggerModes(parent, overlay TriggerModes) TriggerModes {
+	out := parent.clone()
+	if overlay.Manual != nil {
+		out.Manual = copyBoolPtr(overlay.Manual)
+	}
+	if overlay.Human != nil {
+		out.Human = copyBoolPtr(overlay.Human)
+	}
+	if overlay.Bot != nil {
+		out.Bot = copyBoolPtr(overlay.Bot)
+	}
+	return out
+}
+
+// clone returns a copy that shares no pointers with m.
+func (m TriggerModes) clone() TriggerModes {
+	return TriggerModes{
+		Manual: copyBoolPtr(m.Manual),
+		Human:  copyBoolPtr(m.Human),
+		Bot:    copyBoolPtr(m.Bot),
+	}
+}
+
+func copyBoolPtr(v *bool) *bool {
+	if v == nil {
+		return nil
+	}
+	c := *v
+	return &c
 }
 
 // HarnessBlocks returns the entry's non-empty harness: blocks in
@@ -1040,7 +1133,7 @@ func validateAgentEntriesAt(agents []AgentEntry, positions []int, allowlist []st
 			// merge (the merged entry carries the parent's source), so by the
 			// time an entry reaches validation without one it must be built in.
 			if !entry.HasSettings() {
-				return fmt.Errorf("agents[%d]: enabled agent entry must have a source (or, to tune a built-in agent, a name plus runtime, model, effort, subagents, trigger, harness or entities)", i)
+				return fmt.Errorf("agents[%d]: enabled agent entry must have a source (or, to tune a built-in agent, a name plus runtime, model, effort, subagents, trigger, trigger_modes, harness or entities)", i)
 			}
 			if entry.Name == "" {
 				return fmt.Errorf("agents[%d]: agent entry without a source must name the agent it tunes", i)

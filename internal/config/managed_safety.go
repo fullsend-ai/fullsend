@@ -181,29 +181,18 @@ func CheckManagedSafetyGate(current PerRepoConfigReader, candidate PerRepoConfig
 		}
 		seenAgentNames[key] = struct{}{}
 
-		if !IsAgentExplicitlyDisabled(currentAgents, name) {
+		after, present := AgentSettingsFor(candidateAgents, name)
+		if !after.IsEnabled() {
 			continue
 		}
-		if agentEntryPresent(candidateAgents, name) {
-			if IsAgentExplicitlyDisabled(candidateAgents, name) {
-				continue
-			}
-		} else if !IsBuiltinAgentName(name) {
-			// A custom (source-declared, non-built-in) agent that is
-			// entirely absent from the candidate was removed, not
-			// re-enabled. Built-in agents keep resolving through the
-			// agents-repo fallback even without an entry, so their
-			// absence still relaxes the suppression.
+		if !present && !IsBuiltinAgentName(name) {
+			// Removing a custom agent removes its routes. A missing
+			// built-in still runs through the agents-repo fallback.
 			continue
 		}
-		if localAgentExplicitlyEnabled(localAgents, name) {
-			continue
-		}
-		out = append(out, SafetyRelaxation{
-			Key:       "agents." + name + ".enabled",
-			Current:   "false",
-			Candidate: "true",
-		})
+		before, _ := AgentSettingsFor(currentAgents, name)
+		declared, _ := AgentSettingsFor(localAgents, name)
+		out = append(out, agentRelaxations(name, before, after, declared)...)
 	}
 
 	out = append(out, connectionTargetRelaxations(current, candidate, local)...)
@@ -398,17 +387,28 @@ func setWidened(current, candidate []string) bool {
 	return false
 }
 
-// agentEntryPresent reports whether any entry in agents matches name,
-// regardless of its enabled state. Used to distinguish "absent" (removal)
-// from "present but enabled" when the agent was disabled in current.
-func agentEntryPresent(agents []AgentEntry, name string) bool {
-	lower := strings.ToLower(name)
-	for _, a := range agents {
-		if strings.ToLower(a.DerivedName()) == lower {
-			return true
+// Each switch defaults to on after layering. Only an explicit true for
+// that same switch in the manifest authorizes lifting a suppression.
+func agentRelaxations(name string, current, candidate, local AgentEntry) []SafetyRelaxation {
+	var out []SafetyRelaxation
+	check := func(field string, before, after, declared *bool) {
+		if before == nil || *before || (after != nil && !*after) {
+			return
 		}
+		if declared != nil && *declared {
+			return
+		}
+		out = append(out, SafetyRelaxation{
+			Key:       "agents." + name + "." + field,
+			Current:   "false",
+			Candidate: "true",
+		})
 	}
-	return false
+	check("enabled", current.Enabled, candidate.Enabled, local.Enabled)
+	check("trigger_modes.manual", current.TriggerModes.Manual, candidate.TriggerModes.Manual, local.TriggerModes.Manual)
+	check("trigger_modes.human", current.TriggerModes.Human, candidate.TriggerModes.Human, local.TriggerModes.Human)
+	check("trigger_modes.bot", current.TriggerModes.Bot, candidate.TriggerModes.Bot, local.TriggerModes.Bot)
+	return out
 }
 
 // IsBuiltinAgentName reports whether name is one of the built-in agents
@@ -418,19 +418,6 @@ func agentEntryPresent(agents []AgentEntry, name string) bool {
 // candidate's agent list is not a removal.
 func IsBuiltinAgentName(name string) bool {
 	return slices.Contains(ValidAgentNames(), strings.ToLower(name))
-}
-
-// localAgentExplicitlyEnabled reports whether the last entry matching name
-// in local has Enabled explicitly set to true. Iterates in reverse to
-// respect last-writer-wins ordering, like IsAgentExplicitlyDisabled.
-func localAgentExplicitlyEnabled(local []AgentEntry, name string) bool {
-	lower := strings.ToLower(name)
-	for i := len(local) - 1; i >= 0; i-- {
-		if strings.ToLower(local[i].DerivedName()) == lower {
-			return local[i].Enabled != nil && *local[i].Enabled
-		}
-	}
-	return false
 }
 
 func formatStringList(values []string) string {

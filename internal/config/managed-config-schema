@@ -9,4 +9,5 @@
 # checkJiraAuthorizationEnvSupport (internal/repos/jira_poll.go).
 # 4 adds entity-source configuration v1 (#9884): entity_sources, entity
 # connection kinds, and agents[].entities bindings.
-4
+# 5 adds the agents[].trigger_modes block (ADR 0110).
+5

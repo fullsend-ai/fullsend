@@ -2431,6 +2431,18 @@ func TestRunAgentList_TriggerOnlyEntry(t *testing.T) {
 	assert.Contains(t, buf.String(), "(built-in)  [trigger]")
 }
 
+func TestRunAgentList_TriggerModesOnlyEntry(t *testing.T) {
+	dir := t.TempDir()
+	writePerRepoConfig(t, dir, `agents:
+  - name: code
+    trigger_modes:
+      bot: false
+`)
+	var buf strings.Builder
+	require.NoError(t, runAgentList(dir, ui.New(&buf)))
+	assert.Contains(t, buf.String(), "(built-in)  [trigger_modes]")
+}
+
 func TestRunAgentList_BuiltInAndSettings(t *testing.T) {
 	dir := t.TempDir()
 	writePerRepoConfig(t, dir, `agents:
