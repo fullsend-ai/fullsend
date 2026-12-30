@@ -55,6 +55,18 @@ Feature: Bot actor authorization for pull request reviews
         && has(event.actor.bot_role)
         && event.actor.bot_role == "triage"
       """
+    And a custom harness "on-label" with:
+      """
+      agent: agents/triage.md
+      role: triage
+      slug: fullsend-ai-on-label
+      model: opus
+      image: ghcr.io/fullsend-ai/fullsend-sandbox:latest
+      policy: policies/base.yaml
+      trigger: |
+        event.transition.kind == "label_changed"
+        && event.transition.label.name == "do-it"
+      """
     And a custom harness "on-review" with:
       """
       agent: agents/triage.md

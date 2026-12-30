@@ -67,6 +67,17 @@ Feature: Authorization of actors without a bot role
         event.transition.kind == "label_changed"
         && event.transition.label.name == "do-it"
       """
+    And a custom harness "on-review" with:
+      """
+      agent: agents/triage.md
+      role: triage
+      slug: fullsend-ai-on-review
+      model: opus
+      image: ghcr.io/fullsend-ai/fullsend-sandbox:latest
+      policy: policies/base.yaml
+      trigger: |
+        event.transition.kind == "review_submitted"
+      """
     And a dummy agent that would:
       | description | op            | args                                               |
       | Prove run   | write_fixture | output/bot-auth-ok.json, fixtures/dispatch/ok.json |

@@ -125,10 +125,10 @@ Work-item tracking: issues, slash commands, labels and status notifications.
 | [&lt;actor&gt; comments "/fs-do" and labels the issue](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/platform/actor-authorization.feature#L55) | ✅ | ❌ | ❌ |  |
 | [outsider comments "/fs-do" on the issue](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/platform/actor-authorization.feature#L71) | ✅ | ❌ | ❌ |  |
 | [outsider opens a pull request from a fork](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/platform/actor-authorization.feature#L82) | ✅ | ⏭ | ❌ |  |
-| [registered &lt;actor&gt; posts "/fs-do" and labels the issue "do-it"](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/platform/bot-actor-authorization.feature#L85) | ✅ | ⏭ | ❌ |  |
-| [&lt;actor&gt; posts "/fs-do" and labels the issue "do-it" without a bot role](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/platform/bot-actor-no-role.feature#L79) | ✅ | ⏭ | ❌ |  |
-| [registered &lt;actor&gt; submits a review comment on a pull request](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/platform/bot-actor-reviews.feature#L82) | ✅ | ⏭ | ❌ |  |
-| [unregistered e2e bot submits a review comment on a pull request](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/platform/bot-actor-reviews.feature#L104) | ✅ | ⏭ | ❌ |  |
+| [registered &lt;actor&gt; posts "/fs-do" and labels the issue "do-it"](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/platform/bot-actor-authorization.feature#L96) | ✅ | ⏭ | ❌ |  |
+| [&lt;actor&gt; posts "/fs-do" and labels the issue "do-it" without a bot role](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/platform/bot-actor-no-role.feature#L90) | ✅ | ⏭ | ❌ |  |
+| [registered &lt;actor&gt; submits a review comment on a pull request](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/platform/bot-actor-reviews.feature#L94) | ✅ | ⏭ | ❌ |  |
+| [unregistered e2e bot submits a review comment on a pull request](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/platform/bot-actor-reviews.feature#L116) | ✅ | ⏭ | ❌ |  |
 | [bot-role lookup for &lt;identity&gt;](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/platform/bot-role-lookup.feature#L28) | ✅ | ⏭ | ❌ |  |
 | [&lt;role&gt; at &lt;level&gt; for &lt;repos&gt; through the &lt;workflow host&gt; workflow host](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/platform/mint-scope.feature#L33) | ✅ | ⏭ | ❌ |  |
 | [The write actor gets mint status through the CLI](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/platform/mint-status.feature#L25) | ✅ | ⏭ | ❌ |  |
