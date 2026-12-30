@@ -134,8 +134,10 @@ type FilesCommitter interface {
 // order, otherwise. On GitHub each commit costs four core API reads whatever
 // its size, so a scenario's setup files should share one. CommitFile writes
 // plain content only, so a driver that needs it refuses any other file before
-// it commits the first.
+// it commits the first. When a path is listed twice, the last file wins on
+// every driver, as if each file were its own commit.
 func CommitFiles(ctx context.Context, d Driver, owner, repo, message string, files []forge.TreeFile) error {
+	files = lastPerPath(files)
 	if fc, ok := d.(FilesCommitter); ok {
 		return fc.CommitFiles(ctx, owner, repo, message, files)
 	}
@@ -150,4 +152,20 @@ func CommitFiles(ctx context.Context, d Driver, owner, repo, message string, fil
 		}
 	}
 	return nil
+}
+
+// lastPerPath keeps only the last file for each path. The GitHub client would
+// send both in one mutation, and the GitLab client would keep the first.
+func lastPerPath(files []forge.TreeFile) []forge.TreeFile {
+	last := make(map[string]int, len(files))
+	for i, f := range files {
+		last[f.Path] = i
+	}
+	kept := make([]forge.TreeFile, 0, len(last))
+	for i, f := range files {
+		if last[f.Path] == i {
+			kept = append(kept, f)
+		}
+	}
+	return kept
 }

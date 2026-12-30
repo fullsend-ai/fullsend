@@ -79,7 +79,7 @@ func givenURLSourcedBaseHarness(w *world.World, name, doc string) error {
 	harnessPath := path.Join("harness", name+".yaml")
 	content := []byte(doc)
 	ctx := context.Background()
-	if err := w.SCM.CommitFile(ctx, hostOwner, hostRepo, harnessPath,
+	if err := commitFileTo(ctx, w, hostOwner, hostRepo, harnessPath,
 		fmt.Sprintf("behaviour: add URL base harness %s", name), content); err != nil {
 		return fmt.Errorf("committing base harness to hosting repo: %w", err)
 	}

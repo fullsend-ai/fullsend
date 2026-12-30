@@ -289,10 +289,9 @@ func addLocalHarness(ctx context.Context, w *world.World, entry config.AgentEntr
 	// registers a harness whose files are missing.
 	files = append([]forge.TreeFile{setupFile(path.Join("harness", entry.Name+".yaml"), []byte(content))}, files...)
 	files = append(files, setupFile("config.yaml", merged))
-	if err := scm.CommitFiles(ctx, w.SCM, w.Org, w.RepoName, message, files); err != nil {
+	if err := commitRepoFiles(ctx, w, message, files); err != nil {
 		return fmt.Errorf("committing harness: %w", err)
 	}
-	rememberRepoFile(w, cfgPath, merged)
 	return nil
 }
 

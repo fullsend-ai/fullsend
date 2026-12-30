@@ -297,7 +297,7 @@ func createProbeHost(ctx context.Context, w *world.World, spec probeHostSpec, ho
 	if err := w.SCM.EnsureRepoPublic(ctx, w.Org, host); err != nil {
 		return fmt.Errorf("%s: host repository %s/%s must be public: %w", spec.label, w.Org, host, err)
 	}
-	if err := w.SCM.CommitFile(ctx, w.Org, host, spec.workflowPath, "behaviour: add "+spec.label+" workflow", spec.workflow); err != nil {
+	if err := commitFileTo(ctx, w, w.Org, host, spec.workflowPath, "behaviour: add "+spec.label+" workflow", spec.workflow); err != nil {
 		return fmt.Errorf("%s: committing the probe workflow to %s/%s: %w", spec.label, w.Org, host, err)
 	}
 	if err := waitForFileAccessible(ctx, w, w.Org, host, spec.workflowPath); err != nil {

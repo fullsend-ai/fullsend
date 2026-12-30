@@ -63,9 +63,7 @@ func resolveActorLogin(w *world.World, actor string) (string, error) {
 }
 
 func commitFile(w *world.World, path, message, content string) error {
-	if err := w.SCM.CommitFile(context.Background(),
-		w.Org, w.RepoName,
-		path, message, []byte(content)); err != nil {
+	if err := commitRepoFile(context.Background(), w, path, message, []byte(content)); err != nil {
 		return fmt.Errorf("committing %s: %w", path, err)
 	}
 	return nil
@@ -296,11 +294,11 @@ func cleanupOwnersAuth(ctx context.Context, w *world.World) {
 	}{
 		{"disable OWNERS auth", func() error { return disableOwnersAuth(ctx, w) }},
 		{"clear OWNERS file", func() error {
-			return w.SCM.CommitFile(mctx, owner, repo, "OWNERS",
+			return commitFileTo(mctx, w, owner, repo, "OWNERS",
 				"behaviour: clear OWNERS file", []byte("approvers: []\nreviewers: []\n"))
 		}},
 		{"clear OWNERS_ALIASES file", func() error {
-			return w.SCM.CommitFile(mctx, owner, repo, "OWNERS_ALIASES",
+			return commitFileTo(mctx, w, owner, repo, "OWNERS_ALIASES",
 				"behaviour: clear OWNERS_ALIASES file", []byte("aliases: {}\n"))
 		}},
 	}

@@ -251,7 +251,7 @@ func resetScenarioWorld(w *world.World) {
 	w.AllowedResourcesOriginal = nil
 	w.AgentsOverridden = false
 	w.AgentsOriginal = nil
-	w.CommittedFiles = nil
+	w.ForgetCommittedFiles()
 	w.GatewayConfigOverridden = false
 	w.GatewayConfigOriginal = nil
 	w.GatewayAPIKeySecretSet = false

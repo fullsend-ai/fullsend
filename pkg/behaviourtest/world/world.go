@@ -3,6 +3,7 @@ package world
 import (
 	"context"
 	"net/http/httptest"
+	"path"
 	"path/filepath"
 	"time"
 
@@ -250,13 +251,9 @@ type World struct {
 	AgentsOverridden bool
 	AgentsOriginal   []config.AgentEntry
 
-	// CommittedFiles holds what this scenario last committed to a file of the
-	// leased repo, by "owner/repo/path". Steps that change config.yaml or
-	// config.base.yaml build on it instead of reading the repository again,
-	// because the forge can serve an older version right after a commit. A
-	// step that commits one of these two on its own must update or delete the
-	// entry.
-	CommittedFiles map[string][]byte
+	// committedFiles holds what this scenario last committed to each file.
+	// See RememberCommittedFile.
+	committedFiles map[string][]byte
 
 	// GatewayConfigOverridden records that this scenario committed an
 	// inference.gateway block into .fullsend/config.yaml;
@@ -655,4 +652,36 @@ func (w *World) BehaviourScriptPath() string {
 type VaultSecret struct {
 	Value string
 	Path  string
+}
+
+// RememberCommittedFile records what the scenario just committed to a file on
+// the default branch of owner/repo. The built-in steps that change
+// .fullsend/config.yaml or .fullsend/config.base.yaml build on that version
+// instead of reading the repository again, because the forge can serve an
+// older one right after a commit. A step outside this module that commits one
+// of these two files itself must call it, or the next built-in step undoes
+// the change.
+func (w *World) RememberCommittedFile(owner, repo, file string, content []byte) {
+	if w.committedFiles == nil {
+		w.committedFiles = map[string][]byte{}
+	}
+	w.committedFiles[committedFileKey(owner, repo, file)] = content
+}
+
+// CommittedFile returns what the scenario last committed to a file, and false
+// when it has not committed that file.
+func (w *World) CommittedFile(owner, repo, file string) ([]byte, bool) {
+	content, ok := w.committedFiles[committedFileKey(owner, repo, file)]
+	return content, ok
+}
+
+// ForgetCommittedFiles drops every remembered file, so the next read asks the
+// forge again. The suite calls it before each scenario.
+func (w *World) ForgetCommittedFiles() {
+	w.committedFiles = nil
+}
+
+// committedFileKey spells a file one way, however the caller joined its path.
+func committedFileKey(owner, repo, file string) string {
+	return owner + "/" + repo + "/" + path.Clean(filepath.ToSlash(file))
 }

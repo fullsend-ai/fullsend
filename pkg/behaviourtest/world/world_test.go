@@ -1,6 +1,7 @@
 package world
 
 import (
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -160,4 +161,25 @@ func TestBehaviourScriptPath(t *testing.T) {
 	w := &World{}
 	got := w.BehaviourScriptPath()
 	assert.Equal(t, ".fullsend/behaviour/current-scenario.yaml", got)
+}
+
+func TestCommittedFile(t *testing.T) {
+	w := &World{}
+	_, ok := w.CommittedFile("org", "repo", ".fullsend/config.yaml")
+	assert.False(t, ok, "nothing is committed yet")
+
+	// However a step spells the path, it is the same file.
+	for _, file := range []string{".fullsend/config.yaml", filepath.Join(".fullsend", "config.yaml"), "./.fullsend//config.yaml"} {
+		w.RememberCommittedFile("org", "repo", file, []byte("committed as "+file))
+		got, ok := w.CommittedFile("org", "repo", ".fullsend/config.yaml")
+		assert.True(t, ok)
+		assert.Equal(t, "committed as "+file, string(got))
+	}
+
+	_, ok = w.CommittedFile("org", "other", ".fullsend/config.yaml")
+	assert.False(t, ok, "another repository has its own file")
+
+	w.ForgetCommittedFiles()
+	_, ok = w.CommittedFile("org", "repo", ".fullsend/config.yaml")
+	assert.False(t, ok)
 }

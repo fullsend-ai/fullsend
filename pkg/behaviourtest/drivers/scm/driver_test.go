@@ -21,6 +21,35 @@ func (d *plainDriver) CommitFile(_ context.Context, _, _, path, _ string, _ []by
 	return nil
 }
 
+// batchDriver commits several files at once.
+type batchDriver struct {
+	Driver
+	files []forge.TreeFile
+}
+
+func (d *batchDriver) CommitFiles(_ context.Context, _, _, _ string, files []forge.TreeFile) error {
+	d.files = files
+	return nil
+}
+
+// A harness can name one path twice. Every driver must end up with what one
+// commit per file would leave: the last content.
+func TestCommitFiles_LastFileWinsForAPath(t *testing.T) {
+	t.Parallel()
+	file := func(path, content string) forge.TreeFile {
+		return forge.TreeFile{Path: path, Content: []byte(content), Mode: "100644"}
+	}
+	files := []forge.TreeFile{file("a", "old"), file("b", "b"), file("a", "new"), file("config", "c")}
+
+	batch := &batchDriver{}
+	require.NoError(t, CommitFiles(context.Background(), batch, "org", "repo", "msg", files))
+	assert.Equal(t, []forge.TreeFile{file("b", "b"), file("a", "new"), file("config", "c")}, batch.files)
+
+	plain := &plainDriver{}
+	require.NoError(t, CommitFiles(context.Background(), plain, "org", "repo", "msg", files))
+	assert.Equal(t, []string{"b", "a", "config"}, plain.paths)
+}
+
 func TestCommitFiles_OneByOne(t *testing.T) {
 	t.Parallel()
 	plain := forge.TreeFile{Path: "a", Content: []byte("a"), Mode: "100644"}

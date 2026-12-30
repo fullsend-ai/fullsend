@@ -287,7 +287,7 @@ func givenURLSourcedCustomHarness(w *world.World, name, doc string, opts urlHarn
 	harnessPath := path.Join("harness", name+".yaml")
 	content := []byte(doc)
 	ctx := context.Background()
-	if err := w.SCM.CommitFile(ctx, hostOwner, hostRepo, harnessPath, fmt.Sprintf("behaviour: add URL harness %s", name), content); err != nil {
+	if err := commitFileTo(ctx, w, hostOwner, hostRepo, harnessPath, fmt.Sprintf("behaviour: add URL harness %s", name), content); err != nil {
 		return fmt.Errorf("committing harness to hosting repo: %w", err)
 	}
 
@@ -434,7 +434,7 @@ func commitRelativeResources(ctx context.Context, w *world.World, owner, repo, h
 
 	// Commit relative agent file if specified.
 	if h.Agent != "" && !strings.HasPrefix(h.Agent, "/") && !strings.HasPrefix(h.Agent, "https://") {
-		if err := w.SCM.CommitFile(ctx, owner, repo, h.Agent,
+		if err := commitFileTo(ctx, w, owner, repo, h.Agent,
 			fmt.Sprintf("behaviour: add agent resource for %s", harnessName),
 			[]byte(minimalAgentContent)); err != nil {
 			return nil, fmt.Errorf("committing agent resource %s: %w", h.Agent, err)
@@ -445,7 +445,7 @@ func commitRelativeResources(ctx context.Context, w *world.World, owner, repo, h
 	// Commit relative policy file if specified.
 	if h.Policy != "" && !strings.HasPrefix(h.Policy, "/") && !strings.HasPrefix(h.Policy, "https://") {
 		policy := agentnew.BasePolicy()
-		if err := w.SCM.CommitFile(ctx, owner, repo, h.Policy,
+		if err := commitFileTo(ctx, w, owner, repo, h.Policy,
 			fmt.Sprintf("behaviour: add policy resource for %s", harnessName),
 			policy); err != nil {
 			return nil, fmt.Errorf("committing policy resource %s: %w", h.Policy, err)

@@ -1,6 +1,7 @@
 package behaviour_test
 
 import (
+	"fmt"
 	"os"
 	"strings"
 	"testing"
@@ -13,8 +14,9 @@ import (
 // slowFirst are features with a long scenario that the alphabetical order
 // starts near the end of the run, where it then runs on alone or is cut by
 // the suite deadline. Starting them first lets shorter scenarios fill in
-// around them. It affects only the start order: a stale entry costs time,
-// never coverage.
+// around them. It affects only the start order. TestFeaturePathsRunEveryScenarioOnce
+// fails when a feature here is renamed or removed; a run skips the missing entry
+// and still runs every scenario.
 var slowFirst = []string{
 	"features/runtime/opencode.feature",
 	"features/runtime/agent-settings.feature",
@@ -49,7 +51,14 @@ func TestFeaturePathsRunEveryScenarioOnce(t *testing.T) {
 		for _, f := range features {
 			files = append(files, f.Uri)
 			for _, p := range f.Pickles {
-				scenarios = append(scenarios, f.Uri+": "+p.Name+strings.Join(p.AstNodeIds, ","))
+				// The node IDs change on every parse, the lines do not. An
+				// outline's second ID is its Examples row.
+				line := f.FindScenario(p.AstNodeIds[0]).Location.Line
+				if len(p.AstNodeIds) > 1 {
+					_, row := f.FindExample(p.AstNodeIds[1])
+					line = row.Location.Line
+				}
+				scenarios = append(scenarios, fmt.Sprintf("%s:%d %s", f.Uri, line, p.Name))
 			}
 		}
 		return files, scenarios
@@ -57,6 +66,6 @@ func TestFeaturePathsRunEveryScenarioOnce(t *testing.T) {
 	allFiles, all := load([]string{"features"})
 	files, ordered := load(featurePaths())
 	assert.ElementsMatch(t, allFiles, files)
-	assert.Len(t, ordered, len(all))
+	assert.ElementsMatch(t, all, ordered)
 	assert.Equal(t, slowFirst, files[:len(slowFirst)], "update slowFirst when a feature is renamed")
 }

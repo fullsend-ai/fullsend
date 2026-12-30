@@ -130,22 +130,53 @@ func TestReadRepoFile_Errors(t *testing.T) {
 	boom := errors.New("boom")
 	w.SCM = &fakeURLSCM{commitFileErr: boom}
 	require.ErrorIs(t, commitRepoFile(context.Background(), w, testBaseConfigPath, "msg", []byte("x")), boom)
-	assert.Empty(t, w.CommittedFiles)
+	_, remembered := w.CommittedFile("org", "repo", testBaseConfigPath)
+	assert.False(t, remembered)
 }
 
-// A config commit that bypasses commitRepoFile leaves the remembered version
-// behind, so the next step would undo it.
-func TestConfigFiles_OnlyThroughRepoFileHelpers(t *testing.T) {
+// An issue fixture can bring its own .fullsend/config.yaml. The next config
+// step must build on it, not on what an earlier step committed.
+func TestCommitDirTree_ConfigIsRemembered(t *testing.T) {
+	l, w := newLaggingWorld(1)
+	w.RepoOwner = w.Org
+	require.NoError(t, givenCustomHarness(w, "one", "role: triage"))
+
+	dir := t.TempDir()
+	require.NoError(t, os.Mkdir(filepath.Join(dir, ".fullsend"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, testConfigPath), []byte("version: \"1\"\nruntime: claude\nagents: []\n"), 0o644))
+	require.NoError(t, commitDirTree(w, dir, ""))
+	require.NoError(t, givenKillSwitchActive(w))
+
+	cfg, err := config.ParsePerRepoConfigWriter(l.latest(testConfigPath))
+	require.NoError(t, err)
+	assert.Equal(t, "claude", cfg.(config.PerRepoConfigWriter).ConfigRuntime())
+	assert.Empty(t, cfg.AgentEntries())
+	assert.True(t, cfg.IsKillSwitchActive())
+}
+
+// A commit that bypasses repo_files.go leaves an older version of the file
+// remembered, so the next config step would undo it. A read that bypasses it
+// can return a version older than the scenario's own last commit.
+func TestRepoFiles_OnlyThroughHelpers(t *testing.T) {
 	sources, err := filepath.Glob("*.go")
 	require.NoError(t, err)
-	direct := regexp.MustCompile(`\.(GetFileContent|CommitFile)\([^{]*(cfgPath|[cC]onfigPath|config\.(base\.)?yaml|(Overlay|Base)ConfigFile)`)
-	for _, src := range sources {
+	for call, allowed := range map[string][]string{
+		`\.CommitFiles?\(`: {"repo_files.go"},
 		// ValidateSlotClean, in cleanup.go, checks the slot when it is leased.
-		if strings.HasSuffix(src, "_test.go") || src == "cleanup.go" {
-			continue
+		// waitForFileAccessible, in url_dispatch.go, waits for the forge itself.
+		`\.GetFileContent\(`: {"repo_files.go", "cleanup.go", "url_dispatch.go"},
+	} {
+		var found []string
+		for _, src := range sources {
+			if strings.HasSuffix(src, "_test.go") {
+				continue
+			}
+			data, err := os.ReadFile(src)
+			require.NoError(t, err)
+			if regexp.MustCompile(call).Match(data) {
+				found = append(found, src)
+			}
 		}
-		data, err := os.ReadFile(src)
-		require.NoError(t, err)
-		assert.Empty(t, direct.FindAllString(string(data), -1), "%s: use readRepoFile and commitRepoFile", src)
+		assert.ElementsMatch(t, allowed, found, "%s: use the helpers in repo_files.go", call)
 	}
 }

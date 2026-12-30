@@ -170,7 +170,7 @@ func givenRuntimeAgent(w *world.World, name, doc string) error {
 		return expandErr
 	}
 	agentPath := filepath.Join(".fullsend", "agents", name+".md")
-	if err := w.SCM.CommitFile(context.Background(), w.Org, w.RepoName, agentPath, "behaviour: define agent "+name, []byte(body+"\n")); err != nil {
+	if err := commitRepoFile(context.Background(), w, agentPath, "behaviour: define agent "+name, []byte(body+"\n")); err != nil {
 		return fmt.Errorf("committing agent %s: %w", agentPath, err)
 	}
 	return nil
