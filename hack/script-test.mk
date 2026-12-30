@@ -1,8 +1,7 @@
 # The suites of `make script-test`, one line each. Add new ones here.
 # Not in the Makefile, and not included by it: the live suites start with
 # `make behaviour-test` and `make playback-test`, so any change to the Makefile
-# runs them, and one to this file does not. No uvx or npx here: the version-pin
-# hook reads only the Makefile.
+# runs them, and one to this file does not.
 
 define run-timed
 	@start=$$(date +%s); \
