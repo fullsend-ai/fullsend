@@ -135,6 +135,11 @@ func TestSelectManagedConfigSchema(t *testing.T) {
 	s := selectManagedConfigSchema(ctx, cfg, nil, "", "", nil)
 	assert.Equal(t, managedConfigSchema{Ref: "v0.1.0"}, s)
 
+	// A null-only overlay inherits every mode and needs no pinned-ref lookup.
+	overlay := []byte("agents:\n  - name: review\n    model: sonnet\n    trigger_modes: {human: null}\n")
+	s = selectManagedConfigSchema(ctx, cfg, overlay, "", "", nil)
+	assert.Equal(t, managedConfigSchema{Ref: "v0.1.0"}, s)
+
 	// An installed overlay with the tracker mapping needs the ref's schema.
 	s = selectManagedConfigSchema(ctx, cfg, []byte("tracker:\n  github: {}\n"), "", "", NewRefResolver(schemaTestClient()))
 	assert.Equal(t, config.ManagedConfigSchemaLegacy, s.Version)

@@ -240,7 +240,7 @@ func TestRenderManagedConfigSchemaEntitySources(t *testing.T) {
 	require.NoError(t, CheckManagedConfigSchemaCompat(block, ManagedConfigSchemaAgentHarness))
 }
 
-// A schema before trigger modes fails on a non-empty trigger_modes: block, as
+// A schema before trigger modes fails on an explicit trigger mode, as
 // the harness (v3) and entities (v4) guards do for their own settings.
 func TestRenderManagedConfigSchemaTriggerModes(t *testing.T) {
 	block := []byte("agents:\n  - name: review\n    trigger_modes:\n      bot: false\n")
@@ -255,11 +255,19 @@ func TestRenderManagedConfigSchemaTriggerModes(t *testing.T) {
 	require.NoError(t, CheckManagedConfigSchemaCompat(block, ManagedConfigSchemaVersion))
 	assert.True(t, ManagedConfigSchemaDependent(block))
 
-	// A shorthand source next to the override, or an aliased modes block,
-	// must not hide the setting from the version check.
+	// Shorthand entries, aliases and inherited switches must not hide an
+	// explicit setting. Invalid blocks must not pass as inherited defaults.
 	for _, in := range []string{
 		"agents:\n  - harness/triage.yaml\n  - source: harness/review.yaml\n    trigger_modes: {bot: false}\n",
 		"modes: &modes {manual: false}\nagents:\n  - name: review\n    trigger_modes: *modes\n",
+		"agents:\n  - name: review\n    trigger_modes: {human: null, bot: true}\n",
+		"agents:\n  - name: review\n    trigger_modes: {bot: null, manual: false}\n",
+		"agents:\n  - name: review\n    trigger_modes: {bots: null}\n",
+		"agents:\n  - name: review\n    trigger_modes: {bot: null, bot: null}\n",
+		"agents:\n  - name: review\n    trigger_modes: {bot: 'null'}\n",
+		"agents:\n  - name: review\n    trigger_modes: {<<: {bot: null}}\n",
+		"agents:\n  - name: review\n    trigger_modes: false\n",
+		"agents:\n  - name: triage\n    trigger_modes: {bot: null}\n  - name: review\n    trigger_modes: {human: false}\n",
 	} {
 		data := []byte(in)
 		assert.True(t, ManagedConfigSchemaDependent(data), in)
@@ -268,10 +276,14 @@ func TestRenderManagedConfigSchemaTriggerModes(t *testing.T) {
 		require.ErrorContains(t, err, `agents entry "review": a trigger_modes: block cannot be expressed`, in)
 	}
 
-	// An empty or absent block sets nothing, so older schemas read it the same.
+	// Empty, inherited and absent modes all have the same effect on older CLIs.
 	for _, in := range []string{
 		"agents:\n  - name: review\n    trigger_modes: {}\n",
 		"agents:\n  - name: review\n    trigger_modes:\n",
+		"agents:\n  - name: review\n    model: sonnet\n    trigger_modes: {human: null}\n",
+		"agents:\n  - name: review\n    trigger_modes: {manual: ~, human: null, bot: }\n",
+		"modes: &modes {manual: null}\nagents:\n  - name: review\n    trigger_modes: *modes\n",
+		"inherit: &inherit null\nagents:\n  - name: review\n    trigger_modes: {bot: *inherit}\n",
 		"agents:\n  - name: review\n    model: opus\n",
 	} {
 		out, err := RenderManagedConfigSchema([]byte(in), ManagedConfigSchemaEntities)

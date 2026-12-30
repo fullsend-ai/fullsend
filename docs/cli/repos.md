@@ -295,17 +295,19 @@ that reads entity-source configuration, or remove the setting. `repos status`
 reports such a setting that is already in the installed file as
 `incompatible`.
 
-An agent entry with a non-empty
+An agent entry that sets any switch to `true` or `false` in its
 [`trigger_modes:` block](../guides/user/customizing-agents.md#turning-routes-on-or-off)
-needs schema version 5 or later. With an older ref, `repos install` fails
-for that repository and `repos status` reports an installed block as
+needs schema version 5 or later. Empty blocks and those containing only
+`null` values inherit every switch and work with older schemas.
+For an explicit switch on an older ref, `repos install` fails for that
+repository and `repos status` reports the installed setting as
 `incompatible`. Upgrade `fullsend_ref` and the dispatch CLI together before
 enabling the switches. Older CLIs cannot check `--route code` or `--route fix`.
 
 The pinned ref is looked up only when the managed configuration or the
 installed file declares `tracker`, `create_issues`, `entity_sources`, an
 entity connection or an agent entry's `harness:` block, `entities:` bindings
-or non-empty `trigger_modes:` block.
+or explicit `trigger_modes:` setting.
 Looking it up needs the upstream GitHub client.
 When the ref or its schema cannot be determined (the ref does not resolve, no
 upstream client is available, or the ref declares a schema version this CLI

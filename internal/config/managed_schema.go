@@ -252,10 +252,9 @@ func harnessBlockEntry(data []byte) (string, bool) {
 }
 
 // triggerModesEntry returns the name of the first agents: entry in data, a
-// per-repo configuration document, that carries a non-empty trigger_modes:
-// block (ADR 0110), and whether there is one. The block is read as a raw
-// node so a malformed block is still reported here; the regular parser
-// rejects it. Unparseable content has none.
+// per-repo configuration document, that sets a trigger mode (ADR 0110).
+// Empty and null-only blocks inherit every switch. Keep malformed blocks
+// visible to the schema guard even when the regular parser rejects them.
 func triggerModesEntry(data []byte) (string, bool) {
 	var doc struct {
 		Agents []yaml.Node `yaml:"agents"`
@@ -274,11 +273,11 @@ func triggerModesEntry(data []byte) (string, bool) {
 		if err := entry.Decode(&a); err != nil {
 			continue
 		}
-		modes := &a.TriggerModes
-		if modes.Kind == yaml.AliasNode {
-			modes = modes.Alias
+		if a.TriggerModes.Kind == 0 {
+			continue
 		}
-		if modes.Kind == yaml.MappingNode && len(modes.Content) > 0 {
+		var modes TriggerModes
+		if err := a.TriggerModes.Decode(&modes); err != nil || modes.Set() {
 			return AgentEntry{Name: a.Name, Source: a.Source}.DerivedName(), true
 		}
 	}
@@ -287,8 +286,8 @@ func triggerModesEntry(data []byte) (string, bool) {
 
 // ManagedConfigSchemaDependent reports whether data, a per-repo
 // configuration document, declares anything the known schema versions do
-// not all read the same way: tracker, create_issues, a harness: or
-// trigger_modes: block on an agents: entry, or entity-source configuration.
+// not all read the same way: tracker, create_issues, a harness: block or
+// explicit trigger mode on an agents: entry, or entity-source configuration.
 // A document without them renders identically, and is read identically,
 // under every known schema.
 // Blank or unparseable content is not schema-dependent.

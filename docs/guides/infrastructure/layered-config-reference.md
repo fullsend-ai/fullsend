@@ -203,8 +203,9 @@ inherits the parent's value and defaults to on if no layer sets it. An empty
 block or one containing only `null` values leaves GitHub routing unchanged.
 Both the repository file and
 the `repos.yaml` managed `config:` block reject unknown keys such as `humans`
-and repeated keys, even if one value is null. A non-empty `trigger_modes:`
-block needs configuration schema 5 or later. See
+and repeated keys, even if one value is null. A valid `trigger_modes:` block
+needs configuration schema 5 or later only when it sets at least one switch
+to `true` or `false`. See
 [Turning routes on or off](../user/customizing-agents.md#turning-routes-on-or-off)
 for what each switch does.
 
