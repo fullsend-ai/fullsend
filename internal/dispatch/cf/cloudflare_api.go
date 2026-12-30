@@ -149,6 +149,17 @@ func newRulesetWriteBody(rs *Ruleset, rules []json.RawMessage) rulesetWriteBody 
 	return rulesetWriteBody{Name: rs.Name, Description: rs.Description, Rules: rules}
 }
 
+// newCreateEntrypointBody builds the body for creating the WAF custom
+// rules entry point holding rules.
+func newCreateEntrypointBody(rules []json.RawMessage) map[string]any {
+	return map[string]any{
+		"name":  "default",
+		"kind":  "zone",
+		"phase": customRulesPhase,
+		"rules": rules,
+	}
+}
+
 // customRulesPhase is the Rulesets API phase that holds a zone's WAF
 // custom rules.
 const customRulesPhase = "http_request_firewall_custom"
@@ -515,17 +526,6 @@ func (c *LiveCloudflareAPIClient) DeleteDNSRecord(ctx context.Context, zoneID, r
 		return fmt.Errorf("deleting DNS record %s: %w", recordID, err)
 	}
 	return nil
-}
-
-// newCreateEntrypointBody builds the body for creating the WAF custom
-// rules entry point holding rules.
-func newCreateEntrypointBody(rules []json.RawMessage) map[string]any {
-	return map[string]any{
-		"name":  "default",
-		"kind":  "zone",
-		"phase": customRulesPhase,
-		"rules": rules,
-	}
 }
 
 // sameHostname reports whether two DNS names are the same hostname,

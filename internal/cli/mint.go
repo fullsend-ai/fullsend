@@ -1687,6 +1687,11 @@ func runMintDeployCloudflare(ctx context.Context, workerName, sourceDir, preview
 	if wafMode != cf.WAFUnchanged {
 		w := provisioner.WAFResult()
 		wafSummary = fmt.Sprintf("%d created, %d updated, %d deleted, %d unchanged", w.Created, w.Updated, w.Deleted, w.Unchanged)
+		if w.Indeterminate {
+			// The write failed without a confirmed rejection, so the
+			// counts are planned changes that may have been applied.
+			wafSummary = fmt.Sprintf("outcome unknown, up to %d created, %d updated, %d deleted may have been applied", w.Created, w.Updated, w.Deleted)
+		}
 		printer.StepInfo(fmt.Sprintf("WAF custom rules for %s: %s", customDomain, wafSummary))
 	}
 	if err != nil {

@@ -123,13 +123,42 @@ func sameWAFRule(existing, desired RulesetRule) bool {
 }
 
 // WAFResult counts the WAF custom rule changes a reconcile made. The
-// changes are written in one request, so the counts are zero when the
-// write failed.
+// changes are written in one request. When Cloudflare confirmed it
+// rejected the write, nothing changed and the counts are zero. When the
+// write failed with an unknown outcome (Indeterminate), the counts are
+// the planned changes, which may or may not have been applied.
 type WAFResult struct {
 	Created   int
 	Updated   int
 	Deleted   int
 	Unchanged int
+	// Indeterminate is set when the write failed without a confirmed
+	// rejection (a lost response, a cancelled or failed cf subprocess),
+	// so Cloudflare may have committed it. Created, Updated and Deleted
+	// then count the planned changes, not confirmed ones.
+	Indeterminate bool
+}
+
+// wafWriteRejected reports whether err proves Cloudflare rejected the
+// write, so nothing was committed: an HTTP 4xx response, other than a
+// request timeout. Any other failure (a transport error, a failed or
+// cancelled cf subprocess, a 5xx) may follow a committed write.
+func wafWriteRejected(err error) bool {
+	var apiErr *APIError
+	return errors.As(err, &apiErr) &&
+		apiErr.StatusCode >= 400 && apiErr.StatusCode < 500 &&
+		apiErr.StatusCode != http.StatusRequestTimeout
+}
+
+// wafWriteFailure builds the result and error for a failed write.
+// planned holds the changes the write would have made.
+func wafWriteFailure(planned WAFResult, err error) (WAFResult, error) {
+	err = wrapWAFError(err)
+	if wafWriteRejected(err) {
+		return WAFResult{}, err
+	}
+	planned.Indeterminate = true
+	return planned, fmt.Errorf("%w; the write's outcome is unknown, so the WAF changes may have been applied: re-run the same command to check and converge", err)
 }
 
 // wafTokenPermissionHint is appended to 403 errors from the Rulesets
@@ -157,8 +186,12 @@ func wrapWAFError(err error) error {
 // changes in memory (mergeMintWAFRules) and submits the complete rules
 // list in a single PUT (or a single create when the zone has no entry
 // point). No write is made when nothing changes. The PUT creates one new
-// ruleset version, so a failure leaves the previous version in place.
-// The returned result counts the changes written; it is zero on error.
+// ruleset version, so it applies whole or not at all. A confirmed
+// rejection (an HTTP 4xx response) leaves the previous version in place
+// and the result is zero. Any other write failure has an unknown
+// outcome, because Cloudflare can commit the write before the response
+// is lost or the cf subprocess is cancelled: the result then holds the
+// planned counts with Indeterminate set, and the error says so.
 //
 // Cloudflare's Rulesets API has no conditional write for this PUT (no
 // If-Match header or version precondition on the request), so a rule
@@ -188,10 +221,10 @@ func reconcileMintWAF(ctx context.Context, cfAPI WAFRulesetsAPI, zoneID, hostnam
 		if err != nil {
 			return res, err
 		}
-		if err := cfAPI.CreateCustomRulesEntrypoint(ctx, zoneID, rules); err != nil {
-			return res, wrapWAFError(err)
-		}
 		res.Created = len(desired)
+		if err := cfAPI.CreateCustomRulesEntrypoint(ctx, zoneID, rules); err != nil {
+			return wafWriteFailure(res, err)
+		}
 		return res, nil
 	}
 
@@ -203,7 +236,7 @@ func reconcileMintWAF(ctx context.Context, cfAPI WAFRulesetsAPI, zoneID, hostnam
 		return res, nil
 	}
 	if err := cfAPI.ReplaceCustomRulesEntrypoint(ctx, zoneID, ruleset, merged); err != nil {
-		return WAFResult{}, wrapWAFError(err)
+		return wafWriteFailure(res, err)
 	}
 	return res, nil
 }

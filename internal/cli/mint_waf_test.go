@@ -24,6 +24,7 @@ type fakeMintCFAPI struct {
 	attachCalls   int
 	getRulesetErr error
 	writeErr      error // fails the one ruleset write without changing the ruleset
+	commitErr     error // commits the one ruleset write, then fails it (a lost response)
 }
 
 func (f *fakeMintCFAPI) AttachCustomDomain(context.Context, string, string, string, string) error {
@@ -63,7 +64,7 @@ func (f *fakeMintCFAPI) CreateCustomRulesEntrypoint(_ context.Context, _ string,
 		return f.writeErr
 	}
 	f.ruleset = &cf.Ruleset{ID: "rs-1", Rules: rules}
-	return nil
+	return f.commitErr
 }
 
 func (f *fakeMintCFAPI) ReplaceCustomRulesEntrypoint(_ context.Context, _ string, rs *cf.Ruleset, rules []json.RawMessage) error {
@@ -73,7 +74,7 @@ func (f *fakeMintCFAPI) ReplaceCustomRulesEntrypoint(_ context.Context, _ string
 		return f.writeErr
 	}
 	f.ruleset = &cf.Ruleset{ID: rs.ID, Rules: rules}
-	return nil
+	return f.commitErr
 }
 
 // withMintWAFFakes installs a fake wrangler, zone resolver and
@@ -241,6 +242,22 @@ func TestMintDeployCmd_WAFWriteFailureStopsBeforeDeploy(t *testing.T) {
 	assert.Zero(t, api.attachCalls)
 	assert.Empty(t, wrangler.deployCalls, "the Worker is not deployed")
 	assert.Empty(t, wrangler.secretCalls)
+}
+
+// A write whose response is lost can still commit. The deploy fails
+// without printing definitive zero-change counts, because the rules may
+// have changed.
+func TestMintDeployCmd_WAFIndeterminateWriteReportsUnknownOutcome(t *testing.T) {
+	api := &fakeMintCFAPI{commitErr: errors.New("cf CLI command failed: connection reset")}
+	sourceDir, _ := withMintWAFFakes(t, api)
+
+	out, err := runMintDeployCapture(t, "--source-dir="+sourceDir, "--custom-domain=mint.fullsend.sh", "--waf")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "may have been applied")
+	assert.Contains(t, out, "outcome unknown, up to 2 created, 0 updated, 0 deleted may have been applied")
+	assert.NotContains(t, out, "0 created, 0 updated, 0 deleted, 0 unchanged")
+	assert.NotNil(t, api.ruleset, "the fake committed the write before failing")
+	assert.Zero(t, api.attachCalls)
 }
 
 // A failed WAF credential check stops the deploy before any zone lookup,

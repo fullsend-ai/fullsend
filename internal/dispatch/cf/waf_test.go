@@ -401,27 +401,92 @@ func TestReconcileMintWAF_ForbiddenNamesPermission(t *testing.T) {
 	}
 }
 
-// A failed write changes nothing: the one write is all or nothing, the
-// result counts no changes and no retry or second write is attempted.
-func TestReconcileMintWAF_WriteFailureChangesNothing(t *testing.T) {
+// A write Cloudflare rejected with an HTTP 4xx response changes nothing:
+// the one write is all or nothing, the result counts no changes and no
+// retry or second write is attempted.
+func TestReconcileMintWAF_RejectedWriteChangesNothing(t *testing.T) {
 	own := ownRules()
 	drifted := own[0]
 	drifted.Enabled = false
 	existing := rawsOf(t, unrelatedRule, drifted)
 	fake := &fakeCloudflareAPIClient{
 		ruleset:        &Ruleset{ID: "rs-9", Rules: existing},
-		replaceRuleErr: fmt.Errorf("boom"),
+		replaceRuleErr: &APIError{StatusCode: http.StatusBadRequest, Body: "bad rule"},
 	}
 	res, err := reconcileMintWAF(context.Background(), fake, "zone-1", testMintHost, WAFEnable)
 	require.Error(t, err)
 	assert.NotContains(t, err.Error(), "Zone WAF", "non-403 errors carry no permission hint")
+	assert.NotContains(t, err.Error(), "outcome is unknown")
 	assert.Equal(t, WAFResult{}, res)
 	assert.Equal(t, 1, fake.rulesetWrites())
 	assert.Equal(t, existing, fake.ruleset.Rules)
 }
 
+// A failure that is not a confirmed rejection does not prove the write
+// failed. The result keeps the planned counts and is flagged
+// indeterminate, so the caller cannot report them as zero changes.
+func TestReconcileMintWAF_UnconfirmedWriteFailureIsIndeterminate(t *testing.T) {
+	own := ownRules()
+	drifted := own[0]
+	drifted.Enabled = false
+	existing := rawsOf(t, unrelatedRule, drifted)
+	for name, writeErr := range map[string]error{
+		"subprocess": fmt.Errorf("cf CLI command failed: signal: killed"),
+		"5xx":        &APIError{StatusCode: http.StatusBadGateway},
+		"timeout":    &APIError{StatusCode: http.StatusRequestTimeout},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fake := &fakeCloudflareAPIClient{ruleset: &Ruleset{ID: "rs-9", Rules: existing}}
+			api := &commitThenFailWAFAPI{fakeCloudflareAPIClient: fake, err: writeErr}
+
+			res, err := reconcileMintWAF(context.Background(), api, "zone-1", testMintHost, WAFEnable)
+			require.ErrorIs(t, err, writeErr)
+			assert.Contains(t, err.Error(), "outcome is unknown")
+			assert.Equal(t, WAFResult{Created: 1, Updated: 1, Indeterminate: true}, res)
+			assert.NotEqual(t, existing, fake.ruleset.Rules, "the write was committed despite the error")
+		})
+	}
+}
+
+// The same holds when the zone has no entry point and the create fails
+// after committing.
+func TestReconcileMintWAF_UnconfirmedCreateFailureIsIndeterminate(t *testing.T) {
+	fake := &fakeCloudflareAPIClient{}
+	api := &commitThenFailWAFAPI{fakeCloudflareAPIClient: fake, err: fmt.Errorf("cf CLI command failed: signal: killed")}
+
+	res, err := reconcileMintWAF(context.Background(), api, "zone-1", testMintHost, WAFEnable)
+	require.Error(t, err)
+	assert.Equal(t, WAFResult{Created: 2, Indeterminate: true}, res)
+	require.NotNil(t, fake.ruleset)
+	assert.Len(t, fake.ruleset.Rules, 2)
+}
+
+// commitThenFailWAFAPI commits each write and then returns err, as a
+// lost response or a cancelled cf subprocess does after Cloudflare has
+// accepted the request.
+type commitThenFailWAFAPI struct {
+	*fakeCloudflareAPIClient
+	err error
+}
+
+func (c *commitThenFailWAFAPI) ReplaceCustomRulesEntrypoint(ctx context.Context, zoneID string, rs *Ruleset, rules []json.RawMessage) error {
+	if err := c.fakeCloudflareAPIClient.ReplaceCustomRulesEntrypoint(ctx, zoneID, rs, rules); err != nil {
+		return err
+	}
+	return c.err
+}
+
+func (c *commitThenFailWAFAPI) CreateCustomRulesEntrypoint(ctx context.Context, zoneID string, rules []json.RawMessage) error {
+	if err := c.fakeCloudflareAPIClient.CreateCustomRulesEntrypoint(ctx, zoneID, rules); err != nil {
+		return err
+	}
+	return c.err
+}
+
 // Exceeding the plan's rule quota fails the whole write and leaves the
-// ruleset as it was; no partial set of mint rules is applied.
+// ruleset as it was; no partial set of mint rules is applied. The fake
+// returns a plain error, which the reconcile cannot tell from an
+// unconfirmed failure, so the result is indeterminate.
 func TestReconcileMintWAF_QuotaFailureIsAtomic(t *testing.T) {
 	unrelated := make([]RulesetRule, 5)
 	for i := range unrelated {
@@ -434,7 +499,7 @@ func TestReconcileMintWAF_QuotaFailureIsAtomic(t *testing.T) {
 	res, err := reconcileMintWAF(context.Background(), fake, "zone-1", testMintHost, WAFEnable)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "quota")
-	assert.Equal(t, WAFResult{}, res)
+	assert.Equal(t, WAFResult{Created: 2, Indeterminate: true}, res)
 	assert.Equal(t, 1, fake.rulesetWrites())
 	assert.Equal(t, existing, fake.ruleset.Rules)
 }
