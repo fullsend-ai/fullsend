@@ -1580,6 +1580,12 @@ func (c *LiveClient) CreateOrUpdateFile(ctx context.Context, owner, repo, path, 
 
 		resp, err := c.put(ctx, apiPath, payload)
 		if err != nil {
+			if _, sentSHA := payload["sha"]; !sentSHA && isSHANotSupplied(err) {
+				err = c.resolveSHANotSupplied(ctx, apiPath, path, content, err)
+				if err == nil {
+					return nil
+				}
+			}
 			return fmt.Errorf("create or update file %s: %w", path, err)
 		}
 		resp.Body.Close()
@@ -1620,11 +1626,54 @@ func (c *LiveClient) CreateOrUpdateFileOnBranch(ctx context.Context, owner, repo
 
 		resp, err := c.put(ctx, apiPath, payload)
 		if err != nil {
+			if _, sentSHA := payload["sha"]; !sentSHA && isSHANotSupplied(err) {
+				err = c.resolveSHANotSupplied(ctx, apiPath+"?ref="+url.QueryEscape(branch), path, content, err)
+				if err == nil {
+					return nil
+				}
+			}
 			return fmt.Errorf("create or update file %s on branch %s: %w", path, branch, err)
 		}
 		resp.Body.Close()
 		return nil
 	})
+}
+
+// isSHANotSupplied reports whether a Contents API PUT sent without a
+// "sha" was rejected with GitHub's 422 `"sha" wasn't supplied`, which
+// means the file already exists.
+func isSHANotSupplied(err error) bool {
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusUnprocessableEntity {
+		return false
+	}
+	msg := lowerAPIErrorText(apiErr)
+	return strings.Contains(msg, `"sha"`) && strings.Contains(msg, "supplied")
+}
+
+// resolveSHANotSupplied handles a create-or-update PUT that GitHub
+// rejected because the file exists, although the GET just before the PUT
+// did not see it. The usual cause is an earlier write by the same call:
+// a PUT that was applied but answered 404 or 409 (so retryOnRepoRace ran
+// the closure again and its GET read a lagging replica), or a PUT that
+// do() resent after an ambiguous 5xx (#10818). The file is re-read at
+// readPath, retrying the same replica lag. If its blob already matches
+// content the write is done and nil is returned. Otherwise the returned
+// error says the file exists with different content; it is not
+// overwritten. The returned error wraps putErr, a 422, so retryOnRepoRace
+// does not replay the closure.
+func (c *LiveClient) resolveSHANotSupplied(ctx context.Context, readPath, path string, content []byte, putErr error) error {
+	var existing struct {
+		SHA string `json:"sha"`
+	}
+	if err := c.getRepoObjectWithRetry(ctx, "re-read "+path, "decode "+path, readPath, &existing); err != nil {
+		return fmt.Errorf("%w (file exists but re-reading it failed: %v)", putErr, err)
+	}
+	if existing.SHA == blobSHA(content) {
+		log.Printf("create or update %s: file already holds the requested content (an earlier attempt landed); treating as success", path)
+		return nil
+	}
+	return fmt.Errorf("%s already exists with different content (blob %s); not overwriting it: %w", path, existing.SHA, putErr)
 }
 
 // putFileWithRetry wraps a single PUT to the Contents API with retry on
@@ -1682,6 +1731,7 @@ func (c *LiveClient) retryOnRepoRaceIf(ctx context.Context, label string, transi
 			if err := checkRetryGuard(ctx, "retry", label); err != nil {
 				return err
 			}
+			log.Printf("retrying %s (attempt %d/%d): %v", label, i+2, attempts, lastErr)
 		}
 	}
 	return fmt.Errorf("%s: %w (after %d attempts)", label, lastErr, attempts)
