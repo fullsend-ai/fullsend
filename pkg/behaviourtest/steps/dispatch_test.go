@@ -537,6 +537,29 @@ func TestThenHarnessAgentDidNotRun_KeepsCountedDispatch(t *testing.T) {
 	require.ErrorContains(t, thenHarnessAgentDidNotRun(w, "agent"), "1 run(s) dispatched it")
 }
 
+// absenceCIDriver is a driver with the optional ci.HarnessAbsenceWaiter.
+type absenceCIDriver struct {
+	mockCIDriver
+	waitFn func(agent string, after time.Time) error
+}
+
+func (d *absenceCIDriver) WaitForHarnessAbsence(_ context.Context, _, _, agent string, after time.Time) error {
+	return d.waitFn(agent, after)
+}
+
+// The mock has no count or assertion, so a call to either would panic.
+func TestThenHarnessAgentDidNotRun_UsesHarnessAbsenceWaiter(t *testing.T) {
+	start := time.Now().Add(-defaultSettleDuration)
+	for _, want := range []error{nil, fmt.Errorf("the agent ran")} {
+		w := &world.World{ScenarioStart: start, CI: &absenceCIDriver{waitFn: func(agent string, after time.Time) error {
+			assert.Equal(t, "agent", agent)
+			assert.Equal(t, start, after)
+			return want
+		}}}
+		assert.Equal(t, want, thenHarnessAgentDidNotRun(w, "agent"))
+	}
+}
+
 func TestThenHarnessAgentDidNotRun_FailsWhenRunsDoNotSettle(t *testing.T) {
 	mock := &mockCIDriver{
 		countFn: func(context.Context, string, string, string, time.Time) (int, error) {
