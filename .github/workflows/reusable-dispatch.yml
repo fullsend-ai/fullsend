@@ -541,8 +541,10 @@ jobs:
             issue_comment)
               case "${COMMAND}" in
                 /fs-triage)
-                  if [[ "${COMMENT_USER_TYPE}" != "Bot" ]] && is_authorized triage; then
-                    STAGE="triage"
+                  if [[ "${ISSUE_IS_PR}" == "false" ]]; then
+                    if [[ "${COMMENT_USER_TYPE}" != "Bot" ]] && is_authorized triage; then
+                      STAGE="triage"
+                    fi
                   fi
                   ;;
                 /fs-code)
@@ -870,7 +872,11 @@ jobs:
           elif [[ "${EVENT_NAME}" == "issue_comment" ]]; then
             case "${COMMAND}" in
               /fs-retro) agent="retro" ;;
-              /fs-triage) agent="triage" ;;
+              /fs-triage)
+                if [[ "${ISSUE_IS_PR}" == "false" ]]; then
+                  agent="triage"
+                fi
+                ;;
               /fs-prioritize) agent="prioritize" ;;
               *)
                 if [[ "${ISSUE_IS_PR}" == "true" ]]; then

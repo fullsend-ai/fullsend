@@ -1448,7 +1448,7 @@ func TestDispatchPerStageAuthorization(t *testing.T) {
 				"triage arm must return explicitly (not rely on [[ ]] exit status)")
 
 			// Observation slash commands (triage min level)
-			assert.Regexp(t, `/fs-triage\)\s*\n\s+if \[\[ "\$\{COMMENT_USER_TYPE\}" != "Bot" \]\] && is_authorized triage;`, s)
+			assert.Regexp(t, `/fs-triage\)\s*\n\s+if \[\[ "\$\{ISSUE_IS_PR\}" == "false" \]\]; then\s*\n\s+if \[\[ "\$\{COMMENT_USER_TYPE\}" != "Bot" \]\] && is_authorized triage;`, s)
 			assert.Regexp(t, `is_authorized triage; then\s*\n\s+STAGE="review"`, s)
 
 			// Mutation slash commands stay at write+ (default is_authorized)
