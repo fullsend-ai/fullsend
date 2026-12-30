@@ -4147,6 +4147,7 @@ var inheritedScriptDenyKeys = map[string]bool{
 	jira.EmailEnvVar:        true,
 	jira.ClientIDEnvVar:     true,
 	jira.ClientSecretEnvVar: true,
+	envJiraOriginHMACKey:    true,
 	// The bot-role helper's address, credential and entity ID are
 	// runner-owned too (#9602): an inherited value (an outer run's helper,
 	// or a workflow-level env) must not answer lookups, or name the entity,
@@ -4170,6 +4171,7 @@ var optionalHarnessEnvKeys = map[string]bool{
 	jira.EmailEnvVar:        true,
 	jira.ClientIDEnvVar:     true,
 	jira.ClientSecretEnvVar: true,
+	envJiraOriginHMACKey:    true,
 }
 
 // isOptionalHarnessEnvKey reports whether a harness ${VAR} reference to key
@@ -4631,6 +4633,7 @@ var sandboxDeniedKeys = map[string]bool{
 	jira.EmailEnvVar:                    true,
 	jira.ClientIDEnvVar:                 true,
 	jira.ClientSecretEnvVar:             true,
+	envJiraOriginHMACKey:                true,
 	"JIRA_TOKEN":                        true,
 	"OTEL_EXPORTER_OTLP_HEADERS":        true,
 	"OTEL_EXPORTER_OTLP_TRACES_HEADERS": true,
@@ -4742,6 +4745,7 @@ var reservedSandboxKeys = map[string]bool{
 	"FULLSEND_ITERATION_DEADLINE": true,
 	"FULLSEND_PERSONAS_FILE":      true,
 	envJiraOrigin:                 true,
+	envJiraOriginHMACKey:          true,
 	"TRACEPARENT":                 true,
 	runnerPathVar:                 true,
 	// OPENAI_API_KEY is reserved through oidcDenyKeys (merged by init()).

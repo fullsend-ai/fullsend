@@ -149,6 +149,12 @@ inputs:
       it in env.runner; sandbox and provider expansion sites deny it.
     required: false
     default: ""
+  jira-origin-hmac-key:
+    description: >-
+      Dedicated key used to sign and verify Jira-origin records. It is available
+      to trusted host-side Fullsend code only and is never passed to the agent sandbox.
+    required: false
+    default: ""
 
 outputs:
   install-method:
@@ -796,6 +802,7 @@ runs:
         FULLSEND_JIRA_EMAIL_INPUT: ${{ inputs.jira-email }}
         FULLSEND_JIRA_CLIENT_ID: ${{ inputs.jira-client-id }}
         FULLSEND_JIRA_CLIENT_SECRET: ${{ inputs.jira-client-secret }}
+        FULLSEND_JIRA_ORIGIN_HMAC_KEY: ${{ inputs.jira-origin-hmac-key }}
         ARTIFACT_POLICY_FILE: ${{ steps.artifact-policy.outputs.path }}
         FULLSEND_CHECK_DEFAULT_BRANCH_KILL_SWITCH_INPUT: ${{ inputs.check-default-branch-kill-switch }}
       run: |

@@ -2570,8 +2570,9 @@ func TestSandboxDeniedKeys_JiraSecrets(t *testing.T) {
 	t.Setenv("FULLSEND_JIRA_EMAIL", "scoped-bot@example.com")
 	t.Setenv("FULLSEND_JIRA_CLIENT_ID", "process-jira-client-id")
 	t.Setenv("FULLSEND_JIRA_CLIENT_SECRET", "process-jira-client-secret")
+	t.Setenv(envJiraOriginHMACKey, "process-jira-origin-hmac-key")
 
-	for _, key := range []string{"FULLSEND_JIRA_TOKEN", "FULLSEND_JIRA_EMAIL", "FULLSEND_JIRA_CLIENT_ID", "FULLSEND_JIRA_CLIENT_SECRET"} {
+	for _, key := range []string{"FULLSEND_JIRA_TOKEN", "FULLSEND_JIRA_EMAIL", "FULLSEND_JIRA_CLIENT_ID", "FULLSEND_JIRA_CLIENT_SECRET", envJiraOriginHMACKey} {
 		value := os.Getenv(key)
 		assert.True(t, sandboxDeniedKeys[key], key)
 
@@ -2588,6 +2589,19 @@ func TestSandboxDeniedKeys_JiraSecrets(t *testing.T) {
 
 	t.Setenv("OTHER_VAR", "kept")
 	assert.Equal(t, "kept", expandSandboxEnvValue("${OTHER_VAR}", harnessEnvExpand))
+}
+
+func TestJiraOriginHMACKeyRunnerOnly(t *testing.T) {
+	const value = "runner-only-hmac-test-value"
+	t.Setenv(envJiraOriginHMACKey, value)
+	assert.True(t, isInheritedScriptDenyKey(envJiraOriginHMACKey))
+	assert.True(t, optionalHarnessEnvKeys[envJiraOriginHMACKey])
+	assert.True(t, reservedSandboxKeys[envJiraOriginHMACKey])
+	assert.False(t, harnessExpansionDenied(envJiraOriginHMACKey), "the explicit runner mapping must remain usable")
+	assert.NotContains(t, childScriptEnv(nil, ""), envJiraOriginHMACKey+"=", "an inherited key must not reach host scripts")
+	assert.Contains(t, childScriptEnv(map[string]string{envJiraOriginHMACKey: value}, ""), envJiraOriginHMACKey+"="+value,
+		"only the harness's explicit runner mapping may provide the signing key to trusted scripts")
+	assert.Equal(t, "", expandSandboxEnvValue("${"+envJiraOriginHMACKey+"}", harnessEnvExpand))
 }
 
 // TestSandboxDeniedKeys_VaultEligibleStandaloneSecrets verifies that the

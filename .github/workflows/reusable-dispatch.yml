@@ -124,6 +124,11 @@ on:
       FULLSEND_JIRA_CLIENT_SECRET:
         description: Atlassian service account OAuth 2.0 client secret.
         required: false
+      FULLSEND_JIRA_ORIGIN_HMAC_KEY:
+        description: >-
+          Dedicated HMAC key used to authenticate Jira-origin records on fix
+          runs. Configure the same value for the code signer and fix verifier.
+        required: false
       FULLSEND_GITHUB_RUNNER_SECRETS:
         description: >-
           JSON object of name to value for host-side scripts (pre_script,
@@ -2047,6 +2052,7 @@ jobs:
           jira-email: ${{ fromJSON(needs.route.outputs.event_payload)._normalized_event.source.system == 'jira' && secrets.FULLSEND_JIRA_EMAIL || '' }}
           jira-client-id: ${{ fromJSON(needs.route.outputs.event_payload)._normalized_event.source.system == 'jira' && secrets.FULLSEND_JIRA_CLIENT_ID || '' }}
           jira-client-secret: ${{ fromJSON(needs.route.outputs.event_payload)._normalized_event.source.system == 'jira' && secrets.FULLSEND_JIRA_CLIENT_SECRET || '' }}
+          jira-origin-hmac-key: ${{ fromJSON(needs.route.outputs.event_payload)._normalized_event.source.system == 'jira' && secrets.FULLSEND_JIRA_ORIGIN_HMAC_KEY || '' }}
           runner_secrets: ${{ secrets.FULLSEND_GITHUB_RUNNER_SECRETS }}
           fullsend-dir: .fullsend
           check-default-branch-kill-switch: 'true'
@@ -2607,6 +2613,7 @@ jobs:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           SOURCE_REPO: ${{ github.repository }}
           PR_NUMBER: ${{ steps.context.outputs.pr_number }}
+          FULLSEND_JIRA_ORIGIN_HMAC_KEY: ${{ secrets.FULLSEND_JIRA_ORIGIN_HMAC_KEY }}
         run: |
           set -euo pipefail
           status=unavailable
@@ -2709,6 +2716,7 @@ jobs:
           jira-email: ${{ steps.jira-origin.outputs.status == 'available' && secrets.FULLSEND_JIRA_EMAIL || '' }}
           jira-client-id: ${{ steps.jira-origin.outputs.status == 'available' && secrets.FULLSEND_JIRA_CLIENT_ID || '' }}
           jira-client-secret: ${{ steps.jira-origin.outputs.status == 'available' && secrets.FULLSEND_JIRA_CLIENT_SECRET || '' }}
+          jira-origin-hmac-key: ${{ secrets.FULLSEND_JIRA_ORIGIN_HMAC_KEY }}
           runner_secrets: ${{ secrets.FULLSEND_GITHUB_RUNNER_SECRETS }}
           fullsend-dir: .fullsend
           check-default-branch-kill-switch: 'true'

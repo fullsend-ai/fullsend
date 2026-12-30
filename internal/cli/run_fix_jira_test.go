@@ -3,6 +3,9 @@ package cli
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -24,7 +27,8 @@ import (
 	"github.com/fullsend-ai/fullsend/internal/ui"
 )
 
-const fixOriginMarker = `<!-- fullsend:work-item {"source":"jira","key":"PROJ-42","url":"https://example.atlassian.net/browse/PROJ-42"} -->`
+const fixOriginTestKey = "test-only-jira-origin-hmac-key-with-more-than-32-bytes"
+const fixOriginMarker = `<!-- fullsend:work-item {"source":"jira","key":"PROJ-42","url":"https://example.atlassian.net/browse/PROJ-42","signature":"placeholder"} -->`
 const fixOriginBody = "Description\n\n### Post-script verification\n" + fixOriginMarker + "\n\n- [x] Verified"
 
 func TestReadFixJiraOrigin(t *testing.T) {
@@ -125,12 +129,55 @@ func TestReadFixJiraOrigin(t *testing.T) {
 }
 
 func fixOriginClient(body string) *forge.FakeClient {
+	return fixOriginClientForPlatform(body, "github")
+}
+
+func fixOriginClientForPlatform(body, platform string) *forge.FakeClient {
+	if platform == "" {
+		platform = "github"
+	}
+	return fixOriginClientFor(body, platform, "org/repo")
+}
+
+func fixOriginClientFor(body, platform, repo string) *forge.FakeClient {
+	body = signedFixOriginBody(body, platform, repo)
 	return &forge.FakeClient{PullRequestInfos: map[string]forge.PullRequestInfo{
-		"org/repo/42": {Number: 42, HeadRepo: "org/repo", BaseRepo: "org/repo", Body: body},
+		repo + "/42": {Number: 42, HeadRepo: repo, BaseRepo: repo, Body: body},
 	}}
 }
 
+func signedFixOriginBody(body, platform, repo string) string {
+	start := workItemMarkerStart.FindStringIndex(body)
+	if start == nil {
+		return body
+	}
+	end := strings.Index(body[start[0]:], "-->")
+	if end < 0 {
+		return body
+	}
+	markerText := body[start[0] : start[0]+end+3]
+	match := workItemMarker.FindStringSubmatch(markerText)
+	if match == nil {
+		return body
+	}
+	var record map[string]string
+	if err := json.Unmarshal([]byte(match[1]), &record); err != nil {
+		return body
+	}
+	origin := fixJiraOrigin{Source: record["source"], Key: record["key"], URL: record["url"]}
+	mac := hmac.New(sha256.New, []byte(fixOriginTestKey))
+	_, _ = mac.Write(fixJiraOriginSignaturePayload(platform, repo, 42, origin))
+	record["signature"] = base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+	signed, err := json.Marshal(record)
+	if err != nil {
+		return body
+	}
+	marker := "<!-- fullsend:work-item " + string(signed) + " -->"
+	return strings.Replace(body, match[0], marker, 1)
+}
+
 func TestFetchFixJiraOrigin(t *testing.T) {
+	t.Setenv(envJiraOriginHMACKey, fixOriginTestKey)
 	for _, tc := range []struct {
 		name, repo, status string
 		number             int
@@ -177,9 +224,49 @@ func TestFetchFixJiraOrigin(t *testing.T) {
 	}
 }
 
+func TestFetchFixJiraOriginRequiresBoundSignature(t *testing.T) {
+	t.Setenv(envJiraOriginHMACKey, fixOriginTestKey)
+	valid := fixOriginClient(fixOriginBody)
+	info := valid.PullRequestInfos["org/repo/42"]
+	info.Body = strings.Replace(info.Body, `"url":"https://example.atlassian.net/browse/PROJ-42"`, `"url":"https://other.atlassian.net/browse/PROJ-42"`, 1)
+	valid.PullRequestInfos["org/repo/42"] = info
+	if got, want := fetchFixJiraOrigin(context.Background(), valid, "org/repo", 42, jiraTracking(testJiraSite, ""), nil).Status, "invalid_origin"; got != want {
+		t.Errorf("tampered origin status = %q, want %q", got, want)
+	}
+	for _, tc := range []struct {
+		name, platform, repo string
+		client               *forge.FakeClient
+	}{
+		{"wrong forge", "gitlab", "org/repo", fixOriginClient(fixOriginBody)},
+		{"wrong repository", "github", "other/repo", fixOriginClient(fixOriginBody)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := tc.client
+			if tc.repo == "other/repo" {
+				info := client.PullRequestInfos["org/repo/42"]
+				client.PullRequestInfos = map[string]forge.PullRequestInfo{"other/repo/42": info}
+				info.HeadRepo, info.BaseRepo = "other/repo", "other/repo"
+				client.PullRequestInfos["other/repo/42"] = info
+			}
+			got := fetchFixJiraOriginForPlatform(context.Background(), client, tc.platform, tc.repo, 42, jiraTracking(testJiraSite, ""), nil)
+			if got.Status != "invalid_origin" {
+				t.Errorf("origin status = %q, want invalid_origin", got.Status)
+			}
+		})
+	}
+	t.Run("missing key", func(t *testing.T) {
+		t.Setenv(envJiraOriginHMACKey, "")
+		got := fetchFixJiraOrigin(context.Background(), fixOriginClient(fixOriginBody), "org/repo", 42, jiraTracking(testJiraSite, ""), nil)
+		if got.Status != "invalid_origin" {
+			t.Errorf("origin status = %q, want invalid_origin", got.Status)
+		}
+	})
+}
+
 // The marker's context path is validated relative to the trusted
 // connection's base path, never on its own.
 func TestFetchFixJiraOriginContextPath(t *testing.T) {
+	t.Setenv(envJiraOriginHMACKey, fixOriginTestKey)
 	const site = "https://jira.example.com"
 	marker := func(path string) string {
 		return strings.ReplaceAll(fixOriginBody, "/browse/PROJ-42", path+"/browse/PROJ-42")
@@ -222,6 +309,7 @@ func TestFetchFixJiraOriginContextPath(t *testing.T) {
 }
 
 func TestFixJiraOriginConnectionCompatibility(t *testing.T) {
+	t.Setenv(envJiraOriginHMACKey, fixOriginTestKey)
 	for _, site := range []string{"https://nested.example.atlassian.net", "https://jira.example.com"} {
 		body := strings.ReplaceAll(fixOriginBody, testJiraSite, site)
 		body = strings.ReplaceAll(body, "PROJ-42", "OLD_PROJ-42")
@@ -245,6 +333,7 @@ func TestFixJiraOriginConnectionCompatibility(t *testing.T) {
 }
 
 func TestGateFixJiraProviderPrecedence(t *testing.T) {
+	t.Setenv(envJiraOriginHMACKey, fixOriginTestKey)
 	for _, localJira := range []bool{false, true} {
 		t.Run(fmt.Sprint(localJira), func(t *testing.T) {
 			dir := t.TempDir()
@@ -302,6 +391,7 @@ func TestGateFixJiraProviderPrecedence(t *testing.T) {
 }
 
 func TestGateFixJiraProvider(t *testing.T) {
+	t.Setenv(envJiraOriginHMACKey, fixOriginTestKey)
 	for _, tc := range []struct {
 		name, agent, platform, body, status string
 		offline, selected, clientError      bool
@@ -332,7 +422,7 @@ func TestGateFixJiraProvider(t *testing.T) {
 					if tc.clientError {
 						return nil, errors.New("no credential")
 					}
-					return fixOriginClient(tc.body), nil
+					return fixOriginClientForPlatform(tc.body, tc.platform), nil
 				}, nil)
 			if err != nil {
 				t.Fatalf("%v", err)
@@ -380,6 +470,7 @@ func TestGateFixJiraProvider(t *testing.T) {
 }
 
 func TestGateFixJiraProviderFailsClosed(t *testing.T) {
+	t.Setenv(envJiraOriginHMACKey, fixOriginTestKey)
 	for _, tc := range []struct {
 		name, agent, platform string
 		harness               harness.Harness
@@ -405,7 +496,10 @@ func TestGateFixJiraProviderFailsClosed(t *testing.T) {
 			lookups := 0
 			origin, _, err := gateFixJiraProvider(context.Background(), tc.agent, tc.platform, t.TempDir(), 0, false, &h, resolved,
 				jiraTracking(testJiraSite, ""), jiraEnv(map[string]string{"REPO_FULL_NAME": "org/repo", "PR_NUMBER": "42"}),
-				func() (forge.Client, error) { lookups++; return fixOriginClient(fixOriginBody), nil }, nil)
+				func() (forge.Client, error) {
+					lookups++
+					return fixOriginClientForPlatform(fixOriginBody, tc.platform), nil
+				}, nil)
 			if err != nil {
 				t.Fatalf("%v", err)
 			}
@@ -478,6 +572,7 @@ func TestValidFixRepo(t *testing.T) {
 }
 
 func TestGateFixJiraRejectsMalformedRepository(t *testing.T) {
+	t.Setenv(envJiraOriginHMACKey, fixOriginTestKey)
 	for _, tc := range []struct{ platform, repo, status string }{
 		{"github", "org/repo/extra", "unavailable"},
 		{"github", "org", "unavailable"},
@@ -485,11 +580,7 @@ func TestGateFixJiraRejectsMalformedRepository(t *testing.T) {
 	} {
 		t.Run(tc.platform+" "+tc.repo, func(t *testing.T) {
 			h := &harness.Harness{Providers: []string{"jira"}}
-			client := fixOriginClient(fixOriginBody)
-			client.PullRequestInfos[tc.repo+"/42"] = client.PullRequestInfos["org/repo/42"]
-			info := client.PullRequestInfos[tc.repo+"/42"]
-			info.HeadRepo, info.BaseRepo = tc.repo, tc.repo
-			client.PullRequestInfos[tc.repo+"/42"] = info
+			client := fixOriginClientFor(fixOriginBody, tc.platform, tc.repo)
 			lookups := 0
 			origin, _, err := gateFixJiraProvider(context.Background(), "fix", tc.platform, t.TempDir(), 42, false, h, &resolve.ResolveResult{},
 				jiraTracking(testJiraSite, ""), jiraEnv(map[string]string{"REPO_FULL_NAME": tc.repo}),
@@ -517,6 +608,7 @@ func TestGateFixJiraRejectsMalformedRepository(t *testing.T) {
 }
 
 func TestGateFixJiraLocalProvider(t *testing.T) {
+	t.Setenv(envJiraOriginHMACKey, fixOriginTestKey)
 	for _, tc := range []struct {
 		body, status string
 		providers    []string
@@ -554,6 +646,7 @@ func TestGateFixJiraLocalProvider(t *testing.T) {
 }
 
 func TestGateFixJiraTargetNumber(t *testing.T) {
+	t.Setenv(envJiraOriginHMACKey, fixOriginTestKey)
 	for _, tc := range []struct {
 		name, platform string
 		number         int
@@ -566,7 +659,7 @@ func TestGateFixJiraTargetNumber(t *testing.T) {
 			tc.env["REPO_FULL_NAME"] = "org/repo"
 			h := &harness.Harness{Providers: []string{"jira"}}
 			origin, _, err := gateFixJiraProvider(context.Background(), "fix", tc.platform, t.TempDir(), tc.number, false, h, &resolve.ResolveResult{},
-				jiraTracking(testJiraSite, ""), jiraEnv(tc.env), func() (forge.Client, error) { return fixOriginClient(fixOriginBody), nil }, nil)
+				jiraTracking(testJiraSite, ""), jiraEnv(tc.env), func() (forge.Client, error) { return fixOriginClientForPlatform(fixOriginBody, tc.platform), nil }, nil)
 			if err != nil {
 				t.Fatalf("%v", err)
 			}
@@ -578,6 +671,7 @@ func TestGateFixJiraTargetNumber(t *testing.T) {
 }
 
 func TestResolveFixJiraOriginCommand(t *testing.T) {
+	t.Setenv(envJiraOriginHMACKey, fixOriginTestKey)
 	for _, platform := range []string{"github", "gitlab"} {
 		for _, configText := range []string{
 			"tracker:\n  jira:\n    base_url: https://example.atlassian.net\n    project: PROJ\n",
@@ -601,7 +695,7 @@ func TestResolveFixJiraOriginCommand(t *testing.T) {
 					if n := len(baseURL); n != 0 {
 						t.Errorf("len(baseURL) = %d, want 0", n)
 					}
-					return fixOriginClient(fixOriginBody), nil
+					return fixOriginClientForPlatform(fixOriginBody, platform), nil
 				})
 				cmd.SetOut(&out)
 				cmd.SetArgs([]string{"--repo", "org/repo", "--pr", "42", "--forge", platform, "--fullsend-dir", dir})
@@ -662,6 +756,7 @@ func TestResolveFixJiraOriginCommandUnavailable(t *testing.T) {
 }
 
 func TestFixJiraOriginEnvironment(t *testing.T) {
+	t.Setenv(envJiraOriginHMACKey, fixOriginTestKey)
 	origin := readFixJiraOrigin(fixOriginBody)
 	// Source the export in a fresh shell and compare its decoded fields.
 	checkFixJiraStagedOrigin(t, "printf '%s\\n' "+shellQuote(origin.envLine())+" > "+shellQuote(sandbox.SandboxWorkspace+"/.env"), "available")
@@ -691,6 +786,7 @@ func TestFixJiraOriginEnvironment(t *testing.T) {
 }
 
 func TestRunAgentFixJiraProviderGate(t *testing.T) {
+	t.Setenv(envJiraOriginHMACKey, fixOriginTestKey)
 	if testing.Short() {
 		t.Skip("executes sandbox startup fixtures")
 	}
@@ -702,6 +798,7 @@ func TestRunAgentFixJiraProviderGate(t *testing.T) {
 			body := tc.body
 			t.Run(platform+"/"+tc.status+"/"+tc.failure, func(t *testing.T) {
 				clearFixJiraEnvironment(t)
+				t.Setenv(envJiraOriginHMACKey, fixOriginTestKey)
 				t.Setenv("GITHUB_ACTIONS", "false")
 				t.Setenv("GITLAB_TOKEN", "stale-token")
 				t.Setenv(forge.SecretGitLabCoderToken, "selected-coder-token")
@@ -748,7 +845,7 @@ func TestRunAgentFixJiraProviderGate(t *testing.T) {
 									t.Errorf("Getenv = %v, want %v", got, want)
 								}
 							}
-							return fixOriginClient(body), nil
+							return fixOriginClientForPlatform(body, platform), nil
 						},
 						discover: func(context.Context, jira.ScopedConfig) (string, error) {
 							if tc.failure == "discovery" {
@@ -852,6 +949,7 @@ func TestRunAgentFixJiraProviderGate(t *testing.T) {
 // Invalid artifact settings must not stop startup: the runner records content
 // "none" and the real Jira-access decision, and the agent still starts.
 func TestRunAgentInvalidArtifactSettingsContinue(t *testing.T) {
+	t.Setenv(envJiraOriginHMACKey, fixOriginTestKey)
 	if testing.Short() {
 		t.Skip("executes sandbox startup fixtures")
 	}
@@ -861,6 +959,7 @@ func TestRunAgentInvalidArtifactSettingsContinue(t *testing.T) {
 	}{{"ordinary fix", "fix", "No Jira origin", false}, {"jira-enabled", "fix", fixOriginBody, true}, {"non-fix agent", "code", "No Jira origin", false}} {
 		t.Run(tc.name, func(t *testing.T) {
 			clearFixJiraEnvironment(t)
+			t.Setenv(envJiraOriginHMACKey, fixOriginTestKey)
 			t.Setenv("GITHUB_ACTIONS", "false")
 			t.Setenv("GITHUB_EVENT_PATH", "")
 			t.Setenv("REPO_FULL_NAME", "org/repo")
@@ -935,7 +1034,7 @@ func TestRunAgentInvalidArtifactSettingsContinue(t *testing.T) {
 // Clear both credential modes and legacy metadata before applying each fixture.
 func clearFixJiraEnvironment(t *testing.T) {
 	t.Helper()
-	for _, key := range []string{"FULLSEND_JIRA_TOKEN", "FULLSEND_JIRA_EMAIL", "FULLSEND_JIRA_CLIENT_ID", "FULLSEND_JIRA_CLIENT_SECRET", "JIRA_TOKEN", "JIRA_USER_EMAIL", "JIRA_BASE_URL", "JIRA_API_URL", envJiraOrigin} {
+	for _, key := range []string{"FULLSEND_JIRA_TOKEN", "FULLSEND_JIRA_EMAIL", "FULLSEND_JIRA_CLIENT_ID", "FULLSEND_JIRA_CLIENT_SECRET", envJiraOriginHMACKey, "JIRA_TOKEN", "JIRA_USER_EMAIL", "JIRA_BASE_URL", "JIRA_API_URL", envJiraOrigin} {
 		t.Setenv(key, "")
 		if err := os.Unsetenv(key); err != nil {
 			t.Fatal(err)
@@ -944,6 +1043,7 @@ func clearFixJiraEnvironment(t *testing.T) {
 }
 
 func TestDerivedFixWithOverriddenPromptRemainsGated(t *testing.T) {
+	t.Setenv(envJiraOriginHMACKey, fixOriginTestKey)
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "base.yaml"), []byte("agent: agents/fix.md\nrole: coder\nproviders: [jira]\n"), 0600); err != nil {
 		t.Fatalf("WriteFile: %v", err)
@@ -976,6 +1076,7 @@ func TestDerivedFixWithOverriddenPromptRemainsGated(t *testing.T) {
 
 // Endpoint validation must run before the parsed URLs are dereferenced.
 func TestFetchFixJiraOriginMalformedConnectionFailsClosed(t *testing.T) {
+	t.Setenv(envJiraOriginHMACKey, fixOriginTestKey)
 	for _, base := range []string{"", "://", "jira.example.com", "https://[broken", "https://example.atlassian.net:%zz"} {
 		got := fetchFixJiraOrigin(context.Background(), fixOriginClient(fixOriginBody), "org/repo", 42, explicitJiraConn(base, ""), nil)
 		if got, want := got.Status, "unavailable"; got != want {
@@ -985,6 +1086,7 @@ func TestFetchFixJiraOriginMalformedConnectionFailsClosed(t *testing.T) {
 }
 
 func TestFetchFixJiraOriginPorts(t *testing.T) {
+	t.Setenv(envJiraOriginHMACKey, fixOriginTestKey)
 	for _, tc := range []struct{ name, base, marker, status string }{
 		{"default implicit", "https://jira.example.com", "https://jira.example.com", "available"},
 		{"default explicit marker", "https://jira.example.com", "https://jira.example.com:443", "available"},
@@ -1132,7 +1234,7 @@ func TestFixJiraOriginReservedOverrideFailsBeforeScript(t *testing.T) {
 }
 
 func TestClearFixJiraEnvironmentRestoresCallerValues(t *testing.T) {
-	for _, key := range []string{envJiraOrigin, "FULLSEND_JIRA_TOKEN", "FULLSEND_JIRA_CLIENT_ID", "FULLSEND_JIRA_CLIENT_SECRET"} {
+	for _, key := range []string{envJiraOrigin, envJiraOriginHMACKey, "FULLSEND_JIRA_TOKEN", "FULLSEND_JIRA_CLIENT_ID", "FULLSEND_JIRA_CLIENT_SECRET"} {
 		t.Setenv(key, "caller-value")
 		t.Run(key, func(t *testing.T) {
 			clearFixJiraEnvironment(t)

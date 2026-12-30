@@ -69,7 +69,7 @@ func newResolveFixJiraOriginCmd(factories ...func(string, string, string) (forge
 					if err != nil {
 						warnFixJiraFailure(printer, "client initialization", err)
 					} else {
-						origin = fetchFixJiraOrigin(cmd.Context(), client, repo, number, conn, printer)
+						origin = fetchFixJiraOriginForPlatform(cmd.Context(), client, platform, repo, number, conn, printer)
 					}
 				}
 			}

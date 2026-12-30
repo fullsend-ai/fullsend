@@ -16,6 +16,7 @@ import (
 )
 
 func TestURLBaseDerivedFixWithOverriddenPromptRemainsGated(t *testing.T) {
+	t.Setenv(envJiraOriginHMACKey, fixOriginTestKey)
 	baseContent := []byte("agent: agents/fix.md\nrole: coder\nproviders: [jira]\n")
 	dir := t.TempDir()
 	const baseHost = "https://agents.example.test"

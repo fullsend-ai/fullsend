@@ -669,9 +669,12 @@ Fullsend recognizes by its effective or inherited agent definition
 harness role is not used: code runs share the `coder` role and keep their
 existing Jira-source behavior, as do triage runs.
 Fullsend reads the record through the forge client before provider
-creation, checks that the change is same-repository and the Jira site
-matches the configured connection, and removes the Jira provider when the
-origin is absent, invalid, ambiguous, or unavailable. On a forge that has no
+creation, verifies its HMAC against the exact forge, repository and PR/MR
+number, checks that the change is same-repository and the Jira site matches
+the configured connection, and removes the Jira provider when the origin is
+absent, unsigned, invalid, ambiguous, or unavailable. A description marker
+without a valid signature is only an untrusted hint and cannot authorize Jira
+access. On a forge that has no
 origin lookup (for example Forgejo) the lookup never runs and the Jira
 provider is always removed. Composition retains base-agent definitions even when a derived harness
 replaces the prompt file. Unrelated custom agents keep their existing policy. The fix run's source and
@@ -703,9 +706,11 @@ forge. This command needs the forge read credential, not a Jira credential.
 enable Jira access. Argument errors exit non-zero. The runtime rechecks the
 live description, so the workflow result is not an authorization override.
 
-The marker is the single `fullsend:work-item` HTML comment under the last
+The marker is the single signed `fullsend:work-item` HTML comment under the last
 exposed `### Post-script verification` heading, as written by the code
-agent. Its `url` ends in `/browse/<key>`; for a Jira site with a context path,
+agent's runner-side post-script. Its JSON contains `source`, `key`, `url`, and
+`signature`. The signature binds the forge, repository, PR/MR number, source,
+key and URL. The `url` ends in `/browse/<key>`; for a Jira site with a context path,
 such as `https://jira.example.com/jira`, the path must be exactly the
 configured base path followed by `/browse/<key>`. HTTPS URLs may include an
 explicit port. An omitted port and `:443` identify the same site; other ports
@@ -725,6 +730,17 @@ Jira is not enabled. The variable contains identity metadata only; no Jira
 description, comments, or real credentials are staged into it. The companion
 fix-agent harness and procedure must consume this variable; the platform
 change alone does not make older agents read Jira requirements.
+
+Configure `FULLSEND_JIRA_ORIGIN_HMAC_KEY` as a secret for both GitHub Actions
+and GitLab CI/CD. Use a random value with at least 32 bytes of entropy, and
+keep the same value for the code-run signer and fix-run verifier. The managed
+GitHub workflow passes it only to the code and fix actions; the GitLab runner
+uses the protected CI/CD variable. Missing or mismatched keys disable Jira
+access for fix runs. Rotate the key by coordinating the signer and verifier;
+existing signatures stop validating after rotation.
+Previously created Jira-origin PRs with unsigned markers remain ineligible
+until a Jira-sourced code run with the updated post-script replaces the marker
+with a signed record.
 
 Use a Fullsend CLI containing `resolve-fix-jira-origin` when deploying the
 updated workflows and companion fix harness. An explicitly enabled provider

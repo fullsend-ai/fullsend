@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/url"
+	"os"
 	"path"
 	"regexp"
 	"slices"
@@ -31,10 +32,11 @@ import (
 const envJiraOrigin = "FULLSEND_JIRA_ORIGIN"
 
 type fixJiraOrigin struct {
-	Status string `json:"status"`
-	Source string `json:"source,omitempty"`
-	Key    string `json:"key,omitempty"`
-	URL    string `json:"url,omitempty"`
+	Status    string `json:"status"`
+	Source    string `json:"source,omitempty"`
+	Key       string `json:"key,omitempty"`
+	URL       string `json:"url,omitempty"`
+	Signature string `json:"-"`
 }
 
 // fixJiraDependencies belongs to this invocation; tests do not replace
@@ -134,8 +136,8 @@ func readFixJiraOrigin(body string) fixJiraOrigin {
 		return invalid
 	}
 	var record map[string]string
-	if err := json.Unmarshal([]byte(match[1]), &record); err != nil || len(record) != 3 ||
-		record["source"] != "jira" || !jiraWorkItemKeyPattern.MatchString(record["key"]) {
+	if err := json.Unmarshal([]byte(match[1]), &record); err != nil || len(record) != 4 ||
+		record["source"] != "jira" || !jiraWorkItemKeyPattern.MatchString(record["key"]) || record["signature"] == "" {
 		return invalid
 	}
 	// Syntax only: the issue must live at <context path>/browse/<key>. The
@@ -148,7 +150,7 @@ func readFixJiraOrigin(body string) fixJiraOrigin {
 		!strings.HasSuffix(u.Path, "/browse/"+record["key"]) {
 		return invalid
 	}
-	return fixJiraOrigin{Status: "available", Source: "jira", Key: record["key"], URL: record["url"]}
+	return fixJiraOrigin{Status: "available", Source: "jira", Key: record["key"], URL: record["url"], Signature: record["signature"]}
 }
 
 // validFixJiraPort rejects empty explicit ports and ports outside the TCP range.
@@ -172,6 +174,10 @@ func fixJiraPort(u *url.URL) string {
 }
 
 func fetchFixJiraOrigin(ctx context.Context, client forge.Client, repo string, number int, conn jiraConn, printer *ui.Printer) fixJiraOrigin {
+	return fetchFixJiraOriginForPlatform(ctx, client, repos.ForgeGitHub, repo, number, conn, printer)
+}
+
+func fetchFixJiraOriginForPlatform(ctx context.Context, client forge.Client, platform, repo string, number int, conn jiraConn, printer *ui.Printer) fixJiraOrigin {
 	unavailable := fixJiraOrigin{Status: "unavailable"}
 	parts := strings.SplitN(repo, "/", 2)
 	if client == nil || len(parts) != 2 || parts[0] == "" || parts[1] == "" || number <= 0 {
@@ -196,6 +202,9 @@ func fetchFixJiraOrigin(ctx context.Context, client forge.Client, repo string, n
 	origin := readFixJiraOrigin(pr.Body)
 	if origin.Status != "available" {
 		return origin
+	}
+	if !validFixJiraOriginSignature(origin.Signature, os.Getenv(envJiraOriginHMACKey), platform, repo, number, origin) {
+		return fixJiraOrigin{Status: "invalid_origin"}
 	}
 	configured, err := conn.get()
 	if err != nil {
@@ -316,7 +325,7 @@ func gateFixJiraProvider(ctx context.Context, agent, platform, providersDir stri
 				if number <= 0 && platform == repos.ForgeGitLab {
 					number, _ = strconv.Atoi(getenv("MR_NUMBER"))
 				}
-				origin = fetchFixJiraOrigin(ctx, client, repo, number, conn, printer)
+				origin = fetchFixJiraOriginForPlatform(ctx, client, platform, repo, number, conn, printer)
 			}
 		}
 	}
