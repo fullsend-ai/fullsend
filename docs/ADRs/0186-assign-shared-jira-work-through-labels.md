@@ -114,10 +114,12 @@ the setting, nothing changes.
    supports them; otherwise it asks a person. Repository content is untrusted
    input. It reads with operator-supplied read-only tokens, and names a
    candidate it cannot read.
-7. **Private repositories stay private.** If any candidate is private, only
-   private repositories may lead. Otherwise a public repository may lead,
-   because no private name is at stake; a private repository that registers
-   later cannot join a step that has already started.
+7. **Private repositories stay private.** Any candidate may lead triage,
+   which needs only the issue. If any candidate is private, only private
+   repositories may lead `repo-finder`, because it reads every candidate's
+   code. Otherwise a public repository may lead it, because no private name is
+   at stake; a private repository that registers later cannot join a step that
+   has already started.
    The poller drops the coordination labels from every dispatched event and,
    for a public repository, removes private repository names from comments and
    other agent context. `repo-finder` names only public repositories in its
@@ -152,9 +154,11 @@ covered, because fullsend does not read Jira for it.
 - Delivery is at least once. A failed checkpoint write can start a second code
   run in the same target, so code runs must stay safe to repeat, as ADR 0063
   already expects.
-- A project needs a private candidate that keeps polling if any candidate is
-  private. When none takes the lead, the step waits for a person with
-  `needs-human`, rather than falling back to a public repository.
+- Triage never waits for a particular kind of repository. If any candidate is
+  private, `repo-finder` needs a private candidate that keeps polling. When
+  none takes the lead, `repo-finder` waits for a person with `needs-human`,
+  rather than falling back to a public repository, and the person can set
+  `force-target:` instead.
 - Repositories that poll less often than every 10 minutes, such as on GitLab.com
   Free, can miss the initial 15-minute registration wait and are supported only
   with a longer wait.
