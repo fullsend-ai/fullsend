@@ -167,8 +167,9 @@ func RunGitHubSetupWithOpts(
 //     Observed: on create blob for the vendored binary. The client's
 //     time limit includes sending the body, so an upload grown too
 //     large ends the same way; one that always times out fails the
-//     infrastructure retry too. Other timeouts, such as a TLS handshake
-//     or dial timeout, stay scenario.
+//     infrastructure retry too, and the job summary then says that a
+//     repeated failure can be a regression. Other timeouts, such as a
+//     TLS handshake or dial timeout, stay scenario.
 //   - "setup: github stream reset" — GitHub reset the HTTP/2 stream with
 //     CANCEL while the client read a response, rendered by the Go HTTP/2
 //     transport as "stream error: stream ID N; CANCEL; received from

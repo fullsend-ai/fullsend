@@ -219,6 +219,16 @@ func TestInfraClassSetupGitHubTransient(t *testing.T) {
 			wantClass:  behaviourfail.Infrastructure,
 			wantReason: "setup: github timeout",
 		},
+		"graphql server error on create commit on branch": {
+			cliOutput:  "Error: committing scaffold files: create commit on branch: github graphql: : Something went wrong while executing your query on 2026-12-28T23:38:51Z. Please include `5808:2EB929` when reporting this issue.",
+			wantClass:  behaviourfail.Infrastructure,
+			wantReason: "setup: github graphql server error",
+		},
+		"404 on create variable of a fresh repo": {
+			cliOutput:  "Error: setting repo variable FULLSEND_GCP_REGION: create variable FULLSEND_GCP_REGION: github api: 404 Not Found",
+			wantClass:  behaviourfail.Infrastructure,
+			wantReason: "setup: github not found on fresh repo",
+		},
 		"404 on create commit of a fresh repo": {
 			cliOutput:  "Error: committing scaffold files: create commit: github api: 404 Not Found",
 			wantClass:  behaviourfail.Infrastructure,

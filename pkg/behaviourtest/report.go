@@ -170,7 +170,8 @@ func bootstrapFailureMessage(suite string, class behaviourfail.Class, err error,
 //     configured.
 //   - a short markdown section appended to $GITHUB_STEP_SUMMARY, when
 //     set. The section carries ONLY the class label, the per-class
-//     counts and the suite name — never failure messages or scenario
+//     counts, the suite name and a fixed note when the infra retry
+//     failed as infrastructure too — never failure messages or scenario
 //     names, which are forge- and error-supplied text and a
 //     markdown-injection surface. The report artifact carries the
 //     detail; the summary carries the label.
@@ -255,16 +256,22 @@ func runClass(rec *behaviourfail.Recorder, runErr error, status int) behaviourfa
 
 // appendStepSummary appends the run's markdown section to GitHub's
 // step-summary file. Design D5's boundary: the section carries ONLY the
-// class label, the per-class counts and the suite name — never failure
-// messages or scenario names, which come from external error text and
-// are a markdown-injection surface. The write is best-effort: a failure
-// is logged through logf and never fails the run.
+// class label, the per-class counts, the suite name and the fixed note
+// below — never failure messages or scenario names, which come from
+// external error text and are a markdown-injection surface. The write is
+// best-effort: a failure is logged through logf and never fails the run.
 func appendStepSummary(path, suite string, report behaviourfail.Report, logf func(string, ...any)) {
 	var b strings.Builder
 	fmt.Fprintf(&b, "## %s suite result\n\n", sanitizeSummaryText(suite))
 	fmt.Fprintf(&b, "- Failure class: %s\n", sanitizeSummaryText(string(report.Class)))
 	fmt.Fprintf(&b, "- Infrastructure failures: %d\n", report.InfrastructureFailures)
-	fmt.Fprintf(&b, "- Scenario failures: %d\n\n", report.ScenarioFailures)
+	fmt.Fprintf(&b, "- Scenario failures: %d\n", report.ScenarioFailures)
+	// A regression that looks like a GitHub fault, such as an upload grown
+	// too large for the client's time limit, fails both attempts this way.
+	if report.Class == behaviourfail.Infrastructure && os.Getenv(retryselect.EnvVar) != "" {
+		b.WriteString("- This was the retry, and it failed as infrastructure too. Compare both attempts: a failure that repeats can be a regression.\n")
+	}
+	b.WriteString("\n")
 
 	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
 	if err != nil {
