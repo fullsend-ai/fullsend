@@ -188,6 +188,79 @@ func TestPrepareGitHubBootstrapMatchesManagedApply(t *testing.T) {
 	}
 }
 
+// Managed Apply rejects a manifest whose github.url names a different
+// server than the one it runs on, so bootstrap checks it up front.
+func TestPrepareGitHubBootstrapChecksGitHubServer(t *testing.T) {
+	const enterprise = "https://ghe.example.com"
+	manifestFor := func(t *testing.T, githubURL string) string {
+		t.Helper()
+		body := "version: 1\ndefaults:\n  inference:\n    auth: vertex-wif\ngithub:\n"
+		if githubURL != "" {
+			body += "  url: " + githubURL + "\n"
+		}
+		body += "  fullsend_ref: " + bootstrapCommit + "\n  repos:\n    - name: acme/api\n"
+		return writeBootstrapManifest(t, body)
+	}
+	prepare := func(t *testing.T, githubURL, server string) error {
+		t.Helper()
+		_, err := PrepareGitHubBootstrap(context.Background(), completeBootstrapClient(),
+			GitHubBootstrapInput{ManifestPath: manifestFor(t, githubURL), ServerURL: server})
+		return err
+	}
+
+	accepted := []struct{ name, githubURL, server string }{
+		{"default server", "", ""},
+		{"explicit github.com", "https://github.com", ""},
+		{"github.com with slash", "https://github.com/", "https://github.com"},
+		{"matching Enterprise server", enterprise, enterprise},
+		{"Enterprise host case", "https://GHE.example.com", enterprise},
+		{"Enterprise port", "https://ghe.example.com:8443", "https://ghe.example.com:8443"},
+	}
+	for _, tt := range accepted {
+		t.Run(tt.name, func(t *testing.T) {
+			require.NoError(t, prepare(t, tt.githubURL, tt.server))
+		})
+	}
+
+	rejected := []struct{ name, githubURL, server string }{
+		{"Enterprise manifest on github.com", enterprise, ""},
+		{"github.com manifest on Enterprise", "", enterprise},
+		{"different host", "https://ghe.other.example.com", enterprise},
+		{"different port", "https://ghe.example.com:8443", enterprise},
+		{"port missing from manifest", enterprise, "https://ghe.example.com:8443"},
+	}
+	for _, tt := range rejected {
+		t.Run(tt.name, func(t *testing.T) {
+			err := prepare(t, tt.githubURL, tt.server)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "does not match the GitHub server")
+		})
+	}
+
+	for _, server := range []string{"http://ghe.example.com", "ghe.example.com", "https://ghe.example.com/path", "https://user@ghe.example.com"} {
+		t.Run("invalid server "+server, func(t *testing.T) {
+			err := prepare(t, "", server)
+			require.Error(t, err)
+		})
+	}
+
+	t.Run("generated manifest declares the Enterprise server", func(t *testing.T) {
+		boot, err := PrepareGitHubBootstrap(context.Background(), completeBootstrapClient(),
+			vertexWith(func(in *GitHubBootstrapInput) { in.ServerURL = enterprise + "/" }))
+		require.NoError(t, err)
+		var m Manifest
+		require.NoError(t, parseManifestBytes(boot.Manifest.Content, &m))
+		require.NoError(t, m.Validate())
+		assert.Equal(t, enterprise, m.GitHub.URL)
+	})
+
+	t.Run("generated manifest leaves github.com implicit", func(t *testing.T) {
+		boot, err := PrepareGitHubBootstrap(context.Background(), completeBootstrapClient(), vertexBootstrapInput())
+		require.NoError(t, err)
+		assert.NotContains(t, string(boot.Manifest.Content), "url:")
+	})
+}
+
 func TestPrepareGitHubBootstrapRejectsInputs(t *testing.T) {
 	manifest := func(body string) string { return writeBootstrapManifest(t, body) }
 	valid := "version: 1\ndefaults:\n  inference:\n    auth: vertex-wif\ngithub:\n  fullsend_ref: " + bootstrapCommit + "\n  repos:\n    - name: acme/api\n"
