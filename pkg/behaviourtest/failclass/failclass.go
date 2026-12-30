@@ -44,7 +44,11 @@ import (
 //     preview-mint deploy that still hit a transient Cloudflare API
 //     error after its retries (#10309), a Cloudflare HTML 5xx error page
 //     from a preview mint on *.workers.dev seen by the mint status or
-//     mint probe steps (steps.markPreviewMintHTML5xx, #10471), and a
+//     mint probe steps (steps.markPreviewMintHTML5xx, #10471), an
+//     issue or pull request the scenario just created that GitHub
+//     still did not show after the SCM driver's bounded wait (label
+//     422 "Could not resolve to a node" or head-SHA 404,
+//     drivers/scm/github waitItemVisible, #10817), and a
 //     step-time lease guard refusing to mutate because the scenario's
 //     leased slot was taken
 //     over (steps.verifyLease: the guard fails closed before any

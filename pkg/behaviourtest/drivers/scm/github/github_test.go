@@ -3,12 +3,17 @@ package github
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net/http"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/fullsend-ai/fullsend/internal/behaviourfail"
 	"github.com/fullsend-ai/fullsend/internal/forge"
+	gh "github.com/fullsend-ai/fullsend/internal/forge/github"
+	"github.com/fullsend-ai/fullsend/pkg/behaviourtest/failclass"
 )
 
 func TestCreateFork(t *testing.T) {
@@ -744,6 +749,139 @@ func TestEnsureRepoPublic_ContextCancelledWhileWaiting(t *testing.T) {
 	err := New(c).EnsureRepoPublic(ctx, "org", "host")
 	require.ErrorIs(t, err, context.Canceled)
 	assert.Equal(t, 1, c.calls)
+}
+
+// laggingItemClient fails the first fails AddIssueLabels or
+// GetPullRequestHeadSHA calls with err, then delegates: GitHub's
+// visibility delay for a just-created pull request (#10817).
+type laggingItemClient struct {
+	forge.Client
+	fails      int
+	err        error
+	labelCalls int
+	shaCalls   int
+}
+
+func (c *laggingItemClient) AddIssueLabels(ctx context.Context, owner, repo string, number int, labels ...string) error {
+	c.labelCalls++
+	if c.labelCalls <= c.fails {
+		return c.err
+	}
+	return c.Client.AddIssueLabels(ctx, owner, repo, number, labels...)
+}
+
+func (c *laggingItemClient) GetPullRequestHeadSHA(ctx context.Context, owner, repo string, number int) (string, error) {
+	c.shaCalls++
+	if c.shaCalls <= c.fails {
+		return "", c.err
+	}
+	return c.Client.GetPullRequestHeadSHA(ctx, owner, repo, number)
+}
+
+func noItemVisibleDelay(t *testing.T) {
+	t.Helper()
+	orig := itemVisibleDelay
+	itemVisibleDelay = 0
+	t.Cleanup(func() { itemVisibleDelay = orig })
+}
+
+// nodeNotResolvedErr is the 422 the labels endpoint returns for a pull
+// request GitHub does not show yet, wrapped as the live client wraps it.
+func nodeNotResolvedErr() error {
+	return fmt.Errorf("add issue labels: %w", &gh.APIError{
+		StatusCode: http.StatusUnprocessableEntity,
+		Message:    "Validation Failed",
+		Errors: []gh.APIErrorDetail{{
+			Message: "Could not resolve to a node with the global id of 'PR_kwDOTest'",
+		}},
+	})
+}
+
+func TestAddIssueLabels_RetriesNodeNotResolved(t *testing.T) {
+	noItemVisibleDelay(t)
+	fc := forge.NewFakeClient()
+	issue, err := fc.CreateIssue(context.Background(), "org", "repo", "test", "body")
+	require.NoError(t, err)
+	c := &laggingItemClient{Client: fc, fails: 2, err: nodeNotResolvedErr()}
+
+	require.NoError(t, New(c).AddIssueLabels(context.Background(), "org", "repo", issue.Number, "bug"))
+	assert.Equal(t, 3, c.labelCalls)
+}
+
+func TestAddIssueLabels_NodeNotResolvedExhaustsBudget(t *testing.T) {
+	noItemVisibleDelay(t)
+	c := &laggingItemClient{Client: forge.NewFakeClient(), fails: 100, err: nodeNotResolvedErr()}
+
+	err := New(c).AddIssueLabels(context.Background(), "org", "repo", 7, "bug")
+	require.Error(t, err)
+	assert.True(t, behaviourfail.Is(err))
+	assert.Equal(t, behaviourfail.Infrastructure, failclass.Classify(err))
+	assert.Contains(t, err.Error(), "issue or pull request #7 in org/repo still not visible 5 attempts after creation")
+	assert.Contains(t, err.Error(), "Could not resolve to a node")
+	assert.Equal(t, itemVisibleAttempts, c.labelCalls)
+}
+
+func TestAddIssueLabels_OtherValidationErrorNotRetried(t *testing.T) {
+	noItemVisibleDelay(t)
+	badLabel := fmt.Errorf("add issue labels: %w", &gh.APIError{
+		StatusCode: http.StatusUnprocessableEntity,
+		Message:    "Validation Failed",
+		Errors:     []gh.APIErrorDetail{{Resource: "Label", Field: "name", Code: "invalid"}},
+	})
+	c := &laggingItemClient{Client: forge.NewFakeClient(), fails: 100, err: badLabel}
+
+	err := New(c).AddIssueLabels(context.Background(), "org", "repo", 7, "bad label")
+	require.ErrorIs(t, err, badLabel)
+	assert.False(t, behaviourfail.Is(err))
+	assert.Equal(t, behaviourfail.Scenario, failclass.Classify(err))
+	assert.Equal(t, 1, c.labelCalls)
+}
+
+func TestAddIssueLabels_ContextCancelledWhileWaiting(t *testing.T) {
+	c := &laggingItemClient{Client: forge.NewFakeClient(), fails: 100, err: nodeNotResolvedErr()}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	err := New(c).AddIssueLabels(ctx, "org", "repo", 7, "bug")
+	require.ErrorIs(t, err, context.Canceled)
+	assert.False(t, behaviourfail.Is(err))
+	assert.Equal(t, 1, c.labelCalls)
+}
+
+func TestSubmitPullRequestReview_RetriesNotFound(t *testing.T) {
+	noItemVisibleDelay(t)
+	fc := forge.NewFakeClient()
+	fc.PullRequestHeadSHA = "abc123"
+	c := &laggingItemClient{Client: fc, fails: 1, err: fmt.Errorf("get pull request #1: %w", forge.ErrNotFound)}
+
+	require.NoError(t, New(c).SubmitPullRequestReview(context.Background(), "owner", "repo", 1, "COMMENT"))
+	assert.Equal(t, 2, c.shaCalls)
+	require.Len(t, fc.CreatedReviews, 1)
+}
+
+func TestSubmitPullRequestReview_NotFoundExhaustsBudget(t *testing.T) {
+	noItemVisibleDelay(t)
+	fc := forge.NewFakeClient()
+	c := &laggingItemClient{Client: fc, fails: 100, err: fmt.Errorf("get pull request #1: %w", forge.ErrNotFound)}
+
+	err := New(c).SubmitPullRequestReview(context.Background(), "owner", "repo", 1, "COMMENT")
+	require.Error(t, err)
+	assert.True(t, forge.IsNotFound(err))
+	assert.True(t, behaviourfail.Is(err))
+	assert.Equal(t, behaviourfail.Infrastructure, failclass.Classify(err))
+	assert.Contains(t, err.Error(), "pull request #1 in owner/repo still not visible 5 attempts after creation")
+	assert.Equal(t, itemVisibleAttempts, c.shaCalls)
+	assert.Empty(t, fc.CreatedReviews)
+}
+
+func TestSubmitPullRequestReview_ContextCancelledWhileWaiting(t *testing.T) {
+	c := &laggingItemClient{Client: forge.NewFakeClient(), fails: 100, err: forge.ErrNotFound}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	err := New(c).SubmitPullRequestReview(ctx, "owner", "repo", 1, "COMMENT")
+	require.ErrorIs(t, err, context.Canceled)
+	assert.Equal(t, 1, c.shaCalls)
 }
 
 func TestListOpenIssues(t *testing.T) {
