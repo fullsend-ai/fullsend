@@ -891,7 +891,12 @@ limit, a typed GraphQL error such as `FORBIDDEN`, or an untyped GraphQL
 error whose message does not start with GitHub's "Something went wrong
 while executing your query" server-error prefix), provisioning-time
 lease races (the install path's `errLeaseLost`, `errForkReplaced`; a
-lease lost while a scenario holds it is in the table above), unexplained
+lease lost while a scenario holds it is in the table above; an install-path
+ownership check that fails instead of answering, such as a GitHub 5xx or
+rate limit on its repo lookup, still blocks the write but is
+`errLeaseUnverified`, which is classified by the check's own error, so a 5xx
+or rate limit there is `infrastructure`,
+[#10813](https://github.com/fullsend-ai/fullsend/issues/10813)), unexplained
 failures of the test
 repo's workflow runs, and errors whose message merely mentions a rate
 limit without a structural match. Unexplained workflow-run failures stay

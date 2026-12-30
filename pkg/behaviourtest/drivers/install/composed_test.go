@@ -826,6 +826,32 @@ func TestComposedDriver_TraceConfigurationLostLeaseFailsAllocation(t *testing.T)
 	assert.Empty(t, td.outstanding, "no lease is recorded for a slot the driver no longer owns")
 }
 
+func TestComposedDriver_TraceConfigurationUnverifiableLeaseFailsAllocation(t *testing.T) {
+	td := newTestPoolDriver(t, StagePoolLayout(1))
+	ctx := context.Background()
+
+	first, err := td.AllocateLease(ctx)
+	require.NoError(t, err)
+	require.NoError(t, td.DeallocateLease(ctx, first.Org, first.Repo))
+
+	// The ownership guard the forge client runs before its next write
+	// could not verify the lease (a GitHub 5xx on the check), and the
+	// client wraps the guard's error as it does for a skipped resend.
+	sink := &recordingTraceSink{beforeWrite: func(context.Context) error {
+		return fmt.Errorf("PUT /repos/x/y: not retried: %w",
+			&leaseUnverifiedError{where: "org/repo before trace configuration", err: assert.AnError})
+	}}
+	td.traces = sink
+
+	_, err = td.AllocateLease(ctx)
+	require.ErrorIs(t, err, errLeaseUnverified, "an unverifiable lease is not a best-effort trace failure")
+	require.ErrorIs(t, err, assert.AnError)
+	assert.Empty(t, sink.configured)
+	td.mu.Lock()
+	defer td.mu.Unlock()
+	assert.Empty(t, td.outstanding, "no lease is recorded for a slot whose ownership is unknown")
+}
+
 func TestComposedDriver_FailedProvisioningInvalidatesEnsureCache(t *testing.T) {
 	td := newTestPoolDriver(t, StagePoolLayout(1))
 	ctx := context.Background()

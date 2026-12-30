@@ -556,9 +556,10 @@ func (d *composedDriver) provision(ctx context.Context, slot Slot) (_ RepoLease,
 		}
 		traceCtx := ownershipGuardedCtx(ctx, stillOwns, target, "trace configuration")
 		if err := d.traces.ConfigureRepo(traceCtx, cred.client, slot.Org, slot.Repo); err != nil {
-			if errors.Is(err, errLeaseLost) {
-				// The slot is no longer this lease's: fail the allocation
-				// rather than record a lease on a repo it does not own.
+			if isOwnershipFailClosed(err) {
+				// The slot is no longer this lease's, or that could not be
+				// verified: fail the allocation rather than record a lease
+				// on a repo it may not own.
 				return RepoLease{}, nil, err
 			}
 			if ctxErr := ctx.Err(); ctxErr != nil {

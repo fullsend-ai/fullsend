@@ -142,6 +142,18 @@ func ForkReplacedForTest() error {
 // IsLeaseLostForTest reports whether err wraps the errLeaseLost sentinel.
 func IsLeaseLostForTest(err error) bool { return errors.Is(err, errLeaseLost) }
 
+// RequireOwnershipForTest runs requireOwnership, as the composed driver
+// does before trace configuration, with an OwnerCheck that returns
+// (owns, checkErr), and returns the error it fails closed with.
+func RequireOwnershipForTest(owns bool, checkErr error) error {
+	return requireOwnership(context.Background(), func(context.Context) (bool, error) {
+		return owns, checkErr
+	}, "org/test-repo-01", "trace configuration")
+}
+
+// IsLeaseUnverifiedForTest reports whether err matches errLeaseUnverified.
+func IsLeaseUnverifiedForTest(err error) bool { return errors.Is(err, errLeaseUnverified) }
+
 // IsForkReplacedForTest reports whether err is the errForkReplaced sentinel.
 func IsForkReplacedForTest(err error) bool { return errors.Is(err, errForkReplaced) }
 
