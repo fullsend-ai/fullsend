@@ -280,11 +280,29 @@ func TestOAuth_PersistentUnauthorizedIsNotRetriedAgain(t *testing.T) {
 	var apiErr *APIError
 	require.ErrorAs(t, err, &apiErr)
 	assert.Equal(t, http.StatusUnauthorized, apiErr.StatusCode)
+	assert.Contains(t, err.Error(), "read:jira-user")
+	assert.Contains(t, err.Error(), "client secret")
 	// One 401 with the first token, one with the refreshed token, and no
 	// request after that. Only round-trips that got a response count, so a
 	// retry after a transient transport error cannot inflate the count.
 	assert.Equal(t, int32(2), counter.responses.Load())
 	assert.Equal(t, int32(2), f.grants.Load())
+}
+
+func TestOAuth_PreflightForbiddenNamesUserScope(t *testing.T) {
+	t.Parallel()
+	f := newOAuthFixture(t)
+	f.mux.HandleFunc(myselfGatewayPath, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+	})
+	client := f.client(t)
+
+	_, err := client.GetMyself(context.Background())
+	require.Error(t, err)
+	var apiErr *APIError
+	require.ErrorAs(t, err, &apiErr)
+	assert.Equal(t, http.StatusForbidden, apiErr.StatusCode)
+	assert.Contains(t, err.Error(), "read:jira-user")
 }
 
 func TestToken_UnauthorizedIsNotRetried(t *testing.T) {
@@ -300,6 +318,7 @@ func TestToken_UnauthorizedIsNotRetried(t *testing.T) {
 
 	_, err = client.GetMyself(context.Background())
 	require.Error(t, err)
+	assert.NotContains(t, err.Error(), "read:jira-user")
 	// One 401 received and no request after it. Only round-trips that got a
 	// response count, so a retry after a transient transport error cannot
 	// inflate the count.
