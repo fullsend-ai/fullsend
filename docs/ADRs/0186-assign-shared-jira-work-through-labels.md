@@ -88,9 +88,14 @@ the setting, nothing changes.
    those in `force-target:`, else the repository in the ADR 0176 field, else
    those in `target:`. Other agents are unaffected. Code failures are not
    retried automatically and do not affect other targets.
-5. **One request serves all targets.** `fs:code:ready` stays on the issue until
-   code starts, and each target acts on that original event once. No agent
-   repeats it, so the existing dispatch authorization applies unchanged and
+5. **One request serves all targets.** With `shared_jira`, each poller also
+   selects issues that carry its own `candidate:` label, so removing
+   `fs:code:ready` hides the issue from no target. A target acts on the
+   original addition of `fs:code:ready` in Jira's changelog, not on the
+   current labels. Until targets are set, each repository keeps its checkpoint
+   before that addition, for at most the backfill window. Its own checkpoint
+   makes it act on the request once. No agent repeats the request, so the
+   existing dispatch authorization applies unchanged and
    [ADR 0172](0172-let-bot-added-labels-start-agents-on-jira.md) needs no
    exception. On an issue without a target, it starts `repo-finder` first.
 6. **Targets come from candidates.** `repo-finder` compares the issue with the
@@ -99,14 +104,21 @@ the setting, nothing changes.
    input. It reads with operator-supplied read-only tokens, and names a
    candidate it cannot read.
 7. **Private repositories stay private.** Only private repositories may lead.
-   Pull requests, logs, artifacts and dispatch inputs of a public repository
-   never name a private one or its code.
+   The poller drops the coordination labels from every dispatched event and,
+   for a public repository, removes private repository names from comments and
+   other agent context. `repo-finder` names only public repositories in its
+   issue comment. Pull requests, logs, artifacts and dispatch inputs of a
+   public repository never name a private one or its code.
+8. **Coordination labels are reserved.** `candidate:`, `lead:`, `retry:`,
+   `target:` and `force-target:` never reach harness trigger matching: their
+   additions and removals produce no harness event, and no trigger can match
+   them.
 
 The labels carry a lowercase `<host>/<path>`, compared without regard to case.
 That does not fit the `fs:` naming limits of
 [ADR 0103](0103-default-agent-label-naming-convention.md), so they stay outside
-that namespace. They do not count toward ADR 0172's limit on bot-added labels,
-because none of them starts an agent.
+that namespace. Because item 8 keeps them from starting any agent, they do not
+count toward ADR 0172's limit on bot-added labels.
 
 ## Forge scope
 
@@ -130,5 +142,7 @@ covered, because fullsend does not read Jira for it.
   Jira account, and sharing a project means trusting its editors: they can
   redirect work with `force-target:`, although starting an agent still needs
   the existing authorization.
+- Each candidate's query also selects every issue that carries its
+  `candidate:` label, which adds Jira API calls per poll cycle.
 - Operators provide read-only tokens for the candidates, because the mint does
   not cover other repositories by default or other forges at all.
