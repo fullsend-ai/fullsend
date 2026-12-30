@@ -248,11 +248,13 @@ jobs:
       # first wave of them builds at the same moment. One build beforehand
       # leaves the packages in the Go cache, so those builds only link. The
       # flags match crossCompileArgs (internal/binary); if they drift apart,
-      # this step stops helping and nothing else changes. The stage run (push)
-      # vendors no build.
+      # this step stops helping and nothing else changes. On trial: it runs only
+      # in the merge queue, and only while the repository variable
+      # E2E_RUNNER_WARMUP is "true", so runs with and without it can be compared.
       - name: Fill the Go cache for the vendored runner
-        if: steps.changes.outputs.relevant != 'false' && github.event_name != 'push'
+        if: steps.changes.outputs.relevant != 'false' && github.event_name == 'merge_group' && vars.E2E_RUNNER_WARMUP == 'true'
         continue-on-error: true
+        timeout-minutes: 5
         env:
           GOOS: linux
           GOARCH: amd64
