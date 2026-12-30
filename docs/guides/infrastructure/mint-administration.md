@@ -847,6 +847,57 @@ Records for other hostnames, including subdomains of the custom domain, and othe
 
 **Token permission.** Listing and deleting DNS records needs the **Zone → DNS → Edit** permission. Grant it only for the zone that holds the custom domain (Zone Resources: *Include → Specific zone*), in addition to the permissions the deploy already uses. Tokens used without `--replace-conflicting-dns-records` do not need it.
 
+### Zone WAF custom rules
+
+`mint deploy --waf` adds edge filtering for a durable Cloudflare mint. It creates or reconciles WAF custom rules in the custom domain's zone that block requests the mint never serves. `--no-waf` removes those rules. A deploy without either flag makes no WAF API call and leaves the zone's rules unchanged.
+
+```bash
+# Add or reconcile the mint's WAF rules
+fullsend mint deploy --platform cloudflare --custom-domain "mint.fullsend.sh" --waf
+
+# Remove them
+fullsend mint deploy --platform cloudflare --custom-domain "mint.fullsend.sh" --no-waf
+```
+
+Both flags require `--custom-domain`. They are mutually exclusive and are rejected for preview deploys and `workers.dev` hostnames, because those hostnames are not in a zone you own. The CLI rejects these combinations before any Cloudflare call.
+
+**Rules.** Each rule has the action *Block* and matches only requests whose host is the custom domain:
+
+| Rule | Blocks |
+|------|--------|
+| `method-path` | Any request other than `GET /health`, `GET /v1/status`, `POST /`, `POST /v1/token` or `POST /v1/bot-role` |
+| `content-type` | A `POST` whose `Content-Type` does not contain `application/json` (all mint clients send JSON) |
+
+The rules use only features of the Cloudflare **Free** plan: the `http.host`, `http.request.method`, `http.request.uri.path` and `http.request.headers` fields, the `lower()` and `any()` functions, and the `eq`, `in` and `contains` operators. They do not use the regex `matches` operator or request body fields. There is no body-size rule. `http.request.body.size` is Enterprise only, and the only Free-plan alternative is the client-supplied `Content-Length` header, which a client can omit or misstate. The Worker remains responsible for enforcing body-size limits. The Free plan allows 5 custom rules per zone, and each mint hostname uses 2.
+
+**Ownership and idempotence.** Each rule's description starts with `fullsend-mint-waf:<hostname>:<rule>`. The CLI changes only rules with the deployed hostname's marker:
+
+- `--waf` adds missing rules, updates rules whose expression, action or enabled state drifted, and deletes duplicates and obsolete mint rules. A repeat run makes no changes.
+- `--no-waf` deletes the hostname's mint rules. When there are none, it does nothing.
+
+Rules without the marker, including rules for other mint hostnames in the same zone, are never changed.
+
+**One write per reconcile.** The CLI reads the zone's `http_request_firewall_custom` entry point, merges the changes for the deployed hostname in memory and submits the complete rules list in a single `PUT` to that entry point (`cf rulesets entrypoint replace`, or one create request when the zone has no entry point yet). When nothing changes, it makes no write. Cloudflare's `PUT` replaces the whole rules list and creates a new ruleset version, so the WAF change is one versioned update: either the whole change applies or none of it does. This also lets a zone that is at the Free plan's rule quota drop a duplicate rule and add a missing one in the same request. Rules the CLI does not own are written back exactly as Cloudflare returned them, including fields the CLI does not understand (`action_parameters`, `ref`, `logging` and so on). When it updates a mint-owned rule, it changes only that rule's action, expression, description and enabled state.
+
+The single `PUT` makes only the WAF change atomic. The Worker deploy that follows is a separate step and is not part of the same transaction.
+
+**Concurrent edits.** The Rulesets API has no conditional write for this request: the `PUT` takes no `If-Match` or version precondition, and the `cf` command for it exposes no such option. A rule that someone adds in the dashboard between the CLI's read and its write is therefore replaced by the write. The same holds for another deploy: `--waf` and `--no-waf` operations for different hostnames in the same zone must be serialized. If two reconciles overlap between read and write, the later `PUT` replaces the whole rules list from its earlier read, so it silently discards the rules the other deploy just wrote, and both commands report success. Run such deploys one after another, and do not edit the zone's custom rules in the dashboard while a reconcile is running. Because the merge happens in memory, the window is one round trip, but the single `PUT` does not close it or eliminate this race. After any overlap, whether with another deploy or a dashboard edit, re-run each affected `--waf` or `--no-waf` deploy once the others have finished, to check that the rules you expect are present; a repeat run restores dropped rules. Cloudflare's ruleset version history lets you restore the previous version. New rules are appended at the end of the zone's custom rules, so an earlier rule with a *Skip* action can bypass them. Do not edit the marker in the dashboard: a rule without it is no longer managed, and the next `--waf` adds a new copy.
+
+**Authentication.** Managing the rules needs the **Zone → Zone WAF → Edit** permission for the custom domain's zone. Wrangler OAuth login tokens do not include it, so WAF calls never use the Wrangler session, and you do not have to create or copy an API token in the dashboard. Every WAF operation runs through the Cloudflare [`cf` CLI](https://developers.cloudflare.com/cf/get-started/), whichever credential you use, so install it with `npm install -g cf`. The mint uses `cf` instead of calling the Rulesets API directly because `cf` is the only tool that can obtain a Zone WAF Edit OAuth token without a hand-made API token, and unlike Wrangler it does not expose that token for direct API use. The mint can therefore only have `cf` make the calls with its own token. The credential only decides which identity `cf` uses:
+
+1. If `CLOUDFLARE_API_TOKEN` is set, `cf` uses that token, and it takes precedence over the saved profile. This is an explicit override, for example in CI. The token needs Zone → Zone WAF → Edit. The CLI never passes it on the command line, prints it or copies it elsewhere.
+2. Otherwise `cf` uses its authenticated profile. Sign in with the OAuth flow and grant Zone WAF Edit:
+
+   ```bash
+   cf auth login
+   ```
+
+   The CLI runs `cf` commands and never reads `cf`'s credential files or handles its token. `cf` keeps its own login, separate from Wrangler's.
+
+Before it deploys the Worker, uploads PEMs or attaches the domain, the CLI checks that `cf` is installed, and that it is logged in when `CLOUDFLARE_API_TOKEN` is not set, and prints how to install it or run `cf auth login` if not. An explicit token is validated by the WAF read or write, which also runs before any Worker deploy, PEM upload, DNS change or domain attachment. Ordinary Worker deployment keeps using the Wrangler flow. Deploys without `--waf` or `--no-waf` do not need `cf` or this permission. Errors and logs never include credentials.
+
+**Failure behavior.** The CLI reconciles the rules before it deploys the Worker, uploads PEMs or attaches the custom domain, because a missing permission only shows when a rule is written. Any Rulesets API error therefore fails the deploy before anything else changes. A 403 error names the missing permission and how to grant it. The CLI prints how many rules it created, updated, deleted or left unchanged. Because the rules are written in one request, a failed reconcile reports zero changes and leaves the zone's rules as they were. The rules only match the custom domain's hostname, so they are harmless before the domain is attached. Re-running the same command after fixing the cause is safe: it converges from whatever state the failed run left.
+
 ### Tearing down with a custom domain
 
 Pass `--custom-domain` to `mint delete` so the CLI removes the custom domain binding before deleting the Worker:

@@ -47,6 +47,23 @@ var mintCFWranglerFactory = func(accountID string) cf.WranglerRunner {
 	return cf.NewLiveWranglerRunner(accountID)
 }
 
+// mintCFAPIFn creates the Cloudflare API client used by CF mint deploy
+// for custom domains and DNS. Override in tests to return a fake client.
+var mintCFAPIFn = func() cf.CloudflareAPIClient {
+	return cf.NewLiveCloudflareAPIClient()
+}
+
+// mintWAFAPIFn creates the Rulesets client for --waf/--no-waf. It
+// always runs the cf CLI, whichever credential cf uses. Override in tests
+// to return a fake Rulesets client instead of running cf.
+var mintWAFAPIFn = func() cf.WAFRulesetsAPI {
+	return cf.NewWAFClient()
+}
+
+// mintCFWAFAuthCheckFn verifies WAF credentials before a deploy.
+// Override in tests to avoid depending on CLOUDFLARE_API_TOKEN.
+var mintCFWAFAuthCheckFn = cf.CheckWAFAuth
+
 // defaultMintRoles returns the default roles for mint enrollment.
 // The "fix" role is an alias for "coder" (same app, same PEM) and is
 // not a separate enrollment target.
@@ -756,6 +773,8 @@ func newMintDeployCmd() *cobra.Command {
 	var allowedWorkflowFiles string
 	var customDomain string
 	var replaceConflictingDNS bool
+	var waf bool
+	var noWAF bool
 
 	// Tracing flags.
 	var otlpTracesEndpoint string
@@ -805,7 +824,8 @@ Cloudflare mode (--platform=cloudflare):
   Required flags: none (Worker name defaults to "fullsend-mint")
   Optional: --worker-name, --preview=<alias>, --source-dir, --pem-dir,
             --app-set, --roles, --app-id, --per-repo-wif-repos,
-            --workflow-host-repos, --public, --custom-domain
+            --workflow-host-repos, --public, --custom-domain,
+            --waf, --no-waf
 
   Authentication (one of):
     - CLOUDFLARE_API_TOKEN env var (+ CLOUDFLARE_ACCOUNT_ID)
@@ -868,6 +888,24 @@ Cloudflare mode (--platform=cloudflare):
   only on Cloudflare's DNS-conflict response (409, code 100117). The
   Cloudflare token then needs the Zone > DNS > Edit permission for
   the zone. Without the flag, DNS records are never deleted.
+
+  Use --waf to create or reconcile the mint's zone WAF custom rules for
+  the --custom-domain hostname, or --no-waf to remove them. The rules
+  block requests the mint never serves (methods and paths outside its
+  routes, POSTs without a JSON Content-Type) and use only Free-plan
+  features. Only rules marked as mint-owned for that hostname are
+  changed; other zone rules are preserved, and repeat runs converge.
+  With neither flag, WAF rules are left unchanged. The flags are
+  mutually exclusive, require --custom-domain and are rejected for
+  preview deploys. WAF calls need the Zone > Zone WAF > Edit permission,
+  which wrangler login tokens do not include, so they never use the
+  wrangler session. They always run through the cf CLI: install cf
+  ('npm install -g cf'). cf uses CLOUDFLARE_API_TOKEN when set (an explicit
+  override, which takes precedence over the saved profile); otherwise run
+  'cf auth login', granting Zone WAF Edit. The CLI checks this before
+  deploying anything. Operations for different hostnames in the same zone
+  must not run at the same time (see the mint administration guide).
+  Ordinary Worker deployment still uses the wrangler flow above.
 
   Use --preview=<alias> for ephemeral preview deploys. This runs
   'wrangler versions upload --preview-alias=<alias>' instead of
@@ -995,7 +1033,16 @@ Tracing (GCP and Cloudflare):
 				cfStatusGitHub := cf.StatusGitHubAuth{
 					Group: statusGitHubGroup,
 				}
-				return runMintDeployCloudflare(cmd.Context(), workerName, sourceDir, preview, dryRun, mintPEMOptions{Dir: pemDir, AppSet: appSet, Roles: roles, AppIDs: appIDs}, perRepoWIFRepos, workflowHostRepos, allowedWorkflowFiles, public, customDomain, replaceConflictingDNS, cfStatusGitHub, cmd.Flags().Changed("per-repo-wif-repos"), cmd.Flags().Changed("workflow-host-repos"), cmd.Flags().Changed("allowed-workflow-files"), tracing)
+				if waf && noWAF {
+					return fmt.Errorf("--waf and --no-waf are mutually exclusive; use one or the other")
+				}
+				wafMode := cf.WAFUnchanged
+				if waf {
+					wafMode = cf.WAFEnable
+				} else if noWAF {
+					wafMode = cf.WAFDisable
+				}
+				return runMintDeployCloudflare(cmd.Context(), workerName, sourceDir, preview, dryRun, mintPEMOptions{Dir: pemDir, AppSet: appSet, Roles: roles, AppIDs: appIDs}, perRepoWIFRepos, workflowHostRepos, allowedWorkflowFiles, public, customDomain, replaceConflictingDNS, wafMode, cfStatusGitHub, cmd.Flags().Changed("per-repo-wif-repos"), cmd.Flags().Changed("workflow-host-repos"), cmd.Flags().Changed("allowed-workflow-files"), tracing)
 			default:
 				return fmt.Errorf("unsupported platform %q: must be \"gcp\" or \"cloudflare\"", platform)
 			}
@@ -1049,6 +1096,16 @@ Example: --custom-domain=mint.fullsend.sh`)
 	cmd.Flags().BoolVar(&replaceConflictingDNS, "replace-conflicting-dns-records", false, `on Cloudflare's DNS-conflict response when attaching --custom-domain,
 delete the A, AAAA and CNAME records named exactly that hostname and retry
 (Cloudflare only; requires --custom-domain and a token with Zone > DNS > Edit)`)
+	cmd.Flags().BoolVar(&waf, "waf", false, `create or reconcile the mint's zone WAF custom rules for --custom-domain
+(Cloudflare only; durable deploys only; runs the cf CLI, which uses
+CLOUDFLARE_API_TOKEN if set, else its profile from 'cf auth login', with
+Zone > Zone WAF > Edit)
+Mutually exclusive with --no-waf. Omit both to leave WAF rules unchanged`)
+	cmd.Flags().BoolVar(&noWAF, "no-waf", false, `remove the mint's zone WAF custom rules for --custom-domain
+(Cloudflare only; durable deploys only; runs the cf CLI, which uses
+CLOUDFLARE_API_TOKEN if set, else its profile from 'cf auth login', with
+Zone > Zone WAF > Edit)
+Mutually exclusive with --waf. Other zone rules are preserved`)
 
 	// Tracing flags.
 	cmd.Flags().StringVar(&otlpTracesEndpoint, "otlp-traces-endpoint", "", `OTLP/HTTP traces URL stamped into the mint, used verbatim
@@ -1080,6 +1137,8 @@ func warnIrrelevantFlags(cmd *cobra.Command, platform string) {
 			{"allowed-workflow-files", "Cloudflare"},
 			{"custom-domain", "Cloudflare"},
 			{"replace-conflicting-dns-records", "Cloudflare"},
+			{"waf", "Cloudflare"},
+			{"no-waf", "Cloudflare"},
 		},
 		"cloudflare": {
 			{"project", "GCP"},
@@ -1263,7 +1322,7 @@ func runMintDeployGCP(ctx context.Context, project, region, sourceDir string, sk
 	return nil
 }
 
-func runMintDeployCloudflare(ctx context.Context, workerName, sourceDir, previewAlias string, dryRun bool, pemOptions mintPEMOptions, perRepoWIFRepos, workflowHostRepos, allowedWorkflowFiles string, public bool, customDomain string, replaceConflictingDNS bool, statusGitHub cf.StatusGitHubAuth, perRepoWIFReposExplicit, workflowHostReposExplicit, allowedWorkflowFilesExplicit bool, tracing mintTracingConfig) error {
+func runMintDeployCloudflare(ctx context.Context, workerName, sourceDir, previewAlias string, dryRun bool, pemOptions mintPEMOptions, perRepoWIFRepos, workflowHostRepos, allowedWorkflowFiles string, public bool, customDomain string, replaceConflictingDNS bool, wafMode cf.WAFMode, statusGitHub cf.StatusGitHubAuth, perRepoWIFReposExplicit, workflowHostReposExplicit, allowedWorkflowFilesExplicit bool, tracing mintTracingConfig) error {
 	pemDir, appSet, roles, appIDs := pemOptions.Dir, pemOptions.AppSet, pemOptions.Roles, pemOptions.AppIDs
 	if err := validateMintAppIDsForRoles(appIDs, roles); err != nil {
 		return err
@@ -1282,6 +1341,24 @@ func runMintDeployCloudflare(ctx context.Context, workerName, sourceDir, preview
 	// authentication rather than keep the previous collector's headers.
 	if tracing.enabled() && previewAlias == "" && tracing.headers == nil && !tracing.noHeaders {
 		return fmt.Errorf("durable deploys with an OTLP endpoint require --otlp-headers-file or --otlp-no-headers, so the collector authentication is stated explicitly")
+	}
+
+	// WAF rules are zone-scoped and keyed to the custom domain. Reject
+	// invalid combinations before any Cloudflare call.
+	if wafMode != cf.WAFUnchanged {
+		wafFlag := "--waf"
+		if wafMode == cf.WAFDisable {
+			wafFlag = "--no-waf"
+		}
+		if previewAlias != "" {
+			return fmt.Errorf("%s is not supported for preview deploys (WAF rules apply only to a durable Worker's custom domain)", wafFlag)
+		}
+		if customDomain == "" {
+			return fmt.Errorf("%s requires --custom-domain", wafFlag)
+		}
+		if cf.IsWorkersDevHostname(customDomain) {
+			return fmt.Errorf("%s is not supported for workers.dev hostnames (%s)", wafFlag, customDomain)
+		}
 	}
 
 	accountID, err := cf.ResolveCloudflareAuth(ctx)
@@ -1433,6 +1510,15 @@ func runMintDeployCloudflare(ctx context.Context, workerName, sourceDir, preview
 				printer.StepInfo(fmt.Sprintf("On a DNS conflict, would delete A, AAAA and CNAME records named %s and retry the attachment", customDomain))
 			}
 		}
+		switch wafMode {
+		case cf.WAFEnable:
+			printer.StepInfo(fmt.Sprintf("Would create or reconcile these mint-owned WAF custom rules for %s (other zone rules unchanged):", customDomain))
+			for _, r := range cf.MintWAFRules(customDomain) {
+				printer.StepInfo(fmt.Sprintf("  %s %s: %s", r.Action, r.Description, r.Expression))
+			}
+		case cf.WAFDisable:
+			printer.StepInfo(fmt.Sprintf("Would remove the mint-owned WAF custom rules for %s (other zone rules unchanged)", customDomain))
+		}
 		if tracing.enabled() {
 			printer.StepInfo(fmt.Sprintf("Would stamp OTLP traces endpoint %s into the WASM binary (deployment %s)", tracing.endpointOrigin(), cf.TraceDeploymentName(workerName, previewAlias)))
 			if tracing.headers != nil && previewAlias == "" {
@@ -1454,6 +1540,22 @@ func runMintDeployCloudflare(ctx context.Context, workerName, sourceDir, preview
 			}
 		}
 		return nil
+	}
+
+	// WAF calls always run through the cf CLI, which uses
+	// CLOUDFLARE_API_TOKEN or its own profile, never wrangler's OAuth
+	// token. Fail before anything is deployed when cf is unusable.
+	if wafMode != cf.WAFUnchanged {
+		printer.StepStart("Checking Cloudflare WAF credentials")
+		if err := mintCFWAFAuthCheckFn(ctx); err != nil {
+			printer.StepFail("WAF credentials unavailable")
+			return err
+		}
+		if cf.WAFTokenOverride() {
+			printer.StepDone("Using the cf CLI with CLOUDFLARE_API_TOKEN for WAF rules")
+		} else {
+			printer.StepDone("Using the cf CLI's authenticated profile for WAF rules")
+		}
 	}
 
 	deployCommit := resolveAndReportMintDeployCommit(printer, commitSHA, sourceDir)
@@ -1561,10 +1663,13 @@ func runMintDeployCloudflare(ctx context.Context, workerName, sourceDir, preview
 		Tracing:      tracingStamp,
 
 		ReplaceConflictingDNS: replaceConflictingDNS,
+		WAF:                   wafMode,
 	}
 
 	wrangler := mintCFWranglerFactory(accountID)
 	provisioner := cf.NewProvisioner(cfg, wrangler)
+	provisioner.SetCloudflareAPI(mintCFAPIFn())
+	provisioner.SetWAFAPI(mintWAFAPIFn())
 
 	modeLabel := "durable"
 	if previewAlias != "" {
@@ -1576,6 +1681,13 @@ func runMintDeployCloudflare(ctx context.Context, workerName, sourceDir, preview
 	// (e.g. the retried attachment), so the operator knows what changed.
 	for _, r := range provisioner.ReplacedDNSRecords() {
 		printer.StepInfo(fmt.Sprintf("Deleted conflicting DNS record %s %s -> %s", r.Type, r.Name, r.Content))
+	}
+	// Report WAF rule changes even when the deploy failed part way.
+	wafSummary := ""
+	if wafMode != cf.WAFUnchanged {
+		w := provisioner.WAFResult()
+		wafSummary = fmt.Sprintf("%d created, %d updated, %d deleted, %d unchanged", w.Created, w.Updated, w.Deleted, w.Unchanged)
+		printer.StepInfo(fmt.Sprintf("WAF custom rules for %s: %s", customDomain, wafSummary))
 	}
 	if err != nil {
 		printer.StepFail("Worker deployment failed")
@@ -1653,6 +1765,12 @@ func runMintDeployCloudflare(ctx context.Context, workerName, sourceDir, preview
 		} else if ev.explicit {
 			summaryLines = append(summaryLines, fmt.Sprintf("%s: (cleared)", ev.key))
 		}
+	}
+	switch wafMode {
+	case cf.WAFEnable:
+		summaryLines = append(summaryLines, fmt.Sprintf("WAF: enabled for %s (%s)", customDomain, wafSummary))
+	case cf.WAFDisable:
+		summaryLines = append(summaryLines, fmt.Sprintf("WAF: removed for %s (%s)", customDomain, wafSummary))
 	}
 	if tracing.enabled() {
 		summaryLines = append(summaryLines, fmt.Sprintf("Tracing: exporting to %s", tracing.endpointOrigin()))

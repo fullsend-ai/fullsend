@@ -107,9 +107,85 @@ type DNSRecord struct {
 	Content string `json:"content"`
 }
 
+// RulesetRule is the subset of a Cloudflare rule's fields that the mint
+// WAF manages. It describes the rules the mint wants (MintWAFRules) and
+// is used to recognise rules the mint owns. It is never used to
+// serialize rules read from the API: those stay raw (see Ruleset), so
+// fields this package does not model (action_parameters, ref, logging,
+// ...) survive a write.
+type RulesetRule struct {
+	ID          string `json:"id,omitempty"`
+	Action      string `json:"action"`
+	Expression  string `json:"expression"`
+	Description string `json:"description"`
+	Enabled     bool   `json:"enabled"`
+}
+
+// Ruleset is a Cloudflare zone entry point ruleset, as returned by
+// GetCustomRulesEntrypoint. Rules holds each rule's raw JSON exactly as
+// the API returned it, so a read-merge-write cycle cannot drop or alter
+// fields of rules the mint does not own.
+type Ruleset struct {
+	ID          string            `json:"id"`
+	Name        string            `json:"name,omitempty"`
+	Description string            `json:"description,omitempty"`
+	Rules       []json.RawMessage `json:"rules"`
+}
+
+// rulesetWriteBody is the request body of an entry point write. A PUT
+// replaces the whole rules list, so Rules must hold every rule to keep.
+type rulesetWriteBody struct {
+	Name        string            `json:"name,omitempty"`
+	Description string            `json:"description,omitempty"`
+	Rules       []json.RawMessage `json:"rules"`
+}
+
+// newRulesetWriteBody builds the body for replacing rs's entry point
+// with rules, keeping the ruleset's name and description.
+func newRulesetWriteBody(rs *Ruleset, rules []json.RawMessage) rulesetWriteBody {
+	if rules == nil {
+		rules = []json.RawMessage{}
+	}
+	return rulesetWriteBody{Name: rs.Name, Description: rs.Description, Rules: rules}
+}
+
+// customRulesPhase is the Rulesets API phase that holds a zone's WAF
+// custom rules.
+const customRulesPhase = "http_request_firewall_custom"
+
+// WAFRulesetsAPI is the Rulesets API surface the mint WAF reconcile
+// needs. It is separate from CloudflareAPIClient because WAF calls
+// always run through the cf CLI (see NewWAFClient), which uses
+// CLOUDFLARE_API_TOKEN when set and otherwise its own authenticated
+// profile, and never a wrangler OAuth token.
+//
+// Every reconcile reads the entry point once and writes it once: either
+// one Replace (an existing entry point) or one Create (none yet).
+type WAFRulesetsAPI interface {
+	// GetCustomRulesEntrypoint returns zoneID's WAF custom rules entry
+	// point ruleset (phase http_request_firewall_custom), with each rule
+	// as raw JSON. It returns nil and no error when the zone has no
+	// entry point ruleset yet.
+	GetCustomRulesEntrypoint(ctx context.Context, zoneID string) (*Ruleset, error)
+
+	// ReplaceCustomRulesEntrypoint replaces zoneID's entry point rules
+	// with rules in one PUT. The PUT replaces the entire rules list and
+	// creates a new ruleset version, so rules must contain every rule to
+	// keep, in order, as raw JSON. rs supplies the ruleset's name and
+	// description, which are sent back unchanged.
+	ReplaceCustomRulesEntrypoint(ctx context.Context, zoneID string, rs *Ruleset, rules []json.RawMessage) error
+
+	// CreateCustomRulesEntrypoint creates zoneID's WAF custom rules
+	// entry point ruleset holding rules. Call it only when
+	// GetCustomRulesEntrypoint reported that none exists.
+	CreateCustomRulesEntrypoint(ctx context.Context, zoneID string, rules []json.RawMessage) error
+}
+
 // CloudflareAPIClient abstracts direct Cloudflare API calls for
-// operations not covered by wrangler: custom domain attachment and
-// the DNS record cleanup that can precede it.
+// operations not covered by wrangler: custom domain attachment and the
+// DNS record cleanup that can precede it. The zone WAF custom rules
+// managed by --waf / --no-waf are not part of this client; they always
+// go through the cf CLI (see CFCLIRulesetsClient).
 // Implementations must be safe for concurrent use from multiple
 // goroutines.
 type CloudflareAPIClient interface {
@@ -439,6 +515,17 @@ func (c *LiveCloudflareAPIClient) DeleteDNSRecord(ctx context.Context, zoneID, r
 		return fmt.Errorf("deleting DNS record %s: %w", recordID, err)
 	}
 	return nil
+}
+
+// newCreateEntrypointBody builds the body for creating the WAF custom
+// rules entry point holding rules.
+func newCreateEntrypointBody(rules []json.RawMessage) map[string]any {
+	return map[string]any{
+		"name":  "default",
+		"kind":  "zone",
+		"phase": customRulesPhase,
+		"rules": rules,
+	}
 }
 
 // sameHostname reports whether two DNS names are the same hostname,

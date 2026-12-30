@@ -1,0 +1,80 @@
+{
+  "source": "Recorded from the published npm package cf@1.4.0 (the Cloudflare CLI, github.com/cloudflare/cf): dist/_meta/commands.json (generated API commands) and dist/_meta/hand-written-commands.json (cf auth whoami). Not derived from fullsend code.",
+  "package": "cf",
+  "version": "1.4.0",
+  "integrity": "sha512-GTnhtXyZ8DxHu0Gm7Y1sR+Aqu40M8v1ywq1S6VYVAwMq4lx2+Sjqa7r/y89W63IOspZ25RwDqnE0j2/rv0Shxg==",
+  "globalOptions": [
+    {
+      "name": "zone",
+      "description": "Zone ID or domain name (overrides CLOUDFLARE_ZONE_ID)",
+      "source": "dist/file-options-629eb910.mjs"
+    }
+  ],
+  "commands": [
+    {
+      "command": "cf rulesets entrypoint get",
+      "usage": "cf rulesets entrypoint get <phase>",
+      "arguments": [
+        {
+          "name": "phase",
+          "position": 0,
+          "required": true
+        }
+      ],
+      "options": [
+        "dry-run"
+      ],
+      "httpMethod": "GET",
+      "apiPath": "/{account_or_zone}/{account_or_zone_id}/rulesets/phases/{ruleset_phase}/entrypoint"
+    },
+    {
+      "command": "cf rulesets entrypoint replace",
+      "usage": "cf rulesets entrypoint replace <phase> [options]",
+      "arguments": [
+        {
+          "name": "phase",
+          "position": 0,
+          "required": true
+        }
+      ],
+      "options": [
+        "body",
+        "description",
+        "dry-run",
+        "name",
+        "rules",
+        "validate-only"
+      ],
+      "httpMethod": "PUT",
+      "apiPath": "/{account_or_zone}/{account_or_zone_id}/rulesets/phases/{ruleset_phase}/entrypoint"
+    },
+    {
+      "command": "cf rulesets create",
+      "usage": "cf rulesets create [options]",
+      "arguments": [],
+      "options": [
+        "body",
+        "description",
+        "dry-run",
+        "kind",
+        "name",
+        "phase",
+        "rules",
+        "validate-only"
+      ],
+      "httpMethod": "POST",
+      "apiPath": "/{account_or_zone}/{account_or_zone_id}/rulesets"
+    },
+    {
+      "command": "cf auth whoami",
+      "usage": "cf auth whoami [options]",
+      "arguments": [],
+      "options": [
+        "dry-run",
+        "json"
+      ],
+      "httpMethod": null,
+      "apiPath": null
+    }
+  ]
+}

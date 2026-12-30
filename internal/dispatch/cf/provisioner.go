@@ -138,6 +138,12 @@ type Config struct {
 	// once. Requires CustomDomain.
 	ReplaceConflictingDNS bool
 
+	// WAF selects what the deploy does with the mint-owned zone WAF
+	// custom rules for CustomDomain (see MintWAFRules). WAFUnchanged
+	// (the default) makes no Rulesets API call. WAFEnable and
+	// WAFDisable require CustomDomain and a durable deploy.
+	WAF WAFMode
+
 	// StatusGitHub holds the GitHub status auth config stamped into
 	// the WASM binary via ldflags (same mechanism as Version/Commit).
 	StatusGitHub StatusGitHubAuth
@@ -263,6 +269,13 @@ type Provisioner struct {
 	// replacedDNSRecords holds the DNS records deleted to resolve a
 	// custom-domain DNS conflict during Provision.
 	replacedDNSRecords []DNSRecord
+
+	// wafAPI is the Rulesets client for WAF operations (see SetWAFAPI).
+	wafAPI WAFRulesetsAPI
+
+	// wafResult counts the WAF custom rule changes made during
+	// Provision.
+	wafResult WAFResult
 }
 
 // NewProvisioner creates a new CF Provisioner with defaults applied.
@@ -291,6 +304,37 @@ func (p *Provisioner) ensureCFAPI() CloudflareAPIClient {
 	}
 	p.cfAPI = NewLiveCloudflareAPIClient()
 	return p.cfAPI
+}
+
+// SetWAFAPI sets the client used for zone WAF custom rule calls. When
+// nil (the default), NewWAFClient creates the cf CLI client, which uses
+// CLOUDFLARE_API_TOKEN when set and its own profile otherwise. WAF calls
+// never use the wrangler token.
+func (p *Provisioner) SetWAFAPI(client WAFRulesetsAPI) {
+	p.wafAPI = client
+}
+
+// ensureWAFAPI returns the WAF Rulesets client, creating one if none
+// was set.
+func (p *Provisioner) ensureWAFAPI() WAFRulesetsAPI {
+	if p.wafAPI == nil {
+		p.wafAPI = NewWAFClient()
+	}
+	return p.wafAPI
+}
+
+// resolveZoneID returns the zone ID for the custom domain, looking it
+// up when Config.ZoneID is not set.
+func (p *Provisioner) resolveZoneID(ctx context.Context, cfAPI CloudflareAPIClient) (string, error) {
+	if p.cfg.ZoneID != "" {
+		return p.cfg.ZoneID, nil
+	}
+	zoneID, err := cfAPI.LookupZoneID(ctx, p.cfg.CustomDomain)
+	if err != nil {
+		return "", fmt.Errorf("looking up zone ID for custom domain %s: %w", p.cfg.CustomDomain, err)
+	}
+	p.cfg.ZoneID = zoneID
+	return zoneID, nil
 }
 
 // Name returns the dispatcher identifier.
@@ -338,6 +382,25 @@ func (p *Provisioner) Provision(ctx context.Context) (map[string]string, error) 
 	// the version is compiled into mintcore.Version / mintcore.Commit,
 	// matching how writeVersionGoToZip works for GCF deploys.
 
+	// Reconcile the WAF rules before anything else changes in
+	// Cloudflare (Worker deploy, secret upload, custom domain). The WAF
+	// credential (CLOUDFLARE_API_TOKEN or the cf CLI profile) can lack
+	// the Zone WAF Edit permission, which only a write reveals; running
+	// the reconcile first means that failure cannot leave a partial
+	// deployment. The rules only match the custom domain hostname, so
+	// they are harmless before the hostname is attached.
+	if p.cfg.WAF != WAFUnchanged {
+		zoneID, err := p.resolveZoneID(ctx, p.ensureCFAPI())
+		if err != nil {
+			return nil, err
+		}
+		res, err := reconcileMintWAF(ctx, p.ensureWAFAPI(), zoneID, p.cfg.CustomDomain, p.cfg.WAF)
+		p.wafResult = res
+		if err != nil {
+			return nil, fmt.Errorf("reconciling WAF custom rules for %s: %w", p.cfg.CustomDomain, err)
+		}
+	}
+
 	// For preview deploys, check whether the Worker script exists. If it
 	// does not, perform a one-time minimal durable deploy so that the
 	// subsequent preview `wrangler versions upload` can succeed.
@@ -373,15 +436,9 @@ func (p *Provisioner) Provision(ctx context.Context) (map[string]string, error) 
 	if p.cfg.CustomDomain != "" && p.cfg.DeployMode == DeployDurable {
 		cfAPI := p.ensureCFAPI()
 
-		// Resolve zone ID from custom domain if not explicitly provided.
-		zoneID := p.cfg.ZoneID
-		if zoneID == "" {
-			var lookupErr error
-			zoneID, lookupErr = cfAPI.LookupZoneID(ctx, p.cfg.CustomDomain)
-			if lookupErr != nil {
-				return nil, fmt.Errorf("looking up zone ID for custom domain %s: %w", p.cfg.CustomDomain, lookupErr)
-			}
-			p.cfg.ZoneID = zoneID
+		zoneID, err := p.resolveZoneID(ctx, cfAPI)
+		if err != nil {
+			return nil, err
 		}
 
 		if err := p.attachCustomDomain(ctx, cfAPI, zoneID); err != nil {
@@ -403,6 +460,13 @@ func (p *Provisioner) Provision(ctx context.Context) (map[string]string, error) 
 // Config.ReplaceConflictingDNS was set and a conflict was resolved.
 func (p *Provisioner) ReplacedDNSRecords() []DNSRecord {
 	return p.replacedDNSRecords
+}
+
+// WAFResult returns the WAF custom rule changes Provision made. It is
+// zero unless Config.WAF was WAFEnable or WAFDisable; on a failed
+// reconcile it counts the changes made before the failure.
+func (p *Provisioner) WAFResult() WAFResult {
+	return p.wafResult
 }
 
 // customDomainBlockingRecordTypes are the DNS record types that occupy
@@ -589,6 +653,18 @@ func (p *Provisioner) validate() error {
 	// ReplaceConflictingDNS only acts on a custom-domain attachment.
 	if p.cfg.ReplaceConflictingDNS && p.cfg.CustomDomain == "" {
 		return fmt.Errorf("CustomDomain is required when ReplaceConflictingDNS is set")
+	}
+	// WAF rules are zone-scoped and keyed to the custom domain.
+	if p.cfg.WAF != WAFUnchanged {
+		if p.cfg.DeployMode != DeployDurable {
+			return fmt.Errorf("WAF changes are not supported for preview deploys (use durable deploy mode)")
+		}
+		if p.cfg.CustomDomain == "" {
+			return fmt.Errorf("CustomDomain is required when WAF is set")
+		}
+		if IsWorkersDevHostname(p.cfg.CustomDomain) {
+			return fmt.Errorf("WAF changes are not supported for workers.dev hostnames (%s)", p.cfg.CustomDomain)
+		}
 	}
 	// Validate custom domain hostname syntax when provided.
 	if p.cfg.CustomDomain != "" && !ValidateHostname(p.cfg.CustomDomain) {

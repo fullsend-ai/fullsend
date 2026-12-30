@@ -2095,7 +2095,7 @@ func TestRunMintDeployRejectsAppIDOutsidePEMRoles(t *testing.T) {
 
 	t.Run("Cloudflare", func(t *testing.T) {
 		err := runMintDeployCloudflare(context.Background(), "", "", "", false,
-			mintPEMOptions{AppIDs: map[string]int{"unknown-role": 123}}, "", "", "", false, "", false,
+			mintPEMOptions{AppIDs: map[string]int{"unknown-role": 123}}, "", "", "", false, "", false, cf.WAFUnchanged,
 			cf.StatusGitHubAuth{}, false, false, false, mintTracingConfig{})
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "not included in the PEM bootstrap roles")
