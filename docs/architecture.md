@@ -669,6 +669,13 @@ The existing design principle is that [the repo is the coordinator](problems/age
   entry's default Edit Issues rule, which authorizes labels that people add
   later, does not cover it
   ([ADR 0182](ADRs/0182-let-labels-set-at-issue-creation-start-agents-on-jira.md)).
+- Shared Jira projects (target state): when repositories share a project and
+  opt in with `shared_jira`, their pollers coordinate through labels on the
+  issue. One lead repository at a time runs triage and `repo-finder`, and the
+  code agent runs only in target repositories. The `lead:` label is a lock
+  between repositories; each repository still has one poller and no lock of its
+  own
+  ([ADR 0186](ADRs/0186-assign-shared-jira-work-through-labels.md)).
 - The Jira site URL is kept for links and cloud-ID discovery, and API calls
   go through the Atlassian API gateway for the site, whose host can be
   overridden. A token with the account's email is sent with Basic auth (bot
