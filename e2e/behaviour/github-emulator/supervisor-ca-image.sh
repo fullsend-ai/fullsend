@@ -23,12 +23,19 @@ ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
 # shellcheck source=/dev/null
 OPENSHELL_VERSION="$(GITHUB_ENV='' bash -c 'source "$1"; echo "$OPENSHELL_VERSION"' _ "$ROOT/.github/scripts/openshell-version.sh")"
 image="ghcr.io/nvidia/openshell/supervisor:$OPENSHELL_VERSION"
+# shellcheck source=../../../.github/scripts/retry-with-backoff.sh
+source "$ROOT/.github/scripts/retry-with-backoff.sh"
 
 ctx="$(mktemp -d)"
 extract="supervisor-ca-extract-$$"
 trap 'rm -rf "$ctx"; podman rm -f "$extract" >/dev/null 2>&1 || true' EXIT
 
-podman pull -q "$image" >/dev/null
+# A DNS or registry blip on the runner can outlast podman's own three
+# attempts about a second apart (#10825), so retry the pull with backoff:
+# 5, 10, 20 and 40 seconds, about 75 seconds before giving up.
+RETRY_MAX_ATTEMPTS="${RETRY_MAX_ATTEMPTS:-5}" RETRY_INITIAL_DELAY="${RETRY_INITIAL_DELAY:-5}" \
+  retry_with_backoff "supervisor image $image pull (registry or DNS on the runner)" \
+  podman pull -q "$image" >/dev/null
 podman create --name "$extract" "$image" >/dev/null
 podman cp "$extract:/etc/ssl/certs/ca-certificates.crt" "$ctx/bundle.pem"
 chmod u+w "$ctx/bundle.pem"
