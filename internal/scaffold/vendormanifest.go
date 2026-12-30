@@ -142,6 +142,7 @@ var vendoredReusableWorkflows = []string{
 	"reusable-prioritize.yml",
 	"reusable-repos-plan.yml",
 	"reusable-repos-preview.yml",
+	"reusable-repos-apply.yml",
 }
 
 // retiredVendoredReusableWorkflows are no longer shipped, but remain in the

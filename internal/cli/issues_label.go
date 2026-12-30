@@ -420,15 +420,17 @@ func checkJiraIssueCurrentProject(ctx context.Context, tc tracker.Client, ref, p
 // project. The issue read is returned with its location. The caller
 // converts a tracker 403 from the read into a denial.
 func resolveForgeIssueProject(ctx context.Context, tc tracker.Client, trackerName string, conn config.ResolvedConnection, ref, project string, number int) (string, int, *tracker.Issue, error) {
-	return resolveForgeTargetProject(ctx, tc, trackerName, conn, ref, project, number, "/issues/")
+	return resolveForgeTargetProject(ctx, tc, trackerName, conn, ref, project, number, forgeIssueURLMarker(trackerName))
 }
 
 // resolveForgeTargetProject is resolveForgeIssueProject for a caller that
-// also accepts other GitHub URL path markers in the URL the issue read
-// reports. GitHub's issues API answers a pull request number with a
-// pull-request html_url (".../pull/7"), so a caller that refuses pull
-// requests itself passes "/issues/" and "/pull/", letting the repository be
-// authorized first. GitLab always uses "/-/issues/" and ignores markers.
+// also accepts other URL path markers in the URL the issue read reports.
+// GitHub's issues API answers a pull request number with a pull-request
+// html_url (".../pull/7"), so a caller that refuses pull requests itself
+// passes "/issues/" and "/pull/", letting the repository be authorized
+// first. A GitLab merge request has the web URL ".../-/merge_requests/7", so
+// a caller that addresses merge requests passes "/-/merge_requests/". GitLab
+// markers start with "/-/"; GitHub markers passed for GitLab are ignored.
 func resolveForgeTargetProject(ctx context.Context, tc tracker.Client, trackerName string, conn config.ResolvedConnection, ref, project string, number int, markers ...string) (string, int, *tracker.Issue, error) {
 	issue, err := tc.GetIssue(ctx, project, number)
 	if err != nil {
@@ -452,6 +454,15 @@ func resolveForgeTargetProject(ctx context.Context, tc tracker.Client, trackerNa
 	return current, issue.Number, issue, nil
 }
 
+// forgeIssueURLMarker returns the path segment that precedes the number in
+// an issue's web URL: "/issues/" for GitHub and "/-/issues/" for GitLab.
+func forgeIssueURLMarker(trackerName string) string {
+	if trackerName == trackerGitLab {
+		return "/-/issues/"
+	}
+	return "/issues/"
+}
+
 // forgeIssueURLProject extracts the repository or project path from an
 // issue's web URL: https://host/owner/repo/issues/7 for GitHub and
 // https://host/group/sub/project/-/issues/7 for GitLab. The path of the
@@ -460,13 +471,15 @@ func resolveForgeTargetProject(ctx context.Context, tc tracker.Client, trackerNa
 // way the client resolves it: the connection's base URL, else
 // FULLSEND_GITLAB_URL, GITLAB_API_URL or CI_SERVER_URL.
 func forgeIssueURLProject(trackerName, baseURL, rawURL string) (string, bool) {
-	return forgeURLProject(trackerName, baseURL, rawURL, "/issues/")
+	return forgeURLProject(trackerName, baseURL, rawURL, forgeIssueURLMarker(trackerName))
 }
 
-// forgeURLProject is forgeIssueURLProject with the GitHub path markers
-// supplied by the caller. The marker that appears last in the path wins, so a
-// repository named like a marker is not mistaken for it. GitLab ignores
-// markers.
+// forgeURLProject is forgeIssueURLProject with the path markers supplied by
+// the caller (such as "/pull/" for GitHub or "/-/merge_requests/" for
+// GitLab). The marker that appears last in the path wins, so a repository
+// named like a marker (such as acme/issues/pull/42) is not mistaken for it.
+// For GitLab only the markers that start with "/-/" are used, and
+// "/-/issues/" when none is given.
 func forgeURLProject(trackerName, baseURL, rawURL string, markers ...string) (string, bool) {
 	u, err := url.Parse(rawURL)
 	if err == nil && trackerName == trackerGitLab {
@@ -478,7 +491,16 @@ func forgeURLProject(trackerName, baseURL, rawURL string, markers ...string) (st
 		return "", false
 	}
 	if trackerName == trackerGitLab {
-		markers = []string{"/-/issues/"}
+		var gitLabMarkers []string
+		for _, marker := range markers {
+			if strings.HasPrefix(marker, "/-/") {
+				gitLabMarkers = append(gitLabMarkers, marker)
+			}
+		}
+		if len(gitLabMarkers) == 0 {
+			gitLabMarkers = []string{"/-/issues/"}
+		}
+		markers = gitLabMarkers
 	}
 	i := -1
 	for _, marker := range markers {

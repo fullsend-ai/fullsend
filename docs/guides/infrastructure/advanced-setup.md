@@ -132,6 +132,15 @@ site-packages of the `python3` on `PATH`.
   `python3-jsonschema` cannot be replaced, it retries with
   `--ignore-installed`, which installs the new version and its dependencies
   in `/usr/local`, alongside the distro copies.
+- Jobs on the same machine take turns installing, using a lock on
+  the directory `/tmp/fullsend-jsonschema-install.lock` (through `flock`,
+  opened read-only so runners of different users can all take it), so runners
+  that share a Python do not overwrite each other's install. A job that waited
+  skips the install if the package is importable by then. If `flock` is
+  missing, the lock cannot be opened as a directory (for example, another
+  user put a file or FIFO there), or the lock cannot be taken within
+  5 minutes, the step installs without the lock and checks the import a few
+  times before failing.
 - The step fails with `jsonschema>=4.18.0 is not importable by an isolated
   python3` if `python3 -I` still cannot import it. This happens, for example,
   on a non-root runner without passwordless sudo. Install the package in your
