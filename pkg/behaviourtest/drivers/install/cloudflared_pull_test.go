@@ -52,6 +52,23 @@ func TestMarkCloudflaredPullFailure(t *testing.T) {
 				"docker.io/cloudflare/cloudflared: StatusCode: 502, <html>bad gateway</html>\n",
 			marked: true,
 		},
+		{
+			name: "blob download unavailable",
+			out: "Error: copying system image from manifest list: reading blob sha256:0123abcd: " +
+				"Error fetching blob: invalid status code from registry 503 (Service Unavailable)\n",
+			marked: true,
+		},
+		{
+			name: "blob download rate limited",
+			out: "Error: copying system image from manifest list: reading blob sha256:0123abcd: " +
+				"Error fetching blob: invalid status code from registry 429 (Too Many Requests)\n",
+			marked: true,
+		},
+		{
+			name: "blob download not found",
+			out: "Error: copying system image from manifest list: reading blob sha256:0123abcd: " +
+				"Error fetching blob: invalid status code from registry 404 (Not Found)\n",
+		},
 		{name: "name in use", out: cloudflaredNameInUseOut},
 		{
 			name: "manifest unknown",

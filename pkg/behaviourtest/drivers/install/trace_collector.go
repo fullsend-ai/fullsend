@@ -678,8 +678,10 @@ var imagePullStepRe = regexp.MustCompile(`(?i)initializing source |pinging conta
 
 // registryRefusalRe matches the registry's answer in such a line when it
 // refused the pull ("unauthorized"), rate-limited it ("toomanyrequests",
-// HTTP 429) or failed it with a server error (HTTP 5xx).
-var registryRefusalRe = regexp.MustCompile(`(?i)\bunauthorized\b|toomanyrequests|too many requests|(?:http status|statuscode):? (?:429|5\d\d)\b`)
+// HTTP 429) or failed it with a server error (HTTP 5xx). The status
+// follows "http status", "statuscode" or, in a blob download error,
+// "invalid status code from registry".
+var registryRefusalRe = regexp.MustCompile(`(?i)\bunauthorized\b|toomanyrequests|too many requests|(?:http status|statuscode):? (?:429|5\d\d)\b|invalid status code from registry (?:429|5\d\d)\b`)
 
 // markCloudflaredPullFailure marks err, the failed podman run of a
 // cloudflared container whose output is out, as infrastructure when a
