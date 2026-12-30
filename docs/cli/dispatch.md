@@ -12,7 +12,9 @@ Evaluate harness CEL triggers for one forge event and print the dispatch matrix
 schema number and exits without reading an event. The GitHub workflow uses
 this check before generating a custom-agent matrix. If it cannot confirm
 schema 5 or newer, it proceeds only when both configuration layers are known
-to set no trigger modes. The matrix format stays unchanged.
+to set no trigger modes. If `yq` cannot read a layer, the job reports the
+file and the diagnostic and stops before publishing a matrix. The matrix
+format stays unchanged.
 
 ## Usage
 

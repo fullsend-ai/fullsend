@@ -3271,6 +3271,14 @@ jobs:
           # may ignore trigger_modes, so only let it dispatch when both layers
           # are known to set no modes. Use the same null and invalid-key rules
           # as Detect CEL route opt-in, across all registered agents.
+          # Keep this sanitizer identical to the copies in the CEL route steps.
+          gha_text() {
+            local v
+            v=$(printf '%s' "$1" | LC_ALL=C tr -d '\000-\037\177')
+            v=${v//\%/%25}
+            while [[ "${v}" == *::* ]]; do v=${v//::/: :}; done
+            printf '%s' "${v}"
+          }
           if ! schema=$(fullsend dispatch --print-config-schema 2>/dev/null) ||
              [[ ! "$schema" =~ ^[1-9][0-9]*$ ]] || (( schema < 5 )); then
             # shellcheck disable=SC2016
@@ -3280,9 +3288,19 @@ jobs:
               | select($merge or tag != "!!map" or (keys | unique | length) != length or
                   (to_entries | any_c((.key != "manual" and .key != "human" and .key != "bot")
                     or (.value | tag != "!!null"))))] | length'
+            yq_err=$(mktemp)
+            trap 'rm -f "$yq_err"' EXIT
             for f in .fullsend/config.yaml .fullsend/config.base.yaml; do
               [[ -f "$f" ]] || continue
-              if ! count=$(yq "$mode_query" "$f" 2>/dev/null) || [[ "$count" != "0" ]]; then
+              if ! count=$(yq "$mode_query" "$f" 2>"$yq_err"); then
+                echo "::error::Harness dispatch: could not read $f with yq ($(gha_text "$(head -c 300 "$yq_err")"))"
+                exit 1
+              fi
+              if [[ ! "$count" =~ ^[0-9]+$ ]]; then
+                echo "::error::Harness dispatch: invalid yq result for $f. Expected one numeric trigger mode count."
+                exit 1
+              fi
+              if [[ "$count" != "0" ]]; then
                 echo "::error::Trigger modes require a dispatch CLI with config schema 5 or newer. Upgrade the CLI and workflow together."
                 exit 1
               fi

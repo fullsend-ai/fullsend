@@ -1050,20 +1050,24 @@ func TestHarnessDispatchTriggerModeSchema(t *testing.T) {
 	const agent = "agents:\n  - name: Lint\n    source: harness/lint.yaml\n"
 	const restricted = agent + "    trigger_modes: {manual: false}\n"
 	const matrix = `{"include":[{"agent":"Lint"}]}`
+	const upgrade = "config schema 5"
+	const failedYQ = "#!/bin/sh\nprintf 'cannot parse\\n::warning::100%%\\r\\n' >&2\nexit 1\n"
 	for _, tc := range []struct {
-		name, overlay, base, schema string
-		block                       bool
+		name, overlay, base, schema, yqStub, wantErr string
 	}{
-		{"old CLI returns a matrix", restricted, "", matrix, true},
-		{"unknown flag", restricted, "", "", true},
-		{"old schema in base", agent, restricted, "4", true},
-		{"malformed response", restricted, "", "5x", true},
-		{"unreadable base", agent, "agents: [", "4", true},
-		{"aliased suppression", "modes: &m {bot: false}\n" + agent + "    trigger_modes: *m\n", "", "4", true},
-		{"no modes", agent, "", "", false},
-		{"inherited defaults", agent + "    trigger_modes: {human: null}\n", "", "", false},
-		{"current CLI", restricted, "", "5", false},
-		{"newer CLI", agent, restricted, "10", false},
+		{"old CLI returns a matrix", restricted, "", matrix, "", upgrade},
+		{"unknown flag", restricted, "", "", "", upgrade},
+		{"old schema in base", agent, restricted, "4", "", upgrade},
+		{"malformed response", restricted, "", "5x", "", upgrade},
+		{"unreadable base", agent, "agents: [", "4", "", "could not read .fullsend/config.base.yaml with yq"},
+		{"yq diagnostic", agent, "", "4", failedYQ, "could not read .fullsend/config.yaml with yq (cannot parse: :warning: :100%25)"},
+		{"no count", agent, "", "4", "#!/bin/sh\nexit 0\n", "invalid yq result for .fullsend/config.yaml"},
+		{"multiple counts", agent, "", "4", "#!/bin/sh\nprintf '0\\n1\\n'\n", "invalid yq result for .fullsend/config.yaml"},
+		{"aliased suppression", "modes: &m {bot: false}\n" + agent + "    trigger_modes: *m\n", "", "4", "", upgrade},
+		{"no modes", agent, "", "", "", ""},
+		{"inherited defaults", agent + "    trigger_modes: {human: null}\n", "", "", "", ""},
+		{"current CLI", restricted, "", "5", failedYQ, ""},
+		{"newer CLI", agent, restricted, "10", "", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -1082,6 +1086,9 @@ else
 fi
 `
 			require.NoError(t, os.WriteFile(filepath.Join(dir, "fullsend"), []byte(stub), 0o755))
+			if tc.yqStub != "" {
+				require.NoError(t, os.WriteFile(filepath.Join(dir, "yq"), []byte(tc.yqStub), 0o755))
+			}
 			outPath := filepath.Join(dir, "output")
 			require.NoError(t, os.WriteFile(outPath, nil, 0o644))
 			cmd := exec.Command("bash", "-c", script)
@@ -1091,9 +1098,13 @@ fi
 			log, err := cmd.CombinedOutput()
 			out, readErr := os.ReadFile(outPath)
 			require.NoError(t, readErr)
-			if tc.block {
+			if tc.wantErr != "" {
 				require.Error(t, err)
-				assert.Contains(t, string(log), "config schema 5")
+				assert.Contains(t, string(log), tc.wantErr)
+				if tc.wantErr != upgrade {
+					assert.NotContains(t, string(log), upgrade)
+					assert.NotContains(t, string(log), "::warning::")
+				}
 				assert.Empty(t, out, "never publish a matrix from an incompatible CLI")
 				return
 			}
@@ -1341,18 +1352,19 @@ func TestValidateAgentsConfigStepTracksHasSettingsFields(t *testing.T) {
 	}
 }
 
-// TestCELRouteSanitizerCopiesMatch keeps the gha_text copies in the CEL
-// route steps identical.
+// Keep the gha_text copies in the route and harness steps identical.
 func TestCELRouteSanitizerCopiesMatch(t *testing.T) {
-	var defs []string
-	for _, step := range []string{"Detect CEL route opt-in", "Evaluate CEL route", "Finalize stage"} {
-		script := extractReusableDispatchStepScript(t, "route", step)
+	definition := func(job, step string) string {
+		t.Helper()
+		script := extractReusableDispatchStepScript(t, job, step)
 		start := strings.Index(script, "gha_text() {")
 		require.GreaterOrEqual(t, start, 0, "step %q must define gha_text", step)
 		end := strings.Index(script[start:], "\n}\n")
 		require.Greater(t, end, 0)
-		defs = append(defs, script[start:start+end])
+		return script[start : start+end]
 	}
-	assert.Equal(t, defs[0], defs[1])
-	assert.Equal(t, defs[0], defs[2])
+	want := definition("route", "Detect CEL route opt-in")
+	assert.Equal(t, want, definition("route", "Evaluate CEL route"))
+	assert.Equal(t, want, definition("route", "Finalize stage"))
+	assert.Equal(t, want, definition("harness-dispatch", "Run fullsend dispatch"))
 }
