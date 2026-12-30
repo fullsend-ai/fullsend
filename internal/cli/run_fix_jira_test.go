@@ -798,6 +798,7 @@ func TestRunAgentFixJiraProviderGate(t *testing.T) {
 			body := tc.body
 			t.Run(platform+"/"+tc.status+"/"+tc.failure, func(t *testing.T) {
 				clearFixJiraEnvironment(t)
+				t.Setenv(envJiraOriginHMACKey, fixOriginTestKey)
 				t.Setenv("GITHUB_ACTIONS", "false")
 				t.Setenv("GITLAB_TOKEN", "stale-token")
 				t.Setenv(forge.SecretGitLabCoderToken, "selected-coder-token")
@@ -958,6 +959,7 @@ func TestRunAgentInvalidArtifactSettingsContinue(t *testing.T) {
 	}{{"ordinary fix", "fix", "No Jira origin", false}, {"jira-enabled", "fix", fixOriginBody, true}, {"non-fix agent", "code", "No Jira origin", false}} {
 		t.Run(tc.name, func(t *testing.T) {
 			clearFixJiraEnvironment(t)
+			t.Setenv(envJiraOriginHMACKey, fixOriginTestKey)
 			t.Setenv("GITHUB_ACTIONS", "false")
 			t.Setenv("GITHUB_EVENT_PATH", "")
 			t.Setenv("REPO_FULL_NAME", "org/repo")
