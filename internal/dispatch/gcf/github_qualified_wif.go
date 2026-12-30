@@ -151,7 +151,9 @@ func (e *QualifiedIdentityMismatchError) Error() string {
 // With Config.ExpectedIAMPolicyEtag set, it is a guarded create instead: the
 // provider must not exist on the first read and creation must not report
 // AlreadyExists (a matching provider is not accepted as this call's), and the
-// grant is bound to the project IAM policy revision with that etag. A
+// grant is bound to the project IAM policy revision with that etag. It
+// creates the provider only under the existing pool and never creates the
+// pool; a missing pool fails the provider create before any grant. A
 // different etag on the first read, or a conflict on the conditional write,
 // stops without granting access and is never retried against a newer
 // revision. If this call already created the provider, the error says so; it
@@ -216,10 +218,18 @@ func (p *Provisioner) ProvisionQualifiedGitHubRepoWIF(ctx context.Context) (*Qua
 	}
 
 	if existing == nil {
-		if err := p.gcpAPI.CreateWIFPool(ctx, projectNumber, pool, "Fullsend GitHub OIDC Pool"); err != nil {
-			return nil, fmt.Errorf("creating WIF pool: %w", err)
+		// A guarded create only adds the provider under the existing pool;
+		// it never creates the pool, so a missing pool fails the provider
+		// create before any IAM grant.
+		if !guarded {
+			if err := p.gcpAPI.CreateWIFPool(ctx, projectNumber, pool, "Fullsend GitHub OIDC Pool"); err != nil {
+				return nil, fmt.Errorf("creating WIF pool: %w", err)
+			}
 		}
 		if err := p.gcpAPI.CreateWIFProvider(ctx, projectNumber, pool, plan.ProviderID, desired); err != nil {
+			if guarded {
+				return nil, fmt.Errorf("creating WIF provider %s under existing pool %s (the pool is not created; no IAM binding was granted): %w", plan.ProviderID, pool, err)
+			}
 			return nil, fmt.Errorf("creating WIF provider: %w", err)
 		}
 		result.ProviderCreated = true

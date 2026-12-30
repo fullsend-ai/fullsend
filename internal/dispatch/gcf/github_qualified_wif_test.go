@@ -109,10 +109,26 @@ func TestProvisionQualifiedGitHubRepoWIF_GuardedCreate(t *testing.T) {
 		require.NoError(t, err)
 		assert.True(t, res.ProviderCreated)
 		assert.True(t, res.BindingGranted)
-		assert.Equal(t, []string{"GetProjectNumber", "GetWIFProvider", "GetProjectIAMRoleBindings", "CreateWIFPool", "CreateWIFProvider", "SetProjectIAMBindingValidated"}, fake.calls)
+		assert.Equal(t, []string{"GetProjectNumber", "GetWIFProvider", "GetProjectIAMRoleBindings", "CreateWIFProvider", "SetProjectIAMBindingValidated"}, fake.calls)
+		assert.NotContains(t, fake.calls, "CreateWIFPool")
 		assert.True(t, fake.lastWIFProviderConfig.RejectExisting)
 		require.Len(t, fake.projectIAMBindings, 1)
 		assert.Equal(t, qualifiedTestPrincipal, fake.projectIAMBindings[0].Member)
+	})
+
+	t.Run("missing parent pool fails without creating the pool or granting IAM", func(t *testing.T) {
+		fake := newFakeGCFClient()
+		fake.projectIAMEtag = "E1"
+		fake.errs = map[string]error{"CreateWIFProvider": errors.New("unexpected status 404 creating WIF provider: pool not found")}
+		res, err := newGuardedQualifiedTestProvisioner(fake, "E1").ProvisionQualifiedGitHubRepoWIF(context.Background())
+		require.Error(t, err)
+		assert.Nil(t, res)
+		assert.Contains(t, err.Error(), "pool not found")
+		assert.Contains(t, err.Error(), "the pool is not created")
+		assert.Equal(t, []string{"GetProjectNumber", "GetWIFProvider", "GetProjectIAMRoleBindings", "CreateWIFProvider"}, fake.calls)
+		assert.NotContains(t, fake.calls, "CreateWIFPool")
+		assert.NotContains(t, fake.calls, "SetProjectIAMBindingValidated")
+		assert.Empty(t, fake.projectIAMBindings)
 	})
 
 	t.Run("unguarded create does not reject an existing provider", func(t *testing.T) {

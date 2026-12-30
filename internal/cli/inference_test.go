@@ -1344,6 +1344,20 @@ func TestRunInferenceProvisionQualified(t *testing.T) {
 		require.NoError(t, err)
 		assert.Contains(t, buf.String(), "WIF infrastructure ready")
 		assert.Equal(t, 1, gcf.ProjectIAMBindingCount(client))
+		assert.NotContains(t, gcf.RecordedCalls(client), "CreateWIFPool")
+	})
+
+	t.Run("guarded create with a missing parent pool grants no IAM", func(t *testing.T) {
+		client := gcf.NewFakeGCFClient(
+			gcf.WithFakeProjectIAMEtag("E1"),
+			gcf.WithFakeErrors(map[string]error{"CreateWIFProvider": errors.New("unexpected status 404 creating WIF provider: pool not found")}),
+		)
+		cmd, buf := newProvisionCmd()
+		err := runInferenceProvisionQualified(cmd, ui.New(buf), "acme/widget", "my-project", "fullsend-inference", "E1", client, newFakeServiceUsage())
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "pool not found")
+		assert.Equal(t, []string{"GetProjectNumber", "GetWIFProvider", "GetProjectIAMRoleBindings", "CreateWIFProvider"}, gcf.RecordedCalls(client))
+		assert.Equal(t, 0, gcf.ProjectIAMBindingCount(client))
 	})
 
 	t.Run("guarded create with stale etag makes no writes", func(t *testing.T) {
