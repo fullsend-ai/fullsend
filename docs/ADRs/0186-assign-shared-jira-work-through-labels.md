@@ -83,7 +83,12 @@ the setting, nothing changes.
    leads, a repository dispatches nothing for that issue.
 3. **Lead failures are bounded.** The next elected lead retries a temporary
    failure. A fatal failure, or five failed turns, stops the step with
-   `needs-human` and a comment. A new request starts fresh.
+   `needs-human` and a comment. A new request starts fresh. If no eligible
+   repository has taken the lead one lease after registration closes, or after
+   the last lease expired, any candidate's poller stops the step the same way,
+   with a comment that no eligible lead is available; every poller also logs
+   a warning. The label add is idempotent, and the comment is posted only while
+   the label is absent, with the same best effort as the lock.
 4. **Code needs a target.** The code agent runs only in target repositories:
    those in `force-target:`, else the repository in the ADR 0176 field, else
    those in `target:`. Other agents are unaffected. Code failures are not
@@ -94,7 +99,13 @@ the setting, nothing changes.
    original addition of `fs:code:ready` in Jira's changelog, not on the
    current labels. Until targets are set, each repository keeps its checkpoint
    before that addition, for at most the backfill window. Its own checkpoint
-   makes it act on the request once. No agent repeats the request, so the
+   gives at-least-once delivery, as for all polling
+   ([ADR 0063](0063-polling-based-work-discovery.md),
+   [ADR 0132](0132-occurrence-aware-shared-poller-state.md)): the same addition
+   is dispatched again only if the poller persists the dispatch and then fails
+   to save its checkpoint. That cycle fails visibly, and
+   [ADR 0106](0106-serialize-agent-runs-and-coalesce-subsequent-events.md)
+   runs the second run after the first. No agent repeats the request, so the
    existing dispatch authorization applies unchanged and
    [ADR 0172](0172-let-bot-added-labels-start-agents-on-jira.md) needs no
    exception. On an issue without a target, it starts `repo-finder` first.
@@ -103,7 +114,10 @@ the setting, nothing changes.
    supports them; otherwise it asks a person. Repository content is untrusted
    input. It reads with operator-supplied read-only tokens, and names a
    candidate it cannot read.
-7. **Private repositories stay private.** Only private repositories may lead.
+7. **Private repositories stay private.** If any candidate is private, only
+   private repositories may lead. Otherwise a public repository may lead,
+   because no private name is at stake; a private repository that registers
+   later cannot join a step that has already started.
    The poller drops the coordination labels from every dispatched event and,
    for a public repository, removes private repository names from comments and
    other agent context. `repo-finder` names only public repositories in its
@@ -135,6 +149,12 @@ covered, because fullsend does not read Jira for it.
 - The lock is best effort, because Jira has no conditional update. A rare double
   run wastes tokens and can add a second comment; the check before writing leaves
   only a brief window in which both could set targets.
+- Delivery is at least once. A failed checkpoint write can start a second code
+  run in the same target, so code runs must stay safe to repeat, as ADR 0063
+  already expects.
+- A project needs a private candidate that keeps polling if any candidate is
+  private. When none takes the lead, the step waits for a person with
+  `needs-human`, rather than falling back to a public repository.
 - Repositories that poll less often than every 10 minutes, such as on GitLab.com
   Free, can miss the initial 15-minute registration wait and are supported only
   with a longer wait.
