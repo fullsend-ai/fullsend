@@ -215,7 +215,7 @@ func resetScenarioWorld(w *world.World) {
 	w.ScenarioName = ""
 	w.ScenarioURI = ""
 	w.SavedLogRunIDs = nil
-	w.SandboxDNSPreflightFailed = false
+	w.SandboxDNSJobs = nil
 	w.DummyOps = nil
 	w.IssueNumber = 0
 	w.IssueTitle = ""

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -281,8 +282,8 @@ func writeWorkflowRunLogs(ctx context.Context, w *world.World, label string, run
 
 // writeFetchedWorkflowRunLogs is writeWorkflowRunLogs for the result of a
 // GetRunLogs call the caller already made. Logs of a run that did not
-// succeed and that show the sandbox DNS pre-flight failure set
-// w.SandboxDNSPreflightFailed (see markSandboxDNSPreflight).
+// succeed and that show the sandbox DNS pre-flight failure are recorded in
+// w.SandboxDNSJobs (see sandboxDNSCaused).
 func writeFetchedWorkflowRunLogs(w *world.World, label string, run *forge.WorkflowRun, logs string, fetchErr error) (string, error) {
 	// Checked before anything can fail, so a write error cannot lose the
 	// evidence. A successful run that merely contains the text says
@@ -291,7 +292,10 @@ func writeFetchedWorkflowRunLogs(w *world.World, label string, run *forge.Workfl
 	// as soon as the agent's job fails, while the run itself may still be
 	// in progress.
 	if fetchErr == nil && run.Conclusion != "success" && strings.Contains(logs, sandboxDNSPreflightMarker) {
-		w.SandboxDNSPreflightFailed = true
+		if w.SandboxDNSJobs == nil {
+			w.SandboxDNSJobs = make(map[int]map[int]bool)
+		}
+		w.SandboxDNSJobs[run.ID] = sandboxDNSJobs(logs)
 	}
 	// Both forge clients return an empty string and no error when the run
 	// has no jobs to read (for example a run that has not started any job).
@@ -579,12 +583,12 @@ func logRedacted(w *world.World, format string, args ...any) {
 // is scenarioErr, except when the dispatch diagnostics find that the
 // waited-for workflow never ran at all in a repo installed fresh for
 // this scenario: the error is then marked infrastructure (see
-// markFreshRepoNoRun, #9779), or when a saved workflow run log shows the
-// agent run's GitHub API pre-flight check failing on DNS in its sandbox:
-// the error is then marked infrastructure too (see
-// markSandboxDNSPreflight, #10334). Without BEHAVIOUR_ARTIFACT_DIR no
-// diagnostics run and no logs are read, so scenarioErr is returned
-// unchanged.
+// markFreshRepoNoRun, #9779), or when the scenario failed because of a
+// workflow run whose saved log shows the agent run's GitHub API pre-flight
+// check failing on DNS in its sandbox: the error is then marked
+// infrastructure too (see markSandboxDNSPreflight, #10334). Without
+// BEHAVIOUR_ARTIFACT_DIR no diagnostics run and no logs are read, so
+// scenarioErr is returned unchanged.
 func CollectFailureLogs(ctx context.Context, w *world.World, scenarioErr error) error {
 	if w == nil {
 		return scenarioErr
@@ -624,11 +628,11 @@ func CollectFailureLogs(ctx context.Context, w *world.World, scenarioErr error) 
 		repo = w.Org + "/" + w.RepoName
 	}
 
-	// Run-log collection records whether any saved log shows the sandbox
-	// DNS pre-flight failure, so the mark is decided after it.
+	// Run-log collection records which saved logs show the sandbox DNS
+	// pre-flight failure, so the mark is decided after it.
 	runLogs := collectScenarioRunLogs(ctx, w)
 	var classification string
-	if w.SandboxDNSPreflightFailed {
+	if sandboxDNSCaused(recordErr, w.SandboxDNSJobs) {
 		var marked bool
 		recordErr, marked = markSandboxDNSPreflight(recordErr)
 		if marked {
@@ -701,14 +705,68 @@ const sandboxDNSPreflightMarker = "GitHub API unreachable from sandbox (DNS reso
 // markSandboxDNSPreflight gives the scenario error.
 const sandboxDNSPreflightReason = "sandbox: GitHub API DNS resolution failed"
 
+// jobLogHeading matches the line each forge client writes before a job's log:
+// "=== name (job 1) [completed/failure] ===" (GitHub),
+// "=== job 1: name (failure) ===" (Forgejo) and "=== Job 1 (name) ==="
+// (GitLab, which gives no result). failedJobHeading matches those that name
+// a failed job.
+var (
+	jobLogHeading    = regexp.MustCompile(`(?m)^=== (?:[jJ]ob (\d+)\b|.* \(job (\d+)\) \[).* ===$`)
+	failedJobHeading = regexp.MustCompile(`[/(](?:failure|timed_out|startup_failure)[\])] ===$`)
+)
+
+// sandboxDNSJobs returns the jobs in logs that failed or whose log shows the
+// sandbox DNS pre-flight failure, each with whether its own log shows it.
+func sandboxDNSJobs(logs string) map[int]bool {
+	jobs := make(map[int]bool)
+	heads := jobLogHeading.FindAllStringSubmatchIndex(logs, -1)
+	for i, h := range heads {
+		end := len(logs)
+		if i+1 < len(heads) {
+			end = heads[i+1][0]
+		}
+		id := h[2:4]
+		if id[0] < 0 {
+			id = h[4:6]
+		}
+		job, err := strconv.Atoi(logs[id[0]:id[1]])
+		shows := strings.Contains(logs[h[1]:end], sandboxDNSPreflightMarker)
+		if err == nil && (shows || failedJobHeading.MatchString(logs[h[0]:h[1]])) {
+			jobs[job] = jobs[job] || shows
+		}
+	}
+	return jobs
+}
+
+// sandboxDNSCaused reports whether err is a failed workflow run or job
+// (ci.RunFailure) that the sandbox DNS failure explains: the job the driver
+// waited for shows it, or, when the driver only saw the run fail, every
+// failed job of that run does. A DNS failure in another run or job says
+// nothing about err, so it stays a line in the saved logs: an assertion that
+// failed next to it must not earn a retry.
+func sandboxDNSCaused(err error, runs map[int]map[int]bool) bool {
+	var failure *ci.RunFailure
+	if !errors.As(err, &failure) {
+		return false
+	}
+	jobs := runs[failure.RunID]
+	if failure.JobID != 0 {
+		return jobs[failure.JobID]
+	}
+	for _, shows := range jobs {
+		if !shows {
+			return false
+		}
+	}
+	return len(jobs) > 0
+}
+
 // markSandboxDNSPreflight marks err infrastructure. The caller has
-// established that the logs of an unsuccessful workflow run of the scenario
-// show the agent run's GitHub API pre-flight check failing on DNS in its
-// sandbox (World.SandboxDNSPreflightFailed). The fault can last as long
-// as one sandbox, past the pre-flight's own retries, so the suite's
-// single retry reruns the scenario on a fresh sandbox (#10334). The mark
-// is scenario-wide, so like markFreshRepoNoRun it costs at most that
-// one retry for a scenario that also had another failure.
+// established that a workflow run or job that failed the scenario did so
+// because its GitHub API pre-flight check failed on DNS in its sandbox
+// (sandboxDNSCaused). The fault can last as long as one sandbox, past the
+// pre-flight's own retries, so the suite's single retry reruns the scenario
+// on a fresh sandbox (#10334).
 //
 // An err already marked is returned as it is, and an err with a joined
 // branch anywhere in its chain is returned unmarked, for the same reason

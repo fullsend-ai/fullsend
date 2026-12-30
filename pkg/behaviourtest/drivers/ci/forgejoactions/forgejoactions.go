@@ -259,7 +259,7 @@ func (d *Driver) WaitForWorkflow(ctx context.Context, owner, repo, workflowFile 
 		return nil, &ci.NotDispatchedError{WorkflowFile: workflowFile, Event: event, Detail: listErrs.describe("polls")}
 	}
 	if matched.Status == "completed" && matched.Conclusion != "success" {
-		return nil, fmt.Errorf("workflow %s run %d concluded with %q during dispatch", workflowFile, matched.ID, matched.Conclusion)
+		return nil, &ci.RunFailure{RunID: matched.ID, Err: fmt.Errorf("workflow %s run %d concluded with %q during dispatch", workflowFile, matched.ID, matched.Conclusion)}
 	}
 
 	var getErrs pollErrors
@@ -281,7 +281,7 @@ func (d *Driver) WaitForWorkflow(ctx context.Context, owner, repo, workflowFile 
 				return replacement, nil
 			}
 		}
-		return run, fmt.Errorf("workflow %s run %d concluded with %q (%s)", workflowFile, run.ID, run.Conclusion, run.HTMLURL)
+		return run, &ci.RunFailure{RunID: run.ID, Err: fmt.Errorf("workflow %s run %d concluded with %q (%s)", workflowFile, run.ID, run.Conclusion, run.HTMLURL)}
 	}
 	return nil, fmt.Errorf("workflow %s run %d did not complete within deadline%s", workflowFile, matched.ID, getErrs.describe("polls"))
 }
@@ -695,7 +695,7 @@ func (d *Driver) WaitForHarnessAgent(ctx context.Context, owner, repo, agent str
 				return &found, true, nil
 			case state == agentFailed:
 				failed := r
-				return &failed, true, fmt.Errorf("harness agent %q: workflow run %d concluded with %q (url=%s)", agent, r.ID, r.Conclusion, r.HTMLURL)
+				return &failed, true, &ci.RunFailure{RunID: r.ID, Err: fmt.Errorf("harness agent %q: workflow run %d concluded with %q (url=%s)", agent, r.ID, r.Conclusion, r.HTMLURL)}
 			}
 		}
 		return nil, false, nil
@@ -733,7 +733,7 @@ func (d *Driver) WaitForHarnessAgentRound(ctx context.Context, owner, repo, agen
 				return &found, true, nil
 			case state == agentFailed:
 				failed := r
-				return &failed, true, fmt.Errorf("harness agent %q: workflow run %d concluded with %q (url=%s)", agent, r.ID, r.Conclusion, r.HTMLURL)
+				return &failed, true, &ci.RunFailure{RunID: r.ID, Err: fmt.Errorf("harness agent %q: workflow run %d concluded with %q (url=%s)", agent, r.ID, r.Conclusion, r.HTMLURL)}
 			}
 		}
 		return nil, false, nil
