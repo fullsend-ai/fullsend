@@ -280,8 +280,10 @@ jobs:
           BEHAVIOUR_INSTALL_MODE: per-repo
           BEHAVIOUR_ARTIFACT_DIR: ${{ runner.temp }}/behaviour-artifacts
           # Refuse the infra retry after a 50m attempt 1, so attempt 2 (up to
-          # its own 45m -timeout) still finishes inside timeout-minutes.
-          INFRA_RETRY_MAX_ATTEMPT1_SECONDS: "3000"
+          # its own 45m -timeout) still finishes inside timeout-minutes. The
+          # runner warm-up above can take 5m of that time, so while it is on
+          # the limit is 45m.
+          INFRA_RETRY_MAX_ATTEMPT1_SECONDS: ${{ github.event_name == 'merge_group' && vars.E2E_RUNNER_WARMUP == 'true' && '2700' || '3000' }}
           E2E_GCP_PROJECT_ID: ${{ secrets.E2E_GCP_PROJECT_ID }}
           E2E_GCP_WIF_PROVIDER: ${{ secrets.E2E_GCP_WIF_PROVIDER }}
           # Inference gateway BTs (#8280): the E2E test gateway URL (embeds
