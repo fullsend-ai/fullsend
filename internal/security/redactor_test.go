@@ -236,3 +236,32 @@ func TestSecretRedactor_KeyBodySurvivesBrokenMarker(t *testing.T) {
 		assert.Contains(t, out, structural)
 	})
 }
+
+// TestSensitiveKey pins the shared key rule the runtimes apply to JSON keys.
+// It matches a word anywhere in the name, case-insensitively. "author" and
+// "authors" match too, through "auth": the rule has no exemption, and a
+// caller that must keep an author field readable exempts it itself (the
+// transcript redactor's sensitiveTranscriptKey does).
+func TestSensitiveKey(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		key  string
+		want bool
+	}{
+		{"github_token", true},
+		{"database_password", true},
+		{"aws_secret_access_key", true},
+		{"Authorization", true},
+		{"API_KEY", true},
+		{"credentials", true},
+		{"author", true},
+		{"authors", true},
+		{"message", false},
+		{"role", false},
+		{"type", false},
+		{"stopReason", false},
+		{"", false},
+	} {
+		assert.Equal(t, tc.want, SensitiveKey(tc.key), "SensitiveKey(%q)", tc.key)
+	}
+}

@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -94,9 +95,46 @@ func outputWithEarlierTranscript(t *testing.T) string {
 	return outDir
 }
 
-// Keys are in sorted order, the order redaction writes them back in, so a
-// saved transcript compares equal to it.
-const fakeTranscriptBody = `{"message":{"role":"assistant","stopReason":"stop"},"type":"message"}` + "\n"
+// fakeTranscriptBody is a one-line transcript with a credential field whose
+// value has no credential shape, so only its key gets it masked. Its keys are
+// not in sorted order: redaction writes them back sorted, and
+// assertFakeTranscript checks what it means, not the bytes.
+const fakeTranscriptBody = `{"type":"message","api_token":"opaque-fake-transcript-value","message":{"stopReason":"stop","role":"assistant"}}` + "\n"
+
+// assertFakeTranscript checks a saved copy of fakeTranscriptBody: one JSON
+// line with the credential field masked and every other field intact.
+func assertFakeTranscript(t *testing.T, path string) {
+	t.Helper()
+	data := readFileString(t, path)
+	assert.Equal(t, 1, strings.Count(data, "\n"), "the line structure is kept")
+	var got map[string]any
+	require.NoError(t, json.Unmarshal([]byte(data), &got), "the saved transcript is JSON")
+	assert.Equal(t, map[string]any{
+		"type":      "message",
+		"api_token": "***",
+		"message":   map[string]any{"role": "assistant", "stopReason": "stop"},
+	}, got)
+}
+
+// assertOutputHolds checks an output directory from outputWithEarlierTranscript:
+// the earlier transcript untouched and, beside it, exactly the named saved
+// transcripts, each a redacted copy of fakeTranscriptBody.
+func assertOutputHolds(t *testing.T, outDir string, saved ...string) {
+	t.Helper()
+	want := append([]string{"triage-earlier.jsonl"}, saved...)
+	entries, err := os.ReadDir(outDir)
+	require.NoError(t, err)
+	var got []string
+	for _, e := range entries {
+		require.True(t, e.Type().IsRegular(), "%s is not a regular file", e.Name())
+		got = append(got, e.Name())
+	}
+	assert.ElementsMatch(t, want, got)
+	assert.Equal(t, "kept\n", readFileString(t, filepath.Join(outDir, "triage-earlier.jsonl")))
+	for _, name := range saved {
+		assertFakeTranscript(t, filepath.Join(outDir, name))
+	}
+}
 
 // TestClaudeExtractTranscripts_RefusesADirectorySource covers a transcript
 // path replaced with a directory: nothing it holds reaches outputDir, the
@@ -112,11 +150,10 @@ func TestClaudeExtractTranscripts_RefusesADirectorySource(t *testing.T) {
 	outDir := outputWithEarlierTranscript(t)
 	require.NoError(t, ClaudeRuntime{}.ExtractTranscripts("sb", "triage", outDir, ""))
 
-	assertDirHolds(t, outDir, map[string]string{
-		"triage-earlier.jsonl": "kept\n",
-		"triage-bbbb.jsonl":    fakeTranscriptBody,
-	})
-	assert.Contains(t, readFileString(t, logPath), "-type f -name '*.jsonl'",
+	assertOutputHolds(t, outDir, "triage-bbbb.jsonl")
+	// The config dir is shell-quoted, as pi's sessions dir is.
+	assert.Contains(t, readFileString(t, logPath),
+		"find "+shellQuote(ClaudeRuntime{}.ConfigDir())+" -type f -name '*.jsonl' -print0",
 		"only regular files are listed")
 }
 
@@ -134,10 +171,7 @@ func TestPiExtractTranscripts_RefusesADirectorySource(t *testing.T) {
 	outDir := outputWithEarlierTranscript(t)
 	require.NoError(t, r.ExtractTranscripts("sb", "triage", outDir, ""))
 
-	assertDirHolds(t, outDir, map[string]string{
-		"triage-earlier.jsonl": "kept\n",
-		"triage-bbbb.jsonl":    fakeTranscriptBody,
-	})
+	assertOutputHolds(t, outDir, "triage-bbbb.jsonl")
 	log := readFileString(t, logPath)
 	assert.Contains(t, log, "find '"+r.piSessionsDir()+"' -type f -name '*.jsonl' -print0")
 	// The usage-file probe asks for a regular, non-symlink, non-empty file.
@@ -156,10 +190,7 @@ func TestPiExtractTranscripts_RefusesADirectoryUsageFile(t *testing.T) {
 	outDir := outputWithEarlierTranscript(t)
 	require.NoError(t, r.ExtractTranscripts("sb", "triage", outDir, ""))
 
-	assertDirHolds(t, outDir, map[string]string{
-		"triage-earlier.jsonl": "kept\n",
-		"triage-bbbb.jsonl":    fakeTranscriptBody,
-	})
+	assertOutputHolds(t, outDir, "triage-bbbb.jsonl")
 }
 
 // TestOpenCodeExtractTranscripts_RefusesADirectorySource covers the tee'd
@@ -174,7 +205,7 @@ func TestOpenCodeExtractTranscripts_RefusesADirectorySource(t *testing.T) {
 	outDir := outputWithEarlierTranscript(t)
 	require.NoError(t, OpenCodeRuntime{}.ExtractTranscripts("sb", "triage", outDir, ""))
 
-	assertDirHolds(t, outDir, map[string]string{"triage-earlier.jsonl": "kept\n"})
+	assertOutputHolds(t, outDir)
 	q := shellQuote(remote)
 	assert.Contains(t, readFileString(t, logPath), "test -f "+q+" && test ! -L "+q+" && echo found",
 		"a symlink is not reported as the transcript")
@@ -203,10 +234,7 @@ func TestClaudeExtractTranscripts_RefusesASymlinkArrival(t *testing.T) {
 
 	outDir := outputWithEarlierTranscript(t)
 	require.NoError(t, ClaudeRuntime{}.ExtractTranscripts("sb", "triage", outDir, ""))
-	assertDirHolds(t, outDir, map[string]string{
-		"triage-earlier.jsonl": "kept\n",
-		"triage-bbbb.jsonl":    fakeTranscriptBody,
-	})
+	assertOutputHolds(t, outDir, "triage-bbbb.jsonl")
 	assert.Equal(t, "runner\n", readFileString(t, target))
 }
 
@@ -221,10 +249,7 @@ func TestPiExtractTranscripts_RefusesASymlinkArrival(t *testing.T) {
 
 	outDir := outputWithEarlierTranscript(t)
 	require.NoError(t, r.ExtractTranscripts("sb", "triage", outDir, ""))
-	assertDirHolds(t, outDir, map[string]string{
-		"triage-earlier.jsonl": "kept\n",
-		"triage-bbbb.jsonl":    fakeTranscriptBody,
-	})
+	assertOutputHolds(t, outDir, "triage-bbbb.jsonl")
 	assert.Equal(t, "runner\n", readFileString(t, target))
 }
 
@@ -237,6 +262,6 @@ func TestOpenCodeExtractTranscripts_RefusesASymlinkArrival(t *testing.T) {
 
 	outDir := outputWithEarlierTranscript(t)
 	require.NoError(t, OpenCodeRuntime{}.ExtractTranscripts("sb", "triage", outDir, ""))
-	assertDirHolds(t, outDir, map[string]string{"triage-earlier.jsonl": "kept\n"})
+	assertOutputHolds(t, outDir)
 	assert.Equal(t, "runner\n", readFileString(t, target))
 }

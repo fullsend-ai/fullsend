@@ -196,5 +196,22 @@ func TestQuoteForLog(t *testing.T) {
 	assert.Equal(t, `"plain/path"`, QuoteForLog("plain/path"))
 	wrapped := logSafeError{&os.PathError{Op: "unlinkat", Path: "a\nb", Err: os.ErrPermission}}
 	assert.ErrorIs(t, wrapped, os.ErrPermission)
-	assert.Equal(t, `"unlinkat a\nb: permission denied"`, wrapped.Error())
+	assert.Equal(t, `"unlinkat a b: permission denied"`, wrapped.Error())
+}
+
+// QuoteForLog breaks up "##[" but leaves "::" whole, and sanitizeOutput does
+// the reverse. pathForLog, and logSafeError through it, break up both.
+func TestPathForLog_BreaksBothWorkflowCommandForms(t *testing.T) {
+	t.Parallel()
+	for _, s := range []string{"::warning file=x::evil", "##[warning]evil", "a::b##[c\nd"} {
+		got := pathForLog(s)
+		assert.NotContains(t, got, "::", s)
+		assert.NotContains(t, got, "##[", s)
+		assertOneSafeLogLine(t, got)
+
+		wrapped := logSafeError{errors.New("open " + s + ": permission denied")}
+		assert.NotContains(t, wrapped.Error(), "::", s)
+		assert.NotContains(t, wrapped.Error(), "##[", s)
+	}
+	assert.Equal(t, `": :warning file=x: :evil"`, pathForLog("::warning file=x::evil"))
 }
