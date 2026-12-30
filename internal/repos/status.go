@@ -165,6 +165,12 @@ type RepoStatus struct {
 	// drift: polling keeps working, but the managed polling schedules run
 	// these jobs on the protected default branch.
 	GitLabUnrelatedCIWork []string `json:"gitlab_unrelated_ci_work,omitempty"`
+
+	// ManifestProtection reports the ADR 0101 privileged apply
+	// prerequisites for a GitHub repository that declares code_owners. It
+	// is informational and adds no drift: an admin establishes the
+	// ruleset, not install.
+	ManifestProtection *ManifestProtectionStatus `json:"manifest_protection,omitempty"`
 }
 
 // StatusSummary provides aggregate counts across all repos.
@@ -463,6 +469,9 @@ func checkRepoStatus(ctx context.Context, cfg ResolvedConfig, dcfg DriftConfig, 
 		}
 		// A partial earlier installation can leave vendored assets behind.
 		checkStaleVendoredAssets(ctx, cfg, dcfg, resolver, true, &status)
+		if status.Error == "" {
+			checkCodeOwners(ctx, cfg, &status)
+		}
 		return status
 	}
 	status.Installed = true
@@ -577,6 +586,11 @@ func checkRepoStatus(ctx context.Context, cfg ResolvedConfig, dcfg DriftConfig, 
 	}
 
 	checkStaleVendoredAssets(ctx, cfg, dcfg, resolver, !workflowPresent, &status)
+	if status.Error != "" {
+		return status
+	}
+
+	checkCodeOwners(ctx, cfg, &status)
 	if status.Error != "" {
 		return status
 	}

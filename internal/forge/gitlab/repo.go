@@ -757,6 +757,11 @@ func (c *LiveClient) CreateOrUpdateFileOnBranch(ctx context.Context, owner, repo
 	return nil
 }
 
+// ReadFirstRegularFile is only supported for GitHub.
+func (c *LiveClient) ReadFirstRegularFile(context.Context, string, string, []string) (string, []byte, error) {
+	return "", nil, forge.ErrNotSupported
+}
+
 func (c *LiveClient) GetFileContent(ctx context.Context, owner, repo, path string) ([]byte, error) {
 	return c.GetFileContentAtRef(ctx, owner, repo, path, "HEAD")
 }

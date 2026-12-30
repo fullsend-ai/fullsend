@@ -73,6 +73,7 @@ fullsend
 │   │   ├── --scaffold-fork <owner/repo>     #   Use an existing fork for one --scaffold-only target
 │   │   ├── --force                          #   Allow scaffold ref downgrades
 │   │   ├── --reactivate-schedules           #   Re-enable disabled GitLab pipeline schedules
+│   │   ├── --require-manifest-protection    #   Refuse a repo whose rulesets the caller can't bypass don't protect repos.yaml with code owner review
 │   │   ├── --vertex-project <id>            #   GCP project ID for Vertex inference (else declared inference.project; never in repos.yaml)
 │   │   ├── --vertex-wif-provider <path>     #   Full WIF provider resource name (else declared inference.wif_provider; skips per-repo derivation)
 │   │   ├── --openai-api-key <key>           #   FULLSEND_OPENAI_API_KEY for openai-api-key repos (CLI-only; never in repos.yaml)

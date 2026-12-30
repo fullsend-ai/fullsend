@@ -234,3 +234,40 @@ func TestRunReposInstallJSON_TraceKeyRefusalIsReportedAsSkipped(t *testing.T) {
 	assert.Equal(t, installOutcomeInstalled, web2.Outcome)
 	assert.Equal(t, installJSONSummary{Installed: 1, Skipped: 1}, rep.Summary)
 }
+
+// A manifest-protection refusal must reach --json: the refused repository
+// is reported with a failed outcome and counted in summary.failed instead
+// of being omitted while the text summary still says "1 repos failed".
+func TestRunReposInstallJSON_ManifestProtectionRefusalIsReportedAsFailed(t *testing.T) {
+	manifestYAML := `version: 1
+defaults:
+  inference:
+    auth: vertex-wif
+github:
+  mint_url: https://mint.example.com
+  fullsend_ref: v1.0.0
+  repos:
+    - name: acme/api
+      code_owners:
+        - "@acme/admins"
+`
+	path := writeTestManifest(t, manifestYAML)
+	fc := newInstallFakeClient("acme/api")
+
+	opts := githubManagedInstallOpts(path, fc)
+	opts.requireManifestProtection = true
+
+	doc, _, err := runInstallJSONCaptured(t, opts)
+	require.EqualError(t, err, "1 repos failed")
+
+	rep := decodeInstallReport(t, doc)
+	assert.False(t, rep.Success)
+	require.Len(t, rep.Repos, 1, "the refused repository is reported: %+v", rep.Repos)
+	api := rep.Repos[0]
+	assert.Equal(t, "acme", api.Owner)
+	assert.Equal(t, "api", api.Name)
+	assert.Equal(t, "github", api.Forge)
+	assert.Equal(t, installOutcomeFailed, api.Outcome)
+	assert.Contains(t, api.Error, "no active ruleset on main requires a pull request with code owner review")
+	assert.Equal(t, installJSONSummary{Failed: 1}, rep.Summary)
+}

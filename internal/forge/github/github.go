@@ -1840,6 +1840,23 @@ type treeEntryInfo struct {
 // result. When a directory listing along a path is itself truncated, it
 // returns an error rather than treat the path as absent.
 func (c *LiveClient) resolveTreePaths(ctx context.Context, owner, repo, rootSHA string, paths []string) (map[string]treeEntryInfo, error) {
+	lookup := c.treePathLookup(ctx, owner, repo, rootSHA, false)
+	resolved := make(map[string]treeEntryInfo, len(paths))
+	for _, p := range paths {
+		entry, ok, err := lookup(p)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			resolved[p] = entry
+		}
+	}
+	return resolved, nil
+}
+
+// treePathLookup caches directory listings for lookups in one immutable tree.
+// Regular-file lookups also reject symbolic links along the requested path.
+func (c *LiveClient) treePathLookup(ctx context.Context, owner, repo, rootSHA string, requireRegular bool) func(string) (treeEntryInfo, bool, error) {
 	type dirEntry struct {
 		typ  string
 		sha  string
@@ -1866,6 +1883,9 @@ func (c *LiveClient) resolveTreePaths(ctx context.Context, owner, repo, rootSHA 
 		if tree.Truncated {
 			return nil, fmt.Errorf("tree listing for %q too large (truncated); cannot diff", "/"+dir)
 		}
+		if tree.Tree == nil {
+			return nil, fmt.Errorf("missing tree listing for %q", "/"+dir)
+		}
 		entries := make(map[string]dirEntry, len(tree.Tree))
 		for _, e := range tree.Tree {
 			entries[e.Path] = dirEntry{typ: e.Type, sha: e.SHA, mode: e.Mode}
@@ -1874,35 +1894,33 @@ func (c *LiveClient) resolveTreePaths(ctx context.Context, owner, repo, rootSHA 
 		return entries, nil
 	}
 
-	resolved := make(map[string]treeEntryInfo, len(paths))
-	for _, p := range paths {
+	return func(p string) (treeEntryInfo, bool, error) {
 		parts := strings.Split(p, "/")
 		dir, sha := "", rootSHA
-		found := true
 		for i, name := range parts[:len(parts)-1] {
 			entries, err := list(dir, sha)
 			if err != nil {
-				return nil, err
+				return treeEntryInfo{}, false, err
 			}
 			e, ok := entries[name]
+			if requireRegular && ok && e.mode == "120000" {
+				return treeEntryInfo{}, false, fmt.Errorf("reading %s: %s is a symbolic link", p, strings.Join(parts[:i+1], "/"))
+			}
 			if !ok || e.typ != "tree" {
-				found = false
-				break
+				return treeEntryInfo{}, false, nil
 			}
 			dir, sha = strings.Join(parts[:i+1], "/"), e.sha
 		}
-		if !found {
-			continue
-		}
 		entries, err := list(dir, sha)
 		if err != nil {
-			return nil, err
+			return treeEntryInfo{}, false, err
 		}
-		if e, ok := entries[parts[len(parts)-1]]; ok {
-			resolved[p] = treeEntryInfo{sha: e.sha, mode: e.mode}
+		e, ok := entries[parts[len(parts)-1]]
+		if requireRegular && ok && (e.typ != "blob" || (e.mode != "100644" && e.mode != "100755") || e.sha == "") {
+			return treeEntryInfo{}, false, fmt.Errorf("reading %s: expected a regular file, got Git type %q, mode %q", p, e.typ, e.mode)
 		}
+		return treeEntryInfo{sha: e.sha, mode: e.mode}, ok, nil
 	}
-	return resolved, nil
 }
 
 // commitFilesTo is the shared implementation for CommitFiles and
@@ -2446,6 +2464,46 @@ func (c *LiveClient) GetFileContent(ctx context.Context, owner, repo, path strin
 		return nil, fmt.Errorf("decode base64 content: %w", err)
 	}
 	return data, nil
+}
+
+// ReadFirstRegularFile resolves candidate paths in order in one default-branch
+// snapshot. The Contents API alone can follow symlinks or omit large bodies.
+func (c *LiveClient) ReadFirstRegularFile(ctx context.Context, owner, repo string, paths []string) (string, []byte, error) {
+	var commits []struct {
+		SHA    string `json:"sha"`
+		Commit struct {
+			Tree struct {
+				SHA string `json:"sha"`
+			} `json:"tree"`
+		} `json:"commit"`
+	}
+	if err := c.getRepoObjectWithRetry(ctx, "get default branch tip", "decode default branch tip",
+		fmt.Sprintf("/repos/%s/%s/commits?per_page=1", url.PathEscape(owner), url.PathEscape(repo)), &commits); err != nil {
+		return "", nil, err
+	}
+	if len(commits) != 1 || commits[0].SHA == "" || commits[0].Commit.Tree.SHA == "" {
+		return "", nil, fmt.Errorf("default branch tip is missing its commit or tree SHA")
+	}
+	tip := commits[0]
+	lookup := c.treePathLookup(ctx, owner, repo, tip.Commit.Tree.SHA, true)
+	for _, p := range paths {
+		entry, ok, err := lookup(p)
+		if err != nil {
+			return "", nil, err
+		}
+		if !ok {
+			continue
+		}
+		data, err := c.GetRawFileContentAtRef(ctx, owner, repo, p, tip.SHA)
+		if err != nil {
+			return "", nil, fmt.Errorf("reading %s: %w", p, err)
+		}
+		if blobSHA(data) != entry.sha {
+			return "", nil, fmt.Errorf("reading %s: content does not match the Git tree entry", p)
+		}
+		return p, data, nil
+	}
+	return "", nil, nil
 }
 
 // UpdateFileIfMatch writes content through the Contents API with
@@ -5868,6 +5926,64 @@ func (c *LiveClient) GetCollaboratorPermissionDetail(ctx context.Context, owner,
 	}, nil
 }
 
+// EligibleCodeOwners returns the subset of owners that GitHub recognizes
+// as eligible to approve a required code owner review in owner/repo: a
+// user with write, maintain or admin access. Team owners are not verified
+// yet (#10719): checking a team's access and visibility needs organization
+// Members read, which the installer credential does not have, so a team
+// never counts here. Email addresses cannot be verified by this check, nor can
+// handles GitHub cannot resolve. An owner GitHub reports as missing is
+// left out; a lookup failure is returned as an error so callers fail
+// closed.
+func (c *LiveClient) EligibleCodeOwners(ctx context.Context, owner, repo string, owners []string) ([]string, error) {
+	eligible := make([]string, 0, len(owners))
+	for _, o := range owners {
+		ok, err := c.codeOwnerEligible(ctx, owner, repo, o)
+		if err != nil {
+			return nil, fmt.Errorf("checking code owner %s in %s/%s: %w", o, owner, repo, err)
+		}
+		if ok {
+			eligible = append(eligible, o)
+		}
+	}
+	return eligible, nil
+}
+
+// codeOwnerEligible reports whether GitHub can request a required code
+// owner review from o and count its approval: a user with write, maintain
+// or admin access to the repository. A team handle is not verified yet
+// (#10719) and is never looked up.
+func (c *LiveClient) codeOwnerEligible(ctx context.Context, owner, repo, codeOwner string) (bool, error) {
+	handle := strings.TrimPrefix(codeOwner, "@")
+	if handle == codeOwner {
+		// GitHub accepts account email addresses, but this check cannot map one to a repository collaborator.
+		return false, nil
+	}
+	if strings.Contains(handle, "/") {
+		// A team handle (@org/team): not verified yet (#10719).
+		return false, nil
+	}
+	return c.userCanApprove(ctx, owner, repo, handle)
+}
+
+// userCanApprove reports whether user has write, maintain or admin access
+// to owner/repo, the least access GitHub counts toward a required review.
+func (c *LiveClient) userCanApprove(ctx context.Context, owner, repo, user string) (bool, error) {
+	perm, err := c.fetchCollaboratorPermission(ctx, owner, repo, user)
+	if err != nil {
+		var apiErr *APIError
+		if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusNotFound {
+			return false, nil
+		}
+		return false, err
+	}
+	switch perm.baseRole() {
+	case "admin", "maintain", "write":
+		return true, nil
+	}
+	return false, nil
+}
+
 // fetchCollaboratorPermission returns the decoded collaborator permission
 // response without interpreting it.
 func (c *LiveClient) fetchCollaboratorPermission(ctx context.Context, owner, repo, username string) (collaboratorPermission, error) {
@@ -6218,6 +6334,94 @@ func (c *LiveClient) IsProtectedBranch(ctx context.Context, owner, repo, branch 
 	}
 	resp.Body.Close()
 	return true, nil
+}
+
+// ListBranchRulesets returns the rulesets whose rules apply to branch. It
+// reads GET /repos/{owner}/{repo}/rules/branches/{branch}, which lists the
+// rules of every active ruleset that targets the branch, including
+// organization and enterprise rulesets, and then reads each ruleset for
+// its name, enforcement and current_user_can_bypass. Neither endpoint
+// needs the Administration permission. Classic branch protection is not
+// read.
+func (c *LiveClient) ListBranchRulesets(ctx context.Context, owner, repo, branch string) ([]forge.BranchRuleset, error) {
+	const perPage = 100
+	const maxPages = 20
+	type branchRule struct {
+		Type              string `json:"type"`
+		RulesetSourceType string `json:"ruleset_source_type"`
+		RulesetSource     string `json:"ruleset_source"`
+		RulesetID         int64  `json:"ruleset_id"`
+		Parameters        struct {
+			RequiredApprovingReviewCount int  `json:"required_approving_review_count"`
+			RequireCodeOwnerReview       bool `json:"require_code_owner_review"`
+			DismissStaleReviewsOnPush    bool `json:"dismiss_stale_reviews_on_push"`
+			RequireLastPushApproval      bool `json:"require_last_push_approval"`
+		} `json:"parameters"`
+	}
+
+	var order []int64
+	byID := map[int64]*forge.BranchRuleset{}
+	complete := false
+	for page := 1; page <= maxPages; page++ {
+		path := fmt.Sprintf("/repos/%s/%s/rules/branches/%s?per_page=%d&page=%d",
+			url.PathEscape(owner), url.PathEscape(repo), url.PathEscape(branch), perPage, page)
+		resp, err := c.get(ctx, path)
+		if err != nil {
+			return nil, fmt.Errorf("list rules for branch %s: %w", branch, err)
+		}
+		var rules []branchRule
+		if err := decodeJSON(resp, &rules); err != nil {
+			return nil, fmt.Errorf("decode rules for branch %s: %w", branch, err)
+		}
+		for _, r := range rules {
+			rs, ok := byID[r.RulesetID]
+			if !ok {
+				rs = &forge.BranchRuleset{ID: r.RulesetID, SourceType: r.RulesetSourceType, Source: r.RulesetSource}
+				byID[r.RulesetID] = rs
+				order = append(order, r.RulesetID)
+			}
+			if r.Type != "pull_request" {
+				continue
+			}
+			if rs.PullRequest == nil {
+				rs.PullRequest = &forge.PullRequestRule{}
+			}
+			pr := rs.PullRequest
+			pr.RequiredApprovingReviewCount = max(pr.RequiredApprovingReviewCount, r.Parameters.RequiredApprovingReviewCount)
+			pr.RequireCodeOwnerReview = pr.RequireCodeOwnerReview || r.Parameters.RequireCodeOwnerReview
+			pr.DismissStaleReviewsOnPush = pr.DismissStaleReviewsOnPush || r.Parameters.DismissStaleReviewsOnPush
+			pr.RequireLastPushApproval = pr.RequireLastPushApproval || r.Parameters.RequireLastPushApproval
+		}
+		if len(rules) < perPage {
+			complete = true
+			break
+		}
+	}
+	if !complete {
+		return nil, fmt.Errorf("list rules for branch %s: pagination exceeded %d pages", branch, maxPages)
+	}
+
+	out := make([]forge.BranchRuleset, 0, len(order))
+	for _, id := range order {
+		rs := byID[id]
+		resp, err := c.get(ctx, fmt.Sprintf("/repos/%s/%s/rulesets/%d", url.PathEscape(owner), url.PathEscape(repo), id))
+		if err != nil {
+			return nil, fmt.Errorf("read ruleset %d: %w", id, err)
+		}
+		var detail struct {
+			Name                 string `json:"name"`
+			Enforcement          string `json:"enforcement"`
+			CurrentUserCanBypass string `json:"current_user_can_bypass"`
+		}
+		if err := decodeJSON(resp, &detail); err != nil {
+			return nil, fmt.Errorf("decode ruleset %d: %w", id, err)
+		}
+		rs.Name = detail.Name
+		rs.Enforcement = detail.Enforcement
+		rs.CurrentUserCanBypass = detail.CurrentUserCanBypass
+		out = append(out, *rs)
+	}
+	return out, nil
 }
 
 // GetProtectedBranch is not supported on GitHub. GitHub Actions does not
