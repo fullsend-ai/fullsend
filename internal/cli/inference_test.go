@@ -1206,3 +1206,269 @@ func TestInferenceProvisionCmd_DryRunListsAPIs(t *testing.T) {
 		assert.Contains(t, buf.String(), "GCP APIs (enabled if missing): iam.googleapis.com, cloudresourcemanager.googleapis.com, aiplatform.googleapis.com")
 	}
 }
+
+// --- inference provision --forge-qualified-identity ---
+
+func TestInferenceProvisionCmd_QualifiedIdentityDryRun(t *testing.T) {
+	var buf bytes.Buffer
+	cmd := newRootCmd()
+	cmd.SetOut(&buf)
+	cmd.SetArgs([]string{"inference", "provision", "acme/widget",
+		"--forge-qualified-identity",
+		"--project", "my-project",
+		"--dry-run"})
+	require.NoError(t, cmd.Execute())
+
+	out := buf.String()
+	assert.Contains(t, out, "forge-qualified identity")
+	assert.Contains(t, out, "gh-acme-widget")
+	assert.Contains(t, out, "assertion.iss == 'https://token.actions.githubusercontent.com' && assertion.repository == 'acme/widget'")
+	assert.Contains(t, out, "attribute.repository='github.com/' + assertion.repository")
+	assert.Contains(t, out, "principalSet://iam.googleapis.com/projects/<project-number>/locations/global/workloadIdentityPools/fullsend-inference/attribute.repository/github.com/acme/widget")
+	assert.Contains(t, out, "existing configuration is never modified")
+	assert.Contains(t, out, "GCP APIs already enabled: iam.googleapis.com")
+	assert.NotContains(t, out, "enabled if missing")
+}
+
+func TestInferenceProvisionCmd_QualifiedIdentityEtagDryRunUnchanged(t *testing.T) {
+	dryRun := func(arg string) string {
+		var buf bytes.Buffer
+		cmd := newRootCmd()
+		cmd.SetOut(&buf)
+		cmd.SetArgs([]string{"inference", "provision", "acme/widget", arg, "--project", "my-project", "--dry-run"})
+		require.NoError(t, cmd.Execute())
+		return buf.String()
+	}
+	assert.Equal(t, dryRun("--forge-qualified-identity"), dryRun("--forge-qualified-identity=BwYabc123="))
+}
+
+func TestQualifiedIdentityFlag(t *testing.T) {
+	tests := []struct {
+		value       string
+		wantEnabled bool
+		wantEtag    string
+		wantErr     bool
+	}{
+		{value: "true", wantEnabled: true},
+		{value: "false"},
+		{value: "BwYabc123=", wantEnabled: true, wantEtag: "BwYabc123="},
+		{value: "", wantErr: true},
+		{value: "  ", wantErr: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.value, func(t *testing.T) {
+			var f qualifiedIdentityFlag
+			err := f.Set(tc.value)
+			if tc.wantErr {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantEnabled, f.enabled)
+			assert.Equal(t, tc.wantEtag, f.etag)
+		})
+	}
+}
+
+func TestInferenceProvisionCmd_DryRunRepoWithoutOptInUnchanged(t *testing.T) {
+	var buf bytes.Buffer
+	cmd := newRootCmd()
+	cmd.SetOut(&buf)
+	cmd.SetArgs([]string{"inference", "provision", "acme/widget",
+		"--project", "my-project",
+		"--dry-run"})
+	require.NoError(t, cmd.Execute())
+
+	out := buf.String()
+	assert.Contains(t, out, "assertion.repository == 'acme/widget'")
+	assert.NotContains(t, out, "github.com/acme/widget")
+	assert.NotContains(t, out, "assertion.iss")
+}
+
+func TestInferenceProvisionCmd_QualifiedIdentityValidation(t *testing.T) {
+	tests := []struct {
+		name    string
+		args    []string
+		wantErr string
+	}{
+		{
+			name:    "org target",
+			args:    []string{"acme", "--forge-qualified-identity"},
+			wantErr: "requires a repo-scoped target",
+		},
+		{
+			name:    "gitlab forge",
+			args:    []string{"acme/app", "--forge", "gitlab", "--gitlab-project-id", "1", "--forge-qualified-identity"},
+			wantErr: "only supported with --forge github",
+		},
+		{
+			name:    "invalid repo",
+			args:    []string{"acme/widget.git", "--forge-qualified-identity"},
+			wantErr: "cannot end with",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := newRootCmd()
+			args := append([]string{"inference", "provision"}, tc.args...)
+			args = append(args, "--project", "my-project", "--dry-run")
+			cmd.SetArgs(args)
+			err := cmd.Execute()
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.wantErr)
+		})
+	}
+}
+
+func TestRunInferenceProvisionQualified(t *testing.T) {
+	const principal = "principalSet://iam.googleapis.com/projects/123456789/locations/global/workloadIdentityPools/fullsend-inference/attribute.repository/github.com/acme/widget"
+
+	t.Run("creates provider and binding", func(t *testing.T) {
+		client := gcf.NewFakeGCFClient()
+		cmd, buf := newProvisionCmd()
+		err := runInferenceProvisionQualified(cmd, ui.New(buf), "acme/widget", "my-project", "fullsend-inference", "", client, newFakeServiceUsage())
+		require.NoError(t, err)
+		out := buf.String()
+		assert.Contains(t, out, "WIF infrastructure ready")
+		assert.Contains(t, out, "providers/gh-acme-widget")
+		assert.Contains(t, out, principal)
+		assert.Contains(t, out, "fullsend github setup acme/widget")
+		assert.Contains(t, out, "propagate")
+		assert.Equal(t, 1, gcf.ProjectIAMBindingCount(client))
+	})
+
+	t.Run("guarded create with matching etag", func(t *testing.T) {
+		client := gcf.NewFakeGCFClient(gcf.WithFakeProjectIAMEtag("E1"))
+		cmd, buf := newProvisionCmd()
+		err := runInferenceProvisionQualified(cmd, ui.New(buf), "acme/widget", "my-project", "fullsend-inference", "E1", client, newFakeServiceUsage())
+		require.NoError(t, err)
+		assert.Contains(t, buf.String(), "WIF infrastructure ready")
+		assert.Equal(t, 1, gcf.ProjectIAMBindingCount(client))
+		assert.NotContains(t, gcf.RecordedCalls(client), "CreateWIFPool")
+	})
+
+	t.Run("guarded create with a missing parent pool grants no IAM", func(t *testing.T) {
+		client := gcf.NewFakeGCFClient(
+			gcf.WithFakeProjectIAMEtag("E1"),
+			gcf.WithFakeErrors(map[string]error{"CreateWIFProvider": errors.New("unexpected status 404 creating WIF provider: pool not found")}),
+		)
+		cmd, buf := newProvisionCmd()
+		err := runInferenceProvisionQualified(cmd, ui.New(buf), "acme/widget", "my-project", "fullsend-inference", "E1", client, newFakeServiceUsage())
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "pool not found")
+		assert.Equal(t, []string{"GetProjectNumber", "GetWIFProvider", "GetProjectIAMRoleBindings", "CreateWIFProvider"}, gcf.RecordedCalls(client))
+		assert.Equal(t, 0, gcf.ProjectIAMBindingCount(client))
+	})
+
+	t.Run("guarded create with stale etag makes no writes", func(t *testing.T) {
+		client := gcf.NewFakeGCFClient(gcf.WithFakeProjectIAMEtag("E2"))
+		cmd, buf := newProvisionCmd()
+		err := runInferenceProvisionQualified(cmd, ui.New(buf), "acme/widget", "my-project", "fullsend-inference", "E1", client, newFakeServiceUsage())
+		require.ErrorIs(t, err, gcf.ErrIAMPolicyChanged)
+		assert.Equal(t, []string{"GetProjectNumber", "GetWIFProvider", "GetProjectIAMRoleBindings"}, gcf.RecordedCalls(client))
+		assert.Equal(t, 0, gcf.ProjectIAMBindingCount(client))
+	})
+
+	t.Run("guarded create refuses an existing provider", func(t *testing.T) {
+		plan, err := gcf.PlanQualifiedGitHubRepoWIF("acme/widget")
+		require.NoError(t, err)
+		client := gcf.NewFakeGCFClient(
+			gcf.WithFakeProjectIAMEtag("E1"),
+			gcf.WithFakeWIFProvider(&gcf.WIFProviderInfo{
+				AttributeCondition: plan.AttributeCondition,
+				AttributeMapping:   plan.AttributeMapping,
+				IssuerURI:          plan.IssuerURI,
+				AllowedAudiences: []string{"fullsend-mint",
+					"https://iam.googleapis.com/projects/123456789/locations/global/workloadIdentityPools/fullsend-inference/providers/gh-acme-widget"},
+				State: gcf.WIFProviderStateActive,
+			}),
+		)
+		cmd, buf := newProvisionCmd()
+		err = runInferenceProvisionQualified(cmd, ui.New(buf), "acme/widget", "my-project", "fullsend-inference", "E1", client, newFakeServiceUsage())
+		require.ErrorIs(t, err, gcf.ErrWIFProviderExists)
+		assert.Equal(t, 0, gcf.ProjectIAMBindingCount(client))
+	})
+
+	t.Run("matching provider and binding makes no changes", func(t *testing.T) {
+		plan, err := gcf.PlanQualifiedGitHubRepoWIF("acme/widget")
+		require.NoError(t, err)
+		client := gcf.NewFakeGCFClient(
+			gcf.WithFakeWIFProvider(&gcf.WIFProviderInfo{
+				AttributeCondition: plan.AttributeCondition,
+				AttributeMapping:   plan.AttributeMapping,
+				IssuerURI:          plan.IssuerURI,
+				AllowedAudiences: []string{"fullsend-mint",
+					"https://iam.googleapis.com/projects/123456789/locations/global/workloadIdentityPools/fullsend-inference/providers/gh-acme-widget"},
+				State: gcf.WIFProviderStateActive,
+			}),
+			gcf.WithFakeProjectIAMRoleBindings([]gcf.ProjectIAMRoleBinding{{Members: []string{principal}}}),
+		)
+		cmd, buf := newProvisionCmd()
+		err = runInferenceProvisionQualified(cmd, ui.New(buf), "acme/widget", "my-project", "fullsend-inference", "", client, newFakeServiceUsage())
+		require.NoError(t, err)
+		assert.Contains(t, buf.String(), "no changes made")
+		assert.NotContains(t, buf.String(), "propagate")
+		assert.Equal(t, []string{"GetProjectNumber", "GetWIFProvider", "GetProjectIAMRoleBindings"}, gcf.RecordedCalls(client))
+	})
+
+	t.Run("mismatch is reported without writes", func(t *testing.T) {
+		client := gcf.NewFakeGCFClient(
+			gcf.WithFakeWIFProvider(&gcf.WIFProviderInfo{
+				AttributeCondition: "assertion.repository == 'acme/widget'",
+				IssuerURI:          "https://token.actions.githubusercontent.com",
+				State:              gcf.WIFProviderStateActive,
+			}),
+		)
+		cmd, buf := newProvisionCmd()
+		err := runInferenceProvisionQualified(cmd, ui.New(buf), "acme/widget", "my-project", "fullsend-inference", "", client, newFakeServiceUsage())
+		require.Error(t, err)
+		var mismatch *gcf.QualifiedIdentityMismatchError
+		require.ErrorAs(t, err, &mismatch)
+		assert.Contains(t, err.Error(), "no changes were made")
+		assert.Contains(t, buf.String(), "WIF provisioning failed")
+		assert.Equal(t, []string{"GetProjectNumber", "GetWIFProvider", "GetProjectIAMRoleBindings"}, gcf.RecordedCalls(client))
+	})
+
+	t.Run("disabled APIs are not enabled and block provisioning", func(t *testing.T) {
+		su := newFakeServiceUsage("aiplatform.googleapis.com")
+		client := gcf.NewFakeGCFClient()
+		cmd, buf := newProvisionCmd()
+		err := runInferenceProvisionQualified(cmd, ui.New(buf), "acme/widget", "my-project", "fullsend-inference", "", client, su)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "required GCP APIs are not enabled")
+		assert.Contains(t, err.Error(), "aiplatform.googleapis.com")
+		assert.Contains(t, buf.String(), "gcloud services enable aiplatform.googleapis.com --project=my-project")
+		assert.Empty(t, su.enableCalls)
+		assert.Empty(t, gcf.RecordedCalls(client), "no GCP call before the APIs are verified")
+	})
+
+	t.Run("unverifiable API state blocks provisioning", func(t *testing.T) {
+		su := newFakeServiceUsage()
+		su.checkErr = errors.New("serviceusage denied")
+		client := gcf.NewFakeGCFClient()
+		cmd, buf := newProvisionCmd()
+		err := runInferenceProvisionQualified(cmd, ui.New(buf), "acme/widget", "my-project", "fullsend-inference", "", client, su)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "serviceusage denied")
+		assert.Empty(t, su.enableCalls)
+		assert.Empty(t, gcf.RecordedCalls(client))
+	})
+
+	t.Run("enabled APIs are never re-enabled", func(t *testing.T) {
+		su := newFakeServiceUsage()
+		cmd, buf := newProvisionCmd()
+		require.NoError(t, runInferenceProvisionQualified(cmd, ui.New(buf), "acme/widget", "my-project", "fullsend-inference", "", gcf.NewFakeGCFClient(), su))
+		assert.Empty(t, su.enableCalls)
+	})
+
+	t.Run("inconclusive read is reported without writes", func(t *testing.T) {
+		client := gcf.NewFakeGCFClient(gcf.WithFakeErrors(map[string]error{
+			"GetProjectIAMRoleBindings": errors.New("permission denied"),
+		}))
+		cmd, buf := newProvisionCmd()
+		err := runInferenceProvisionQualified(cmd, ui.New(buf), "acme/widget", "my-project", "fullsend-inference", "", client, newFakeServiceUsage())
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "permission denied")
+		assert.Equal(t, []string{"GetProjectNumber", "GetWIFProvider", "GetProjectIAMRoleBindings"}, gcf.RecordedCalls(client))
+	})
+}

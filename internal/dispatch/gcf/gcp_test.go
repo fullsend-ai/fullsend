@@ -3,11 +3,13 @@ package gcf
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -189,6 +191,138 @@ func TestLiveGCFClient_CreateWIFProvider(t *testing.T) {
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "refusing to overwrite")
 		assert.Equal(t, 2, callCount)
+	})
+
+	t.Run("create-only conflict never writes", func(t *testing.T) {
+		plan, err := PlanQualifiedGitHubRepoWIF("acme/widget")
+		require.NoError(t, err)
+		cfg := plan.providerConfig("123", "pool")
+		// providerJSON renders the provider JSON the live GET returns, with
+		// the matching configuration and a per-case override applied.
+		providerJSON := func(mutate func(m map[string]interface{})) string {
+			m := map[string]interface{}{
+				"state":              "ACTIVE",
+				"attributeCondition": cfg.AttributeCondition,
+				"attributeMapping":   cfg.AttributeMapping,
+				"oidc": map[string]interface{}{
+					"issuerUri":        cfg.IssuerURI,
+					"allowedAudiences": cfg.AllowedAudiences,
+				},
+			}
+			mutate(m)
+			b, err := json.Marshal(m)
+			require.NoError(t, err)
+			return string(b)
+		}
+
+		cases := []struct {
+			name         string
+			mutate       func(m map[string]interface{})
+			wantMismatch string // empty means the provider matches exactly
+		}{
+			{"exact match succeeds without writes", func(map[string]interface{}) {}, ""},
+			{"extra condition restriction", func(m map[string]interface{}) {
+				m["attributeCondition"] = cfg.AttributeCondition + " && assertion.ref == 'refs/heads/main'"
+			}, "attribute condition"},
+			{"empty condition", func(m map[string]interface{}) { m["attributeCondition"] = "" }, "attribute condition"},
+			{"different mapping", func(m map[string]interface{}) {
+				m["attributeMapping"] = defaultGitHubAttributeMapping()
+			}, "attribute mapping"},
+			{"different issuer", func(m map[string]interface{}) {
+				m["oidc"] = map[string]interface{}{"issuerUri": "https://other.example.com", "allowedAudiences": cfg.AllowedAudiences}
+			}, "issuer"},
+			{"different audiences", func(m map[string]interface{}) {
+				m["oidc"] = map[string]interface{}{"issuerUri": cfg.IssuerURI, "allowedAudiences": []string{"other"}}
+			}, "allowed audiences"},
+			{"disabled", func(m map[string]interface{}) { m["disabled"] = true }, "disabled"},
+			{"deleted", func(m map[string]interface{}) { m["state"] = "DELETED" }, `state is "DELETED"`},
+			{"state absent", func(m map[string]interface{}) { delete(m, "state") }, `state is ""`},
+			{"static signing keys", func(m map[string]interface{}) {
+				m["oidc"] = map[string]interface{}{
+					"issuerUri":        cfg.IssuerURI,
+					"allowedAudiences": cfg.AllowedAudiences,
+					"jwksJson":         `{"keys":[]}`,
+				}
+			}, "static OIDC signing keys"},
+			{"discovery URI override", func(m map[string]interface{}) {
+				m["oidc"] = map[string]interface{}{
+					"issuerUri":        cfg.IssuerURI,
+					"allowedAudiences": cfg.AllowedAudiences,
+					"discoveryUri":     "https://evil.example.com/.well-known/openid-configuration",
+				}
+			}, "discovery URI"},
+			{"default discovery URI succeeds", func(m map[string]interface{}) {
+				m["oidc"] = map[string]interface{}{
+					"issuerUri":        cfg.IssuerURI,
+					"allowedAudiences": cfg.AllowedAudiences,
+					"discoveryUri":     cfg.IssuerURI + "/.well-known/openid-configuration",
+				}
+			}, ""},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				callCount := 0
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					callCount++
+					switch callCount {
+					case 1:
+						assert.Equal(t, http.MethodPost, r.Method)
+						w.WriteHeader(http.StatusConflict)
+					case 2:
+						assert.Equal(t, http.MethodGet, r.Method)
+						w.WriteHeader(http.StatusOK)
+						fmt.Fprintln(w, providerJSON(tc.mutate))
+					default:
+						t.Errorf("unexpected %s request %s after create conflict", r.Method, r.URL.Path)
+						w.WriteHeader(http.StatusInternalServerError)
+					}
+				}))
+				defer srv.Close()
+
+				err := newTestClient(srv).CreateWIFProvider(context.Background(), "123", "pool", plan.ProviderID, cfg)
+				assert.Equal(t, 2, callCount, "expected only the create and the re-read")
+				if tc.wantMismatch == "" {
+					require.NoError(t, err)
+					return
+				}
+				var mismatch *QualifiedIdentityMismatchError
+				require.ErrorAs(t, err, &mismatch)
+				assert.Contains(t, strings.Join(mismatch.Mismatches, "\n"), tc.wantMismatch)
+			})
+		}
+
+		t.Run("reject-existing conflict fails without re-reading a matching provider", func(t *testing.T) {
+			callCount := 0
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				callCount++
+				w.WriteHeader(http.StatusConflict)
+			}))
+			defer srv.Close()
+
+			guarded := cfg
+			guarded.RejectExisting = true
+			err := newTestClient(srv).CreateWIFProvider(context.Background(), "123", "pool", plan.ProviderID, guarded)
+			require.ErrorIs(t, err, ErrWIFProviderExists)
+			assert.Equal(t, 1, callCount, "expected only the create request")
+		})
+
+		t.Run("provider gone on re-read", func(t *testing.T) {
+			callCount := 0
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				callCount++
+				if callCount == 1 {
+					w.WriteHeader(http.StatusConflict)
+					return
+				}
+				w.WriteHeader(http.StatusNotFound)
+			}))
+			defer srv.Close()
+
+			err := newTestClient(srv).CreateWIFProvider(context.Background(), "123", "pool", plan.ProviderID, cfg)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "not found on re-read")
+			assert.Equal(t, 2, callCount)
+		})
 	})
 
 	t.Run("already exists updates condition and audiences", func(t *testing.T) {
@@ -425,6 +559,32 @@ func TestLiveGCFClient_GetWIFProvider(t *testing.T) {
 		assert.Equal(t, "DELETED", info.State)
 		assert.True(t, info.Disabled)
 		assert.Equal(t, "https://token.actions.githubusercontent.com", info.IssuerURI)
+	})
+
+	t.Run("decodes static signing keys", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			fmt.Fprintln(w, `{"state":"ACTIVE","oidc":{"issuerUri":"https://token.actions.githubusercontent.com","jwksJson":"{\"keys\":[]}"}}`)
+		}))
+		defer srv.Close()
+
+		info, err := newTestClient(srv).GetWIFProvider(context.Background(), "123", "pool", "prov")
+		require.NoError(t, err)
+		require.NotNil(t, info)
+		assert.Equal(t, `{"keys":[]}`, info.JWKSJSON)
+	})
+
+	t.Run("decodes discovery URI", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			fmt.Fprintln(w, `{"state":"ACTIVE","oidc":{"issuerUri":"https://token.actions.githubusercontent.com","discoveryUri":"https://evil.example.com/.well-known/openid-configuration"}}`)
+		}))
+		defer srv.Close()
+
+		info, err := newTestClient(srv).GetWIFProvider(context.Background(), "123", "pool", "prov")
+		require.NoError(t, err)
+		require.NotNil(t, info)
+		assert.Equal(t, "https://evil.example.com/.well-known/openid-configuration", info.DiscoveryURI)
 	})
 
 	t.Run("decodes attribute mapping", func(t *testing.T) {
@@ -874,6 +1034,408 @@ func TestIAMRetryDelay(t *testing.T) {
 		}
 		assert.Greater(t, len(seen), 1,
 			"iamRetryDelay should produce varying results due to jitter")
+	})
+}
+
+// --- GetProjectIAMRoleBindings ---
+
+func TestLiveGCFClient_GetProjectIAMRoleBindings(t *testing.T) {
+	t.Run("requests v3 policy and filters by role", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			assert.Equal(t, http.MethodPost, r.Method)
+			assert.Contains(t, r.URL.Path, "/v1/projects/my-project:getIamPolicy")
+			body, _ := io.ReadAll(r.Body)
+			assert.JSONEq(t, `{"options":{"requestedPolicyVersion":3}}`, string(body))
+			w.WriteHeader(http.StatusOK)
+			fmt.Fprintln(w, `{"version":3,"etag":"E7","bindings":[
+				{"role":"roles/viewer","members":["user:a@example.com"]},
+				{"role":"roles/aiplatform.user","members":["principalSet://one"]},
+				{"role":"roles/aiplatform.user","members":["principalSet://two"],"condition":{"title":"t","expression":"request.time < timestamp('2030-01-01T00:00:00Z')"}}
+			]}`)
+		}))
+		defer srv.Close()
+
+		got, etag, err := newTestClient(srv).GetProjectIAMRoleBindings(context.Background(), "my-project", "roles/aiplatform.user")
+		require.NoError(t, err)
+		assert.Equal(t, "E7", etag)
+		assert.Equal(t, []ProjectIAMRoleBinding{
+			{Members: []string{"principalSet://one"}},
+			{Members: []string{"principalSet://two"}, Condition: "request.time < timestamp('2030-01-01T00:00:00Z')"},
+		}, got)
+	})
+
+	t.Run("error status", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusForbidden)
+			fmt.Fprintln(w, `{"error":{"message":"denied"}}`)
+		}))
+		defer srv.Close()
+
+		_, _, err := newTestClient(srv).GetProjectIAMRoleBindings(context.Background(), "my-project", "roles/aiplatform.user")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "403")
+		assert.Contains(t, err.Error(), "denied")
+	})
+
+	t.Run("malformed policy", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			fmt.Fprintln(w, `{not json`)
+		}))
+		defer srv.Close()
+
+		_, _, err := newTestClient(srv).GetProjectIAMRoleBindings(context.Background(), "my-project", "roles/aiplatform.user")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "decoding IAM policy")
+	})
+}
+
+// --- SetProjectIAMBindingValidated ---
+
+func TestLiveGCFClient_SetProjectIAMBindingValidated(t *testing.T) {
+	const (
+		role   = "roles/aiplatform.user"
+		member = "principalSet://new"
+		cond   = "request.time < timestamp('2030-01-01T00:00:00Z')"
+	)
+	setIAMDelay := func(t *testing.T) {
+		t.Helper()
+		orig := iamRetryDelay
+		t.Cleanup(func() { iamRetryDelay = orig })
+		iamRetryDelay = func(int) time.Duration { return time.Millisecond }
+	}
+	acceptAll := func([]ProjectIAMRoleBinding) (bool, error) { return false, nil }
+
+	t.Run("writes the validated v3 snapshot with its etag and keeps conditions", func(t *testing.T) {
+		var gets, sets int
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, _ := io.ReadAll(r.Body)
+			if strings.HasSuffix(r.URL.Path, ":getIamPolicy") {
+				gets++
+				assert.JSONEq(t, `{"options":{"requestedPolicyVersion":3}}`, string(body))
+				fmt.Fprintln(w, `{"version":3,"etag":"E1","bindings":[
+					{"role":"roles/viewer","members":["user:a@example.com"]},
+					{"role":"roles/aiplatform.user","members":["principalSet://one"],"condition":{"title":"t","expression":"`+cond+`"}},
+					{"role":"roles/aiplatform.user","members":["principalSet://two"]}
+				]}`)
+				return
+			}
+			sets++
+			var req struct {
+				Policy struct {
+					Version  int    `json:"version"`
+					Etag     string `json:"etag"`
+					Bindings []struct {
+						Role      string            `json:"role"`
+						Members   []string          `json:"members"`
+						Condition map[string]string `json:"condition"`
+					} `json:"bindings"`
+				} `json:"policy"`
+			}
+			require.NoError(t, json.Unmarshal(body, &req))
+			assert.Equal(t, "E1", req.Policy.Etag)
+			assert.Equal(t, 3, req.Policy.Version)
+			require.Len(t, req.Policy.Bindings, 3)
+			assert.Equal(t, []string{"principalSet://one"}, req.Policy.Bindings[1].Members)
+			assert.Equal(t, cond, req.Policy.Bindings[1].Condition["expression"])
+			assert.Equal(t, []string{"principalSet://two", member}, req.Policy.Bindings[2].Members)
+			assert.Empty(t, req.Policy.Bindings[2].Condition)
+		}))
+		defer srv.Close()
+
+		var seen []ProjectIAMRoleBinding
+		wrote, err := newTestClient(srv).SetProjectIAMBindingValidated(context.Background(), "my-project", member, role,
+			func(b []ProjectIAMRoleBinding) (bool, error) { seen = b; return false, nil })
+		require.NoError(t, err)
+		assert.True(t, wrote)
+		assert.Equal(t, 1, gets)
+		assert.Equal(t, 1, sets)
+		assert.Equal(t, []ProjectIAMRoleBinding{
+			{Members: []string{"principalSet://one"}, Condition: cond},
+			{Members: []string{"principalSet://two"}},
+		}, seen)
+	})
+
+	t.Run("creates an unconditional binding next to conditional ones", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, ":getIamPolicy") {
+				fmt.Fprintln(w, `{"etag":"E1","bindings":[{"role":"roles/aiplatform.user","members":["principalSet://one"],"condition":{"expression":"`+cond+`"}}]}`)
+				return
+			}
+			var req struct {
+				Policy struct {
+					Bindings []map[string]interface{} `json:"bindings"`
+				} `json:"policy"`
+			}
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+			require.Len(t, req.Policy.Bindings, 2)
+			assert.NotNil(t, req.Policy.Bindings[0]["condition"])
+			assert.Nil(t, req.Policy.Bindings[1]["condition"])
+			assert.Equal(t, []interface{}{member}, req.Policy.Bindings[1]["members"])
+		}))
+		defer srv.Close()
+
+		wrote, err := newTestClient(srv).SetProjectIAMBindingValidated(context.Background(), "my-project", member, role, acceptAll)
+		require.NoError(t, err)
+		assert.True(t, wrote)
+	})
+
+	t.Run("validation error aborts without a write", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			assert.True(t, strings.HasSuffix(r.URL.Path, ":getIamPolicy"), "unexpected %s", r.URL.Path)
+			fmt.Fprintln(w, `{"etag":"E1","bindings":[]}`)
+		}))
+		defer srv.Close()
+
+		boom := errors.New("conflicting binding")
+		wrote, err := newTestClient(srv).SetProjectIAMBindingValidated(context.Background(), "my-project", member, role,
+			func([]ProjectIAMRoleBinding) (bool, error) { return false, boom })
+		require.ErrorIs(t, err, boom)
+		assert.False(t, wrote)
+	})
+
+	t.Run("missing or empty etag refuses the write", func(t *testing.T) {
+		for name, policy := range map[string]string{
+			"absent": `{"bindings":[]}`,
+			"empty":  `{"etag":"","bindings":[]}`,
+		} {
+			t.Run(name, func(t *testing.T) {
+				gets, sets := 0, 0
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if strings.HasSuffix(r.URL.Path, ":getIamPolicy") {
+						gets++
+						fmt.Fprintln(w, policy)
+						return
+					}
+					sets++
+				}))
+				defer srv.Close()
+
+				wrote, err := newTestClient(srv).SetProjectIAMBindingValidated(context.Background(), "my-project", member, role, acceptAll)
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), "no etag")
+				assert.False(t, isConflict(err), "a missing etag must not be retried")
+				assert.False(t, wrote)
+				assert.Equal(t, 1, gets)
+				assert.Zero(t, sets, "no write without an etag")
+			})
+		}
+	})
+
+	t.Run("missing etag on a retry refuses the write", func(t *testing.T) {
+		setIAMDelay(t)
+		gets, sets := 0, 0
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, ":getIamPolicy") {
+				gets++
+				if gets == 1 {
+					fmt.Fprintln(w, `{"etag":"E1","bindings":[]}`)
+				} else {
+					fmt.Fprintln(w, `{"bindings":[]}`)
+				}
+				return
+			}
+			sets++
+			w.WriteHeader(http.StatusConflict)
+		}))
+		defer srv.Close()
+
+		wrote, err := newTestClient(srv).SetProjectIAMBindingValidated(context.Background(), "my-project", member, role, acceptAll)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "no etag")
+		assert.False(t, wrote)
+		assert.Equal(t, 2, gets)
+		assert.Equal(t, 1, sets, "only the first, etag-guarded write is attempted")
+	})
+
+	t.Run("already granted makes no write", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			assert.True(t, strings.HasSuffix(r.URL.Path, ":getIamPolicy"), "unexpected %s", r.URL.Path)
+			fmt.Fprintln(w, `{"etag":"E1","bindings":[]}`)
+		}))
+		defer srv.Close()
+
+		wrote, err := newTestClient(srv).SetProjectIAMBindingValidated(context.Background(), "my-project", member, role,
+			func([]ProjectIAMRoleBinding) (bool, error) { return true, nil })
+		require.NoError(t, err)
+		assert.False(t, wrote)
+	})
+
+	t.Run("revalidates the newer policy after an etag conflict", func(t *testing.T) {
+		setIAMDelay(t)
+		var gets, sets int
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, ":getIamPolicy") {
+				gets++
+				if gets == 1 {
+					fmt.Fprintln(w, `{"etag":"E1","bindings":[]}`)
+					return
+				}
+				// Another provisioner granted the legacy principal.
+				fmt.Fprintln(w, `{"etag":"E2","bindings":[{"role":"roles/aiplatform.user","members":["principalSet://legacy"]}]}`)
+				return
+			}
+			sets++
+			w.WriteHeader(http.StatusConflict)
+		}))
+		defer srv.Close()
+
+		validations := 0
+		wrote, err := newTestClient(srv).SetProjectIAMBindingValidated(context.Background(), "my-project", member, role,
+			func(b []ProjectIAMRoleBinding) (bool, error) {
+				validations++
+				for _, rb := range b {
+					if slices.Contains(rb.Members, "principalSet://legacy") {
+						return false, errors.New("legacy binding present")
+					}
+				}
+				return false, nil
+			})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "legacy binding present")
+		assert.False(t, wrote)
+		assert.Equal(t, 2, validations)
+		assert.Equal(t, 1, sets, "no write after the newer policy failed validation")
+	})
+
+	t.Run("retries after conflict and succeeds", func(t *testing.T) {
+		setIAMDelay(t)
+		sets := 0
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, ":getIamPolicy") {
+				fmt.Fprintf(w, `{"etag":"E%d","bindings":[]}`, sets+1)
+				return
+			}
+			sets++
+			if sets == 1 {
+				w.WriteHeader(http.StatusConflict)
+			}
+		}))
+		defer srv.Close()
+
+		wrote, err := newTestClient(srv).SetProjectIAMBindingValidated(context.Background(), "my-project", member, role, acceptAll)
+		require.NoError(t, err)
+		assert.True(t, wrote)
+		assert.Equal(t, 2, sets)
+	})
+
+	t.Run("gives up after repeated conflicts", func(t *testing.T) {
+		setIAMDelay(t)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, ":getIamPolicy") {
+				fmt.Fprintln(w, `{"etag":"E","bindings":[]}`)
+				return
+			}
+			w.WriteHeader(http.StatusConflict)
+		}))
+		defer srv.Close()
+
+		_, err := newTestClient(srv).SetProjectIAMBindingValidated(context.Background(), "my-project", member, role, acceptAll)
+		require.Error(t, err)
+		assert.True(t, isConflict(err))
+	})
+
+	t.Run("expected etag: matching revision is written", func(t *testing.T) {
+		var sets int
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, ":getIamPolicy") {
+				fmt.Fprintln(w, `{"etag":"E1","bindings":[]}`)
+				return
+			}
+			sets++
+			body, _ := io.ReadAll(r.Body)
+			assert.Contains(t, string(body), `"etag":"E1"`)
+		}))
+		defer srv.Close()
+
+		wrote, err := newTestClient(srv).SetProjectIAMBindingValidated(context.Background(), "my-project", member, role, acceptAll, WithExpectedPolicyEtag("E1"))
+		require.NoError(t, err)
+		assert.True(t, wrote)
+		assert.Equal(t, 1, sets)
+	})
+
+	t.Run("expected etag: different revision stops before validating or writing", func(t *testing.T) {
+		var gets int
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, ":getIamPolicy") {
+				gets++
+				fmt.Fprintln(w, `{"etag":"E2","bindings":[]}`)
+				return
+			}
+			t.Errorf("unexpected write %s", r.URL.Path)
+		}))
+		defer srv.Close()
+
+		validated := false
+		wrote, err := newTestClient(srv).SetProjectIAMBindingValidated(context.Background(), "my-project", member, role,
+			func([]ProjectIAMRoleBinding) (bool, error) { validated = true; return false, nil }, WithExpectedPolicyEtag("E1"))
+		require.ErrorIs(t, err, ErrIAMPolicyChanged)
+		assert.False(t, wrote)
+		assert.False(t, validated)
+		assert.Equal(t, 1, gets)
+	})
+
+	t.Run("expected etag: write conflict is not retried", func(t *testing.T) {
+		setIAMDelay(t)
+		var gets, sets int
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, ":getIamPolicy") {
+				gets++
+				fmt.Fprintln(w, `{"etag":"E1","bindings":[]}`)
+				return
+			}
+			sets++
+			w.WriteHeader(http.StatusConflict)
+		}))
+		defer srv.Close()
+
+		wrote, err := newTestClient(srv).SetProjectIAMBindingValidated(context.Background(), "my-project", member, role, acceptAll, WithExpectedPolicyEtag("E1"))
+		require.ErrorIs(t, err, ErrIAMPolicyChanged)
+		assert.False(t, isConflict(err))
+		assert.False(t, wrote)
+		assert.Equal(t, 1, gets)
+		assert.Equal(t, 1, sets)
+	})
+
+	t.Run("errors", func(t *testing.T) {
+		handlers := map[string]http.HandlerFunc{
+			"get status": func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusForbidden) },
+			"malformed":  func(w http.ResponseWriter, _ *http.Request) { fmt.Fprintln(w, `{not json`) },
+			"set status": func(w http.ResponseWriter, r *http.Request) {
+				if strings.HasSuffix(r.URL.Path, ":getIamPolicy") {
+					fmt.Fprintln(w, `{"etag":"E","bindings":[]}`)
+					return
+				}
+				w.WriteHeader(http.StatusForbidden)
+			},
+		}
+		for name, h := range handlers {
+			t.Run(name, func(t *testing.T) {
+				srv := httptest.NewServer(h)
+				defer srv.Close()
+				_, err := newTestClient(srv).SetProjectIAMBindingValidated(context.Background(), "my-project", member, role, acceptAll)
+				require.Error(t, err)
+			})
+		}
+	})
+
+	t.Run("context canceled during conflict backoff", func(t *testing.T) {
+		orig := iamRetryDelay
+		t.Cleanup(func() { iamRetryDelay = orig })
+		iamRetryDelay = func(int) time.Duration { return 10 * time.Second }
+		ctx, cancel := context.WithCancel(context.Background())
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, ":getIamPolicy") {
+				fmt.Fprintln(w, `{"etag":"E","bindings":[]}`)
+				return
+			}
+			w.WriteHeader(http.StatusConflict)
+			cancel()
+		}))
+		defer srv.Close()
+
+		_, err := newTestClient(srv).SetProjectIAMBindingValidated(ctx, "my-project", member, role, acceptAll)
+		assert.ErrorIs(t, err, context.Canceled)
 	})
 }
 
