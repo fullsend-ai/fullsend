@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -800,18 +801,49 @@ func TestTraceCollector_StartFailsWhenTunnelHostNeverResolves(t *testing.T) {
 	var infra *behaviourfail.InfraError
 	require.ErrorAs(t, err, &infra, "an unresolved tunnel host is an infrastructure failure")
 	assert.Equal(t, quickTunnelUnresolvedReason, infra.Reason)
-	assert.Contains(t, err.Error(), "cloudflared quick tunnel host abc-def.trycloudflare.com to resolve")
+	assert.Contains(t, err.Error(), `cloudflared quick tunnel host "abc-def.trycloudflare.com" to resolve`)
 	assert.Contains(t, err.Error(), "last lookup:")
 	assert.Contains(t, err.Error(), "no such host")
 	assert.NotEmpty(t, r.calls())
 
-	tunnelRemoved := false
+	tunnelRuns, tunnelRemovals := 0, 0
 	for _, c := range f.commands() {
+		if len(c) >= 2 && c[1] == "run" && slices.Contains(c, cloudflaredImage) {
+			tunnelRuns++
+		}
 		if len(c) == 4 && c[1] == "rm" && c[3] == tc.tunnelName {
-			tunnelRemoved = true
+			tunnelRemovals++
 		}
 	}
-	assert.True(t, tunnelRemoved, "Start's cleanup removes the tunnel")
+	assert.Equal(t, quickTunnelHostAttempts, tunnelRuns, "the tunnel is replaced once before giving up")
+	assert.Equal(t, quickTunnelHostAttempts, tunnelRemovals, "one removal between the attempts and one in Start's cleanup")
+}
+
+func TestTraceCollector_StartReplacesTunnelWhoseHostDoesNotResolve(t *testing.T) {
+	f := newFakeCollectorEnv(t)
+	tc := newTestTraceCollector(t, f, forge.NewFakeClient(), t.TempDir())
+	tunnelRuns := func() int {
+		n := 0
+		for _, c := range f.commands() {
+			if len(c) >= 2 && c[1] == "run" && slices.Contains(c, cloudflaredImage) {
+				n++
+			}
+		}
+		return n
+	}
+	// Only the second tunnel's hostname resolves.
+	tc.lookupHost = func(_ context.Context, host string) ([]string, error) {
+		if tunnelRuns() < 2 {
+			return nil, &net.DNSError{Err: "no such host", Name: host, IsNotFound: true}
+		}
+		return []string{"192.0.2.1"}, nil
+	}
+	tc.readyTimeout = 100 * time.Millisecond
+
+	require.NoError(t, tc.Start(context.Background()))
+	assert.Equal(t, "https://abc-def.trycloudflare.com/v1/traces", tc.endpoint)
+	assert.Equal(t, 2, tunnelRuns())
+	require.NoError(t, tc.Stop(context.Background()))
 }
 
 func TestTraceCollector_AwaitHostResolves(t *testing.T) {
@@ -843,6 +875,49 @@ func TestTraceCollector_AwaitHostResolves(t *testing.T) {
 		err := tc.awaitHostResolves(ctx, "abc-def.trycloudflare.com")
 		require.ErrorIs(t, err, context.Canceled)
 		assert.False(t, behaviourfail.Is(err), "a cancelled wait keeps its context error")
+	})
+	t.Run("expired deadline is marked and keeps the last lookup error", func(t *testing.T) {
+		tc := &traceCollector{readyTimeout: time.Minute, pollInterval: time.Minute}
+		dctx, dcancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer dcancel()
+		tc.lookupHost = func(context.Context, string) ([]string, error) {
+			<-dctx.Done()
+			return nil, errors.New("not yet")
+		}
+		err := tc.awaitHostResolves(dctx, "abc-def.trycloudflare.com")
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		assert.True(t, quickTunnelHostUnresolved(err))
+		assert.Contains(t, err.Error(), "last lookup: not yet")
+	})
+	t.Run("unreachable nameservers fall back to the system resolver", func(t *testing.T) {
+		var logs []string
+		tc := &traceCollector{readyTimeout: time.Second, pollInterval: 10 * time.Millisecond,
+			logf: func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) }}
+		direct, system := 0, 0
+		tc.lookupHost = func(context.Context, string) ([]string, error) {
+			direct++
+			return nil, fmt.Errorf("nameserver %q: %w", "a.example.", errNameserversUnreachable)
+		}
+		tc.systemLookupHost = func(context.Context, string) ([]string, error) {
+			system++
+			if system < 3 {
+				return nil, &net.DNSError{Err: "no such host", IsNotFound: true}
+			}
+			return []string{"192.0.2.1"}, nil
+		}
+		require.NoError(t, tc.awaitHostResolves(context.Background(), "abc-def.trycloudflare.com"))
+		assert.Equal(t, 1, direct, "once the nameservers are known to be unreachable, they are not asked again")
+		assert.Equal(t, 3, system)
+		require.Len(t, logs, 1)
+		assert.Contains(t, logs[0], "[trace-collector] cannot reach the trycloudflare.com nameservers")
+	})
+	t.Run("unreachable nameservers without a fallback stay unresolved", func(t *testing.T) {
+		tc := &traceCollector{readyTimeout: 50 * time.Millisecond, pollInterval: 10 * time.Millisecond}
+		tc.lookupHost = func(context.Context, string) ([]string, error) {
+			return nil, errNameserversUnreachable
+		}
+		err := tc.awaitHostResolves(context.Background(), "abc-def.trycloudflare.com")
+		assert.True(t, quickTunnelHostUnresolved(err))
 	})
 }
 
@@ -945,12 +1020,27 @@ func TestLookupHostAtNameservers(t *testing.T) {
 	var dnsErr *net.DNSError
 	require.ErrorAs(t, err, &dnsErr)
 	assert.True(t, dnsErr.IsNotFound)
-	assert.Contains(t, err.Error(), "nameserver 127.0.0.1.")
+	assert.Contains(t, err.Error(), `nameserver "127.0.0.1."`)
 
 	_, err = lookupHostAtNameservers(ctx, func(context.Context, string) ([]*net.NS, error) {
 		return nil, errors.New("boom")
 	}, port, "abc-def.trycloudflare.com")
-	require.ErrorContains(t, err, "looking up the trycloudflare.com nameservers: boom")
+	require.ErrorContains(t, err, "looking up the trycloudflare.com nameservers: ")
+	require.ErrorContains(t, err, "boom")
+	assert.ErrorIs(t, err, errNameserversUnreachable)
+
+	// A closed port is a failed dial, not an answer that the host is
+	// missing; an NXDOMAIN answer is not unreachable.
+	closed, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	_, closedPort, err := net.SplitHostPort(closed.Addr().String())
+	require.NoError(t, err)
+	require.NoError(t, closed.Close())
+	_, err = lookupHostAtNameservers(ctx, nss, closedPort, "abc-def.trycloudflare.com")
+	require.ErrorIs(t, err, errNameserversUnreachable)
+	assert.Contains(t, err.Error(), `nameserver "127.0.0.1."`)
+	_, err = lookupHostAtNameservers(ctx, nss, port, "missing.trycloudflare.com")
+	assert.NotErrorIs(t, err, errNameserversUnreachable)
 
 	_, err = lookupHostAtNameservers(ctx, func(context.Context, string) ([]*net.NS, error) {
 		return nil, nil

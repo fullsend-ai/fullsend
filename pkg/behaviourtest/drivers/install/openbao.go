@@ -223,6 +223,12 @@ type openBao struct {
 	tunnelAttempts int
 	tunnelTimeout  time.Duration
 
+	// lookupHost checks that a quick-tunnel hostname resolves;
+	// systemLookupHost is its fallback when the quick-tunnel
+	// nameservers cannot be reached (nil: no fallback).
+	lookupHost       hostResolver
+	systemLookupHost hostResolver
+
 	// sleep waits before the replacement tunnel after a quick-tunnel
 	// service failure; sleepContext in production, replaceable in tests.
 	sleep func(ctx context.Context, d time.Duration) error
@@ -277,6 +283,9 @@ func newOpenBao(logf func(string, ...any)) *openBao {
 		tunnelAttempts: openBaoTunnelAttempts,
 		tunnelTimeout:  openBaoTunnelTimeout,
 		sleep:          sleepContext,
+
+		lookupHost:       lookupQuickTunnelHost,
+		systemLookupHost: lookupSystemHost,
 	}
 }
 
@@ -781,11 +790,33 @@ func (b *openBao) logTunnelOutput(attempt, attempts int) {
 }
 
 // awaitTunnel waits until cloudflared has registered a connection and
-// reports its quick-tunnel hostname. Until a hostname is reported, it
-// also checks the tunnel output and fails at once with an
-// infrastructure error when the quick-tunnel service failed;
-// startTunnel logs the output.
+// reports its quick-tunnel hostname, then until that hostname resolves
+// (awaitQuickTunnelHost), each within tunnelTimeout. Until a hostname
+// is reported, it also checks the tunnel output and fails at once with
+// an infrastructure error when the quick-tunnel service failed;
+// startTunnel logs the output. A hostname that does not resolve in time
+// is a poll timeout, so startTunnel replaces the tunnel.
 func (b *openBao) awaitTunnel(ctx context.Context, metricsURL string) (string, error) {
+	host, err := b.awaitTunnelReady(ctx, metricsURL)
+	if err != nil {
+		return host, err
+	}
+	logf := func(format string, args ...any) {
+		b.logf("[openbao] "+format, args...)
+	}
+	err = awaitQuickTunnelHost(ctx, host, b.lookupHost, b.systemLookupHost, logf,
+		func(what string, check func() (bool, error)) error {
+			return b.poll(ctx, what, b.tunnelTimeout, check)
+		})
+	if err != nil {
+		return "", err
+	}
+	return host, nil
+}
+
+// awaitTunnelReady waits until cloudflared has registered a connection
+// and reports its quick-tunnel hostname.
+func (b *openBao) awaitTunnelReady(ctx context.Context, metricsURL string) (string, error) {
 	var host string
 	err := b.poll(ctx, "cloudflared quick tunnel", b.tunnelTimeout, func() (bool, error) {
 		if host == "" {

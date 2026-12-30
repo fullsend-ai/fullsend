@@ -88,6 +88,11 @@ const (
 	// tunnel whose public hostname did not resolve in time.
 	quickTunnelUnresolvedReason = "setup: cloudflare quick tunnel hostname did not resolve"
 
+	// quickTunnelHostAttempts is how many quick tunnels Start tries
+	// when the hostname of a registered tunnel does not resolve in
+	// time.
+	quickTunnelHostAttempts = 2
+
 	// quickTunnelZone is the DNS zone of every quick-tunnel hostname
 	// (quickTunnelHostRe). The hostname is checked against the zone's
 	// authoritative nameservers.
@@ -206,14 +211,28 @@ func execCommandRunner(ctx context.Context, extraEnv []string, name string, args
 // hostResolver returns the addresses host resolves to.
 type hostResolver func(ctx context.Context, host string) ([]string, error)
 
+// errNameserversUnreachable marks a lookup that never reached the
+// quick-tunnel zone's nameservers (a failed dial or no answer), as when
+// outbound DNS is blocked. It differs from an answer that the hostname
+// does not exist yet, so the wait can fall back to the system resolver.
+var errNameserversUnreachable = errors.New("quick-tunnel nameservers unreachable")
+
 // lookupQuickTunnelHost resolves a quick-tunnel hostname through the
 // authoritative nameservers of quickTunnelZone, so the answer is what a
 // resolver that has never seen the name (such as a tested workflow's
 // runner) gets. The CI worker's own caching resolver is bypassed: an
 // early "no such host" answer would stay in its cache for the zone's
-// negative TTL and hide the hostname once it is published.
+// negative TTL and hide the hostname once it is published. When the
+// nameservers cannot be reached, the error wraps
+// errNameserversUnreachable.
 func lookupQuickTunnelHost(ctx context.Context, host string) ([]string, error) {
 	return lookupHostAtNameservers(ctx, net.DefaultResolver.LookupNS, "53", host)
+}
+
+// lookupSystemHost resolves host through the system resolver. It is the
+// fallback when the nameservers cannot be reached.
+func lookupSystemHost(ctx context.Context, host string) ([]string, error) {
+	return net.DefaultResolver.LookupHost(ctx, host)
 }
 
 // lookupHostAtNameservers looks host up at every nameserver of
@@ -221,11 +240,13 @@ func lookupQuickTunnelHost(ctx context.Context, host string) ([]string, error) {
 // addresses only when every nameserver has them. Queries use DNS over
 // TCP, which authoritative servers must support (RFC 7766): each check
 // gets an answer or a connection error, without UDP retransmission
-// timeouts.
+// timeouts. An error that wraps errNameserversUnreachable means a
+// nameserver could not be reached (or its nameservers not looked up),
+// not that it answered without the host.
 func lookupHostAtNameservers(ctx context.Context, lookupNS func(context.Context, string) ([]*net.NS, error), port, host string) ([]string, error) {
 	nss, err := lookupNS(ctx, quickTunnelZone)
 	if err != nil {
-		return nil, fmt.Errorf("looking up the %s nameservers: %w", quickTunnelZone, err)
+		return nil, fmt.Errorf("looking up the %s nameservers: %w: %w", quickTunnelZone, errNameserversUnreachable, err)
 	}
 	if len(nss) == 0 {
 		return nil, fmt.Errorf("no nameservers found for %s", quickTunnelZone)
@@ -233,17 +254,38 @@ func lookupHostAtNameservers(ctx context.Context, lookupNS func(context.Context,
 	var addrs []string
 	for _, ns := range nss {
 		server := net.JoinHostPort(strings.TrimSuffix(ns.Host, "."), port)
+		var mu sync.Mutex
+		var dialErr error
 		r := &net.Resolver{
 			PreferGo: true,
 			// A stream connection makes the resolver speak DNS over TCP.
 			Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
 				var d net.Dialer
-				return d.DialContext(ctx, "tcp", server)
+				conn, err := d.DialContext(ctx, "tcp", server)
+				if err != nil {
+					mu.Lock()
+					dialErr = err
+					mu.Unlock()
+				}
+				return conn, err
 			},
 		}
 		// The trailing dot keeps the resolver from trying search domains.
 		if addrs, err = r.LookupHost(ctx, host+"."); err != nil {
-			return nil, fmt.Errorf("nameserver %s: %w", ns.Host, err)
+			mu.Lock()
+			unreachable := dialErr != nil
+			mu.Unlock()
+			// A nameserver that accepted the connection but did not
+			// answer in time is unreachable too, unless the caller's
+			// own deadline is what ran out.
+			var dnsErr *net.DNSError
+			if errors.As(err, &dnsErr) && dnsErr.IsTimeout && ctx.Err() == nil {
+				unreachable = true
+			}
+			if unreachable {
+				return nil, fmt.Errorf("nameserver %q: %w: %w", ns.Host, errNameserversUnreachable, err)
+			}
+			return nil, fmt.Errorf("nameserver %q: %w", ns.Host, err)
 		}
 	}
 	return addrs, nil
@@ -263,12 +305,15 @@ type traceSink interface {
 
 // traceCollector owns the Collector and tunnel containers.
 type traceCollector struct {
-	logf        func(string, ...any)
-	run         commandRunner
-	httpClient  *http.Client
-	freePort    func() (int, error)
-	lookupHost  hostResolver
-	artifactDir string
+	logf       func(string, ...any)
+	run        commandRunner
+	httpClient *http.Client
+	freePort   func() (int, error)
+	lookupHost hostResolver
+	// systemLookupHost is the fallback when lookupHost cannot reach the
+	// quick-tunnel nameservers; nil means no fallback.
+	systemLookupHost hostResolver
+	artifactDir      string
 
 	readyTimeout time.Duration
 	pollInterval time.Duration
@@ -312,14 +357,16 @@ func traceCollectorEnabled(getenv func(string) string) (bool, error) {
 // newTraceCollector returns a collector with production dependencies.
 func newTraceCollector(artifactDir string, logf func(string, ...any)) *traceCollector {
 	return &traceCollector{
-		logf:         logf,
-		run:          execCommandRunner,
-		httpClient:   &http.Client{Timeout: 10 * time.Second},
-		freePort:     freeLocalPort,
-		lookupHost:   lookupQuickTunnelHost,
-		artifactDir:  artifactDir,
-		readyTimeout: 3 * time.Minute,
-		pollInterval: time.Second,
+		logf:       logf,
+		run:        execCommandRunner,
+		httpClient: &http.Client{Timeout: 10 * time.Second},
+		freePort:   freeLocalPort,
+		lookupHost: lookupQuickTunnelHost,
+
+		systemLookupHost: lookupSystemHost,
+		artifactDir:      artifactDir,
+		readyTimeout:     3 * time.Minute,
+		pollInterval:     time.Second,
 	}
 }
 
@@ -515,21 +562,34 @@ func (c *traceCollector) Start(ctx context.Context) (err error) {
 		return err
 	}
 
-	c.tunnelUp = true
-	if out, err := c.run(ctx, nil, "podman", "run", "-d",
-		"--name", c.tunnelName,
-		"--network", "host",
-		cloudflaredImage,
-		"tunnel",
-		"--metrics", fmt.Sprintf("127.0.0.1:%d", metricsPort),
-		"--url", fmt.Sprintf("http://127.0.0.1:%d", receiverPort),
-	); err != nil {
-		return fmt.Errorf("starting tunnel container: %w: %s", err, strings.TrimSpace(string(out)))
-	}
+	var host string
+	for attempt := 1; ; attempt++ {
+		c.tunnelUp = true
+		if out, err := c.run(ctx, nil, "podman", "run", "-d",
+			"--name", c.tunnelName,
+			"--network", "host",
+			cloudflaredImage,
+			"tunnel",
+			"--metrics", fmt.Sprintf("127.0.0.1:%d", metricsPort),
+			"--url", fmt.Sprintf("http://127.0.0.1:%d", receiverPort),
+		); err != nil {
+			return fmt.Errorf("starting tunnel container: %w: %s", err, strings.TrimSpace(string(out)))
+		}
 
-	host, err := c.awaitTunnel(ctx, fmt.Sprintf("http://127.0.0.1:%d", metricsPort))
-	if err != nil {
-		return err
+		host, err = c.awaitTunnel(ctx, fmt.Sprintf("http://127.0.0.1:%d", metricsPort))
+		if err == nil {
+			break
+		}
+		// A tunnel whose hostname never resolves is replaced once. Other
+		// failures, and a start whose own deadline is gone, are final.
+		if attempt >= quickTunnelHostAttempts || ctx.Err() != nil || !quickTunnelHostUnresolved(err) {
+			return err
+		}
+		c.logf("[trace-collector] quick tunnel attempt %d of %d failed: %v; retrying with a new tunnel", attempt, quickTunnelHostAttempts, err)
+		if err := c.removeContainer(ctx, c.tunnelName); err != nil {
+			return err
+		}
+		c.tunnelUp = false
 	}
 	c.endpoint = "https://" + host + "/v1/traces"
 	c.logf("[trace-collector] collecting traces at %s into %s", c.endpoint,
@@ -654,22 +714,62 @@ func (c *traceCollector) awaitTunnel(ctx context.Context, metricsURL string) (st
 // marked as infrastructure, since the tunnel, not the code under test,
 // is at fault.
 func (c *traceCollector) awaitHostResolves(ctx context.Context, host string) error {
+	logf := func(format string, args ...any) {
+		c.logf("[trace-collector] "+format, args...)
+	}
+	return awaitQuickTunnelHost(ctx, host, c.lookupHost, c.systemLookupHost, logf,
+		func(what string, check func() (bool, error)) error { return c.poll(ctx, what, check) })
+}
+
+// awaitQuickTunnelHost polls until host resolves with lookup. When
+// lookup cannot reach the quick-tunnel nameservers (blocked outbound DNS,
+// for example), it logs that once and checks with fallback instead; with
+// no fallback the failure is an ordinary unresolved lookup. poll runs
+// check until it reports done or its timeout elapses.
+//
+// A timeout, or a deadline of ctx, is returned marked as an
+// infrastructure failure (quickTunnelUnresolvedReason) that names the
+// host and the last lookup error. A cancelled ctx returns its error
+// unmarked.
+func awaitQuickTunnelHost(ctx context.Context, host string, lookup, fallback hostResolver, logf func(string, ...any), poll func(what string, check func() (bool, error)) error) error {
 	var lastErr error
-	what := "cloudflared quick tunnel host " + host + " to resolve"
-	err := c.poll(ctx, what, func() (bool, error) {
+	direct := true
+	what := fmt.Sprintf("cloudflared quick tunnel host %q to resolve", host)
+	err := poll(what, func() (bool, error) {
 		lctx, cancel := context.WithTimeout(ctx, quickTunnelLookupTimeout)
 		defer cancel()
-		addrs, err := c.lookupHost(lctx, host)
+		resolve := lookup
+		if !direct {
+			resolve = fallback
+		}
+		addrs, err := resolve(lctx, host)
+		if direct && fallback != nil && errors.Is(err, errNameserversUnreachable) {
+			direct = false
+			logf("cannot reach the %s nameservers (%v); checking the tunnel host with the system resolver instead", quickTunnelZone, err)
+			fctx, fcancel := context.WithTimeout(ctx, quickTunnelLookupTimeout)
+			defer fcancel()
+			addrs, err = fallback(fctx, host)
+		}
 		if err == nil && len(addrs) == 0 {
 			err = errors.New("no addresses")
 		}
 		lastErr = err
 		return err == nil, nil
 	})
-	if err == nil || ctx.Err() != nil {
+	if err == nil {
+		return nil
+	}
+	if ctx.Err() != nil && !errors.Is(ctx.Err(), context.DeadlineExceeded) {
 		return err
 	}
 	return behaviourfail.Mark(fmt.Errorf("%w (last lookup: %v)", err, lastErr), quickTunnelUnresolvedReason)
+}
+
+// quickTunnelHostUnresolved reports whether err is a tunnel hostname
+// that did not resolve in time.
+func quickTunnelHostUnresolved(err error) bool {
+	var infra *behaviourfail.InfraError
+	return errors.As(err, &infra) && infra.Reason == quickTunnelUnresolvedReason
 }
 
 // awaitTunnelReady waits until cloudflared has registered a connection
