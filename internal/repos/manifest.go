@@ -263,6 +263,11 @@ type PlatformConfig struct {
 	// on scaffold commits for every repository in this forge section,
 	// overriding defaults.signoff and overridden by repository entries.
 	Signoff *bool `yaml:"signoff,omitempty"`
+	// CodeOwners lists the code owners repos install names for
+	// repos.yaml, the managed workflow files and the code owners file of
+	// every repository in this forge section. It overrides
+	// defaults.code_owners and is overridden by repository entries.
+	CodeOwners []string `yaml:"code_owners,omitempty"`
 	// Config is a sparse managed .fullsend/config.yaml layer for every
 	// repository in this forge section (ADR 0122). It overrides
 	// defaults.config and is overridden by each repository entry's config,
@@ -325,6 +330,9 @@ type RepoEntry struct {
 	// for this repository. nil inherits; an explicit false disables an
 	// inherited true.
 	Signoff *bool `yaml:"signoff,omitempty"`
+	// CodeOwners overrides the forge section and defaults code owners
+	// for this repository. An empty list inherits.
+	CodeOwners []string `yaml:"code_owners,omitempty"`
 	// ConfigBase configures the configuration preset written as
 	// .fullsend/config.base.yaml. Empty Source inherits
 	// defaults.config_base; source "none" disables inheritance. SHA256
@@ -358,6 +366,12 @@ type DefaultsConfig struct {
 	// authenticated installing user to every scaffold commit created by
 	// repos install. Forge sections and repository entries override it.
 	Signoff *bool `yaml:"signoff,omitempty"`
+	// CodeOwners is the default list of code owners that repos install
+	// names for repos.yaml, the managed workflow files and the code owners
+	// file (ADR 0101). Empty writes no code owners entries: install does
+	// not guess an owner. Forge sections and repository entries override
+	// it.
+	CodeOwners []string `yaml:"code_owners,omitempty"`
 	// ConfigBase is the default configuration preset, written as
 	// .fullsend/config.base.yaml. Empty Source disables the default;
 	// source "none" disables inheritance for entries that reference it.
@@ -448,6 +462,10 @@ type ResolvedConfig struct {
 	// Signed-off-by trailer for the authenticated installing user
 	// (entry, then forge section, then defaults; default false).
 	Signoff bool
+	// CodeOwners are the code owners named for the files that control
+	// privileged apply (entry, then forge section, then defaults). Empty
+	// means none are declared.
+	CodeOwners []string
 	// Config is the resolved preset source; empty means no preset is
 	// declared, so the desired state is no base file and an existing one
 	// is drift (#8218).
@@ -903,6 +921,9 @@ func (m *Manifest) validate(checkInferenceAuth func(key, value string) error) er
 	if configHashSet(m.Defaults.ConfigBase.SHA256) && !configSourceSet(m.Defaults.ConfigBase.Source) {
 		return fmt.Errorf("defaults.config_base.sha256 is set without defaults.config_base.source")
 	}
+	if err := ValidateCodeOwners("defaults.code_owners", m.Defaults.CodeOwners); err != nil {
+		return err
+	}
 	for _, p := range []struct {
 		name string
 		cfg  *PlatformConfig
@@ -913,8 +934,14 @@ func (m *Manifest) validate(checkInferenceAuth func(key, value string) error) er
 		if err := checkInferenceAuth(p.name+".inference.auth", string(p.cfg.Inference.Auth)); err != nil {
 			return err
 		}
+		if err := ValidateCodeOwners(p.name+".code_owners", p.cfg.CodeOwners); err != nil {
+			return err
+		}
 		for i := range p.cfg.Repos {
 			e := &p.cfg.Repos[i]
+			if err := ValidateCodeOwners(fmt.Sprintf("%s.repos[%d].code_owners", p.name, i), e.CodeOwners); err != nil {
+				return err
+			}
 			if err := checkInferenceAuth(fmt.Sprintf("%s.repos[%s].inference.auth", p.name, e.Name), string(e.Inference.Auth)); err != nil {
 				return err
 			}
@@ -1465,6 +1492,11 @@ func (m *Manifest) resolveWithEntry(owner, repo, forgeName string, platform *Pla
 		inheritedSignoff = m.Defaults.Signoff
 	}
 	cfg.Signoff = resolveBoolField(entry.Signoff, inheritedSignoff, false)
+	// CodeOwners: entry, then forge section, then defaults. GitHub and
+	// GitLab only; Forgejo repositories get none.
+	if forgeName == ForgeGitHub || forgeName == ForgeGitLab {
+		cfg.CodeOwners = slices.Clone(firstNonEmptyList(entry.CodeOwners, platform.CodeOwners, m.Defaults.CodeOwners))
+	}
 	// ConfigBase: per-repo overrides defaults; source "none" disables
 	// the preset. A resolved empty source drops the hash so callers do
 	// not validate a digest against an unspecified document. configSource()

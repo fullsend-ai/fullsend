@@ -213,7 +213,7 @@ func TestScaffoldOnlyFlags(t *testing.T) {
 		"--jira-client-secret=test", "--rotate-trace-signing-key", "--gitlab-token=test",
 		"--gitlab-role-registry=test", "--gitlab-role-token=role=test", "--rotate-gitlab-roles",
 		"--rotate-gitlab-role=role", "--rotate-gitlab-trigger-token", "--rotate-gitlab-trigger-account",
-		"--fullsend-binary=test", "--fullsend-source=test",
+		"--fullsend-binary=test", "--fullsend-source=test", "--require-manifest-protection",
 	} {
 		name, _, _ := strings.Cut(strings.TrimPrefix(flag, "--"), "=")
 		t.Run(name, func(t *testing.T) {
