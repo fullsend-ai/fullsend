@@ -781,6 +781,11 @@ func TestJiraCredentialSecretThreading(t *testing.T) {
 				require.True(t, ok, "%s must declare %s as a workflow_call secret", wf, name)
 				assert.False(t, secret.Required, "%s must keep %s optional", wf, name)
 			}
+			if wf == ".github/workflows/reusable-dispatch.yml" {
+				secret, ok := parsed.On.WorkflowCall.Secrets["FULLSEND_JIRA_ORIGIN_HMAC_KEY"]
+				require.True(t, ok, "%s must declare the Jira origin signing key", wf)
+				assert.False(t, secret.Required, "%s must keep the Jira origin signing key optional", wf)
+			}
 			markers := []string{"Run prioritize agent"}
 			if wf == ".github/workflows/reusable-dispatch.yml" {
 				markers = []string{
@@ -823,6 +828,7 @@ func TestJiraCredentialSecretThreading(t *testing.T) {
 						} {
 							assert.Contains(t, section, input+": ${{ steps.jira-origin.outputs.status == 'available' && secrets."+secret+" || '' }}")
 						}
+						assert.Contains(t, section, "jira-origin-hmac-key: ${{ secrets.FULLSEND_JIRA_ORIGIN_HMAC_KEY }}")
 						return
 					}
 					assert.Contains(t, section, "jira-token: ${{ "+expr(token)+" }}", "%s must pass the Jira token for the runs it serves", marker)
@@ -882,6 +888,7 @@ func TestJiraCredentialSecretThreading(t *testing.T) {
 	assert.Contains(t, action, "  jira-email:\n", "action.yml must declare jira-email")
 	assert.Contains(t, action, "FULLSEND_JIRA_TOKEN: ${{ inputs.jira-token }}")
 	assert.Contains(t, action, "FULLSEND_JIRA_EMAIL_INPUT: ${{ inputs.jira-email }}")
+	assert.Contains(t, action, "FULLSEND_JIRA_ORIGIN_HMAC_KEY: ${{ inputs.jira-origin-hmac-key }}")
 	assert.Contains(t, action, "unset FULLSEND_JIRA_EMAIL\n", "an omitted email must select service-account Bearer auth")
 	assert.Contains(t, action, "unset FULLSEND_JIRA_EMAIL_INPUT\n", "the temporary email input must not reach child processes")
 
@@ -907,6 +914,11 @@ func TestJiraCredentialSecretThreading(t *testing.T) {
 	assert.Contains(t, action, "  jira-client-secret:\n", "action.yml must declare jira-client-secret")
 }
 
+func TestJiraOriginHMACKeyThreading(t *testing.T) {
+	body := string(loadScaffoldFile("templates/shim-per-repo.yaml")(t))
+	assert.Contains(t, body, "FULLSEND_JIRA_ORIGIN_HMAC_KEY: ${{ secrets.FULLSEND_JIRA_ORIGIN_HMAC_KEY }}")
+}
+
 func TestFixJiraOriginLookupPrecedesSecretDelivery(t *testing.T) {
 	body := string(loadRepoFile(".github/workflows/reusable-dispatch.yml")(t))
 	start := strings.Index(body, "\n  fix:\n")
@@ -926,7 +938,9 @@ func TestFixJiraOriginLookupPrecedesSecretDelivery(t *testing.T) {
 	lookup := extractStepSection(t, section, "Resolve fix Jira origin")
 	assert.Contains(t, lookup, "fullsend resolve-fix-jira-origin")
 	assert.Contains(t, lookup, "GH_TOKEN: ${{ steps.app-token.outputs.token }}")
-	assert.NotContains(t, lookup, "secrets.", "origin lookup receives no Jira secret")
+	assert.NotContains(t, lookup, "secrets.FULLSEND_JIRA_TOKEN", "origin lookup receives no Jira provider credential")
+	assert.NotContains(t, lookup, "secrets.FULLSEND_JIRA_CLIENT_SECRET", "origin lookup receives no Jira provider credential")
+	assert.Contains(t, lookup, "FULLSEND_JIRA_ORIGIN_HMAC_KEY: ${{ secrets.FULLSEND_JIRA_ORIGIN_HMAC_KEY }}", "origin lookup needs the dedicated verifier key")
 	assert.NotContains(t, lookup, "gh api", "forge reads belong in forge.Client")
 	install := extractStepSection(t, section, "Install Fullsend for Jira origin lookup")
 	assert.Contains(t, install, "agent: __install_only__")
