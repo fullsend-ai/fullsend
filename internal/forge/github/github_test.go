@@ -3479,6 +3479,21 @@ func TestNew(t *testing.T) {
 	assert.NotNil(t, client.http)
 }
 
+// TestNew_OwnTransport checks that each client has its own transport
+// rather than sharing http.DefaultTransport, whose CloseIdleConnections
+// (called by httptest.Server.Close) would otherwise break connections of
+// unrelated clients.
+func TestNew_OwnTransport(t *testing.T) {
+	a := New("token-a")
+	b := New("token-b")
+	require.NotNil(t, a.http.Transport)
+	require.NotNil(t, b.http.Transport)
+	assert.NotSame(t, http.DefaultTransport, a.http.Transport)
+	assert.NotSame(t, a.http.Transport, b.http.Transport)
+	transport := a.http.Transport
+	assert.Same(t, transport, a.WithSameOriginRedirects().http.Transport)
+}
+
 func TestWithBaseURL(t *testing.T) {
 	client := New("token").WithBaseURL("https://custom.api.com/")
 	// Trailing slash should be trimmed

@@ -246,9 +246,16 @@ func (c *LiveClient) observeRateLimit(h http.Header) {
 }
 
 // New creates a new GitHub client with the given personal access token.
+// Each client gets its own copy of http.DefaultTransport, which keeps the
+// default proxy and timeout settings, so a CloseIdleConnections call on the
+// shared default transport (httptest.Server.Close makes one) cannot break
+// a connection this client is about to reuse.
 func New(token string) *LiveClient {
 	return &LiveClient{
-		http:      &http.Client{Timeout: 60 * time.Second},
+		http: &http.Client{
+			Timeout:   60 * time.Second,
+			Transport: http.DefaultTransport.(*http.Transport).Clone(),
+		},
 		token:     token,
 		baseURL:   "https://api.github.com",
 		afterFunc: time.After,
