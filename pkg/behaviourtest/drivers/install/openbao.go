@@ -738,7 +738,7 @@ func (b *openBao) startTunnel(ctx context.Context, metricsPort int) (string, err
 			"--metrics", fmt.Sprintf("127.0.0.1:%d", metricsPort),
 			"--url", b.localURL,
 		); err != nil {
-			return fail(fmt.Errorf("starting tunnel container: %w: %s", err, strings.TrimSpace(string(out))))
+			return fail(markCloudflaredPullFailure(fmt.Errorf("starting tunnel container: %w: %s", err, strings.TrimSpace(string(out))), out))
 		}
 		host, err := b.awaitTunnel(ctx, metricsURL)
 		if err == nil {

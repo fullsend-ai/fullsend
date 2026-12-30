@@ -88,6 +88,11 @@ const (
 	// tunnel whose public hostname did not resolve in time.
 	quickTunnelUnresolvedReason = "setup: cloudflare quick tunnel hostname did not resolve"
 
+	// cloudflaredPullFailedReason is the behaviourfail reason of a
+	// cloudflared container that did not start because the registry
+	// refused, rate-limited or failed the pull of cloudflaredImage.
+	cloudflaredPullFailedReason = "setup: cloudflared image pull refused by registry"
+
 	// quickTunnelHostAttempts is how many quick tunnels Start tries
 	// when the hostname of a registered tunnel does not resolve in
 	// time.
@@ -584,7 +589,7 @@ func (c *traceCollector) Start(ctx context.Context) (err error) {
 			"--metrics", fmt.Sprintf("127.0.0.1:%d", metricsPort),
 			"--url", fmt.Sprintf("http://127.0.0.1:%d", receiverPort),
 		); err != nil {
-			return fmt.Errorf("starting tunnel container: %w: %s", err, strings.TrimSpace(string(out)))
+			return markCloudflaredPullFailure(fmt.Errorf("starting tunnel container: %w: %s", err, strings.TrimSpace(string(out))), out)
 		}
 
 		host, err = c.awaitTunnel(ctx, fmt.Sprintf("http://127.0.0.1:%d", metricsPort))
@@ -663,6 +668,31 @@ func (c *traceCollector) postTraces(ctx context.Context, url, token string) (int
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
 	return resp.StatusCode, nil
+}
+
+// imagePullStepRe matches a line podman prints when pulling an image
+// from a registry fails, such as "Error: initializing source
+// docker://...: ...", "pinging container registry ...", "reading
+// manifest ..." or "fetching blob ...".
+var imagePullStepRe = regexp.MustCompile(`(?i)initializing source |pinging container registry |reading manifest |fetching blob|copying system image|unable to copy from source`)
+
+// registryRefusalRe matches the registry's answer in such a line when it
+// refused the pull ("unauthorized"), rate-limited it ("toomanyrequests",
+// HTTP 429) or failed it with a server error (HTTP 5xx).
+var registryRefusalRe = regexp.MustCompile(`(?i)\bunauthorized\b|toomanyrequests|too many requests|(?:http status|statuscode):? (?:429|5\d\d)\b`)
+
+// markCloudflaredPullFailure marks err, the failed podman run of a
+// cloudflared container whose output is out, as infrastructure when a
+// line of the output shows that the registry refused, rate-limited or
+// failed the implicit pull of cloudflaredImage. Any other start failure
+// is returned unchanged, so it stays a scenario failure.
+func markCloudflaredPullFailure(err error, out []byte) error {
+	for line := range strings.Lines(string(out)) {
+		if imagePullStepRe.MatchString(line) && registryRefusalRe.MatchString(line) {
+			return behaviourfail.Mark(err, cloudflaredPullFailedReason)
+		}
+	}
+	return err
 }
 
 // quickTunnelServiceFailures are the quick-tunnel service failures that
