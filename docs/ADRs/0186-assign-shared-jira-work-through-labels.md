@@ -81,6 +81,14 @@ the setting, nothing changes.
    run starts only if the rest of the lease covers its longest duration, and
    confirms that it still leads before it writes. While another repository
    leads, a repository dispatches nothing for that issue.
+   Until a step is done, each candidate keeps its checkpoint before the
+   request that started it, so the activity filter of
+   [ADR 0085](0085-serve-every-changed-jira-issue.md) admits the issue every
+   cycle even when Jira has not changed. A step is done when the lead's labels
+   are on the issue or `needs-human` stops it. Each poller then checks the
+   registration and lease deadlines every cycle, so a lead that crashes
+   without writing to Jira is still replaced. A step not done within the
+   backfill window stops with `needs-human`.
 3. **Lead failures are bounded.** The next elected lead retries a temporary
    failure. A fatal failure, or five failed turns, stops the step with
    `needs-human` and a comment. A new request starts fresh. If no eligible
@@ -97,9 +105,10 @@ the setting, nothing changes.
    selects issues that carry its own `candidate:` label, so removing
    `fs:code:ready` hides the issue from no target. A target acts on the
    original addition of `fs:code:ready` in Jira's changelog, not on the
-   current labels. Until targets are set, each repository keeps its checkpoint
-   before that addition, for at most the backfill window. Its own checkpoint
-   gives at-least-once delivery, as for all polling
+   current labels. Until targets are set, `repo-finder` is the open step, and
+   each repository holds its checkpoint as item 2 describes. A request whose
+   targets are already set needs no hold, because no lead takes part. Its own
+   checkpoint gives at-least-once delivery, as for all polling
    ([ADR 0063](0063-polling-based-work-discovery.md),
    [ADR 0132](0132-occurrence-aware-shared-poller-state.md)): the same addition
    is dispatched again only if the poller persists the dispatch and then fails
@@ -167,6 +176,7 @@ covered, because fullsend does not read Jira for it.
   redirect work with `force-target:`, although starting an agent still needs
   the existing authorization.
 - Each candidate's query also selects every issue that carries its
-  `candidate:` label, which adds Jira API calls per poll cycle.
+  `candidate:` label, and re-reads the changelog of every issue with an open
+  step each cycle, which adds Jira API calls per poll cycle.
 - Operators provide read-only tokens for the candidates, because the mint does
   not cover other repositories by default or other forges at all.
