@@ -309,18 +309,21 @@ func TestCountHarnessDispatches_RereadsLaggingListingOfOnlyRun(t *testing.T) {
 		first, late []forge.WorkflowJob
 		count       int
 		waits       int
+		conclusion  string
+		ranErr      string // of the negative assertion
 	}{
-		{"agent job appears late", []forge.WorkflowJob{route}, []forge.WorkflowJob{route, agentJob}, 1, 2},
-		{"agent job appears late beside a skipped stage", []forge.WorkflowJob{route, skippedStage}, []forge.WorkflowJob{route, skippedStage, agentJob}, 1, 2},
-		{"empty matrix appears late", nil, []forge.WorkflowJob{route, placeholder}, 0, 2},
-		{"matrix never appears", []forge.WorkflowJob{route}, []forge.WorkflowJob{route}, 0, maxJobsRereads},
-		{"empty matrix visible at once", []forge.WorkflowJob{route, placeholder}, nil, 0, 0},
+		{"agent job appears late", []forge.WorkflowJob{route}, []forge.WorkflowJob{route, agentJob}, 1, 2, "success", "not to run"},
+		{"agent job appears late beside a skipped stage", []forge.WorkflowJob{route, skippedStage}, []forge.WorkflowJob{route, skippedStage, agentJob}, 1, 2, "success", "not to run"},
+		{"empty matrix appears late", nil, []forge.WorkflowJob{route, placeholder}, 0, 2, "success", ""},
+		{"matrix never appears", []forge.WorkflowJob{route}, []forge.WorkflowJob{route}, 0, maxJobsRereads, "success", "cannot tell whether"},
+		{"run cancelled before its matrix", []forge.WorkflowJob{route}, []forge.WorkflowJob{route}, 0, maxJobsRereads, "cancelled", ""},
+		{"empty matrix visible at once", []forge.WorkflowJob{route, placeholder}, nil, 0, 0, "success", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			fake := forge.NewFakeClient()
 			fake.WorkflowRunsList = map[string][]forge.WorkflowRun{"org/repo/fullsend.yaml": {
-				{ID: 1, RunAttempt: 1, Status: "completed", Conclusion: "success", CreatedAt: after.Format(time.RFC3339)},
+				{ID: 1, RunAttempt: 1, Status: "completed", Conclusion: tc.conclusion, CreatedAt: after.Format(time.RFC3339)},
 			}}
 			fake.WorkflowRunJobs = map[int][]forge.WorkflowJob{1: tc.first}
 			waits := 0
@@ -335,8 +338,8 @@ func TestCountHarnessDispatches_RereadsLaggingListingOfOnlyRun(t *testing.T) {
 			assert.Equal(t, tc.count, count)
 			assert.Equal(t, tc.waits, waits)
 			err = d.AssertNoHarnessAgentArtifact(context.Background(), "org", "repo", "fix", after)
-			if tc.count > 0 {
-				require.ErrorContains(t, err, "not to run")
+			if tc.ranErr != "" {
+				require.ErrorContains(t, err, tc.ranErr)
 			} else {
 				require.NoError(t, err)
 			}
@@ -413,6 +416,43 @@ func TestCountHarnessDispatches_CompletedJobCache(t *testing.T) {
 			}
 			assert.Zero(t, count, "a changed or uncertified job listing must be fetched again")
 			assert.GreaterOrEqual(t, client.jobReads[1], 2)
+		})
+	}
+}
+
+func TestWaitForHarnessAbsenceEvidence(t *testing.T) {
+	after := time.Unix(1000, 0).UTC()
+	for _, tc := range []struct {
+		name, status, conclusion string
+		wantErr                  string
+	}{
+		{"pending becomes prohibited", "in_progress", "", "not to run"},
+		{"late queued run", "queued", "", "not to run"},
+		{"matrix invisible", "completed", "success", "matrix unresolved"},
+		{"cancelled before matrix", "completed", "cancelled", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := forge.NewFakeClient()
+			key := "org/repo/fullsend.yaml"
+			f.WorkflowRunsList = map[string][]forge.WorkflowRun{key: {{ID: 1, Status: tc.status, Conclusion: tc.conclusion, RunAttempt: 1, CreatedAt: after.Format(time.RFC3339)}}}
+			f.WorkflowRunJobs = map[int][]forge.WorkflowJob{}
+			waits := 0
+			d := &Driver{Client: f, afterFunc: func(time.Duration) <-chan time.Time {
+				waits++
+				require.LessOrEqual(t, waits, maxJobsRereads)
+				if tc.status != "completed" {
+					f.WorkflowRunsList[key][0].Status = "in_progress"
+					f.WorkflowRunJobs[1] = []forge.WorkflowJob{{Name: "dispatch / Harness run (fix)", Conclusion: "cancelled"}}
+				}
+				return instantAfter(0)
+			}}
+			err := d.WaitForHarnessAbsence(context.Background(), "org", "repo", "fix", after)
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, tc.wantErr)
+			}
+			require.Positive(t, waits)
 		})
 	}
 }

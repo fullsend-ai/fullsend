@@ -509,7 +509,7 @@ func TestThenHarnessAgentDidNotRun_WaitsForRunsStillDeciding(t *testing.T) {
 	mock := &mockCIDriver{
 		countFn: func(context.Context, string, string, string, time.Time) (int, error) {
 			settled = true
-			return 1, nil
+			return 0, nil // the job was cancelled, so it is not counted
 		},
 		assertNoArtifactFn: func(context.Context, string, string, string, time.Time) error {
 			if settled {
@@ -520,6 +520,21 @@ func TestThenHarnessAgentDidNotRun_WaitsForRunsStillDeciding(t *testing.T) {
 	}
 	w := &world.World{CI: mock, ScenarioStart: time.Now().Add(-defaultSettleDuration)}
 	require.ErrorContains(t, thenHarnessAgentDidNotRun(w, "agent"), "the agent ran")
+}
+
+// A job the settle wait counted must fail the check even when the next
+// listing no longer shows it.
+func TestThenHarnessAgentDidNotRun_KeepsCountedDispatch(t *testing.T) {
+	mock := &mockCIDriver{
+		countFn: func(context.Context, string, string, string, time.Time) (int, error) {
+			return 1, nil
+		},
+		assertNoArtifactFn: func(context.Context, string, string, string, time.Time) error {
+			return nil
+		},
+	}
+	w := &world.World{CI: mock, ScenarioStart: time.Now().Add(-defaultSettleDuration)}
+	require.ErrorContains(t, thenHarnessAgentDidNotRun(w, "agent"), "1 run(s) dispatched it")
 }
 
 func TestThenHarnessAgentDidNotRun_FailsWhenRunsDoNotSettle(t *testing.T) {

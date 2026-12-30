@@ -202,3 +202,5 @@ Prefer unit tests with `httptest` for REST helpers. Optional smoke scenarios aga
 - [ ] Forgejo SCM, Forgejo Actions CI, and `forgejo-dev` install drivers (selection, not-implemented SCM/CI stubs, and the managed stack lifecycle; see [Forgejo drivers](#forgejo-drivers))
 - [ ] Tekton CI driver
 - [ ] Non-GitHub install backends
+
+The optional `ci.HarnessAbsenceWaiter` checks for prohibited jobs during every settling poll, preserving a positive observation when a later listing changes. Other drivers use the dispatch count and the artifact assertion.

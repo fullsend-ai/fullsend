@@ -180,3 +180,8 @@ func DownloadAgentArtifactsAfter(ctx context.Context, d Driver, owner, repo, age
 	}
 	return d.DownloadNamedArtifactAfter(ctx, owner, repo, "fullsend-"+agent, after, destDir)
 }
+
+// HarnessAbsenceWaiter settles runs and checks all jobs in the same poll.
+type HarnessAbsenceWaiter interface {
+	WaitForHarnessAbsence(context.Context, string, string, string, time.Time) error
+}

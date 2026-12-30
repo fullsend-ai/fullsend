@@ -3350,7 +3350,10 @@ func TestAssertNoHarnessAgentArtifact_SkippedBuiltinJobIsNotEvidence(t *testing.
 		},
 	}
 	client.WorkflowRunJobs = map[int][]forge.WorkflowJob{
-		10: {{ID: 1, Name: "dispatch / Fix", Status: "completed", Conclusion: "skipped"}},
+		10: {
+			{ID: 1, Name: "dispatch / Fix", Status: "completed", Conclusion: "skipped"},
+			{ID: 2, Name: "dispatch / Harness run (${{ matrix.agent }})", Status: "completed", Conclusion: "skipped"},
+		},
 	}
 
 	d := newTestDriver(client)
