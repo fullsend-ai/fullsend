@@ -356,6 +356,106 @@ func TestCodexRedactJSONLine_WithholdsAnOversizeLineHidingASecret(t *testing.T) 
 		assert.NotEqual(t, codexWithheldLine, got)
 		assert.Contains(t, got, `"pad"`, "the rest of the line is kept")
 	})
+
+	// Each secret is judged by its own spelling, not by the whole string:
+	// an unrelated escape beside a literal secret does not hold the line
+	// back.
+	t.Run("literal secret beside an unrelated escape is masked in place", func(t *testing.T) {
+		secret := registerTestSecret(t, "")
+		got := string(codexRedactJSONLine(oversize(secret + ` then a \"quoted\" word`)))
+		assert.NotContains(t, got, secret)
+		assert.NotEqual(t, codexWithheldLine, got)
+		assert.Contains(t, got, `\"quoted\" word`, "the rest of the string is kept")
+		assert.Contains(t, got, `"pad"`, "the rest of the line is kept")
+	})
+
+	// Within one string, too, a literal copy does not vouch for an escaped
+	// copy of the same secret.
+	t.Run("literal copy does not vouch for an escaped copy in the same string", func(t *testing.T) {
+		secret := registerTestSecret(t, "")
+		got := string(codexRedactJSONLine(oversize(secret + " " + escaped(secret))))
+		assert.NotContains(t, got, escaped(secret))
+		assert.Equal(t, codexWithheldLine, got)
+	})
+
+	// A pattern whose context only an escape supplies is not matched by the
+	// text pass: here the escaped newline is what lets the assignment match
+	// at the start of a line.
+	t.Run("pattern context spelled with an escape is held back", func(t *testing.T) {
+		got := string(codexRedactJSONLine(oversize(`x\nAPI_TOKEN=zz-unregistered-assigned-value`)))
+		assert.NotContains(t, got, "zz-unregistered-assigned-value")
+		assert.Equal(t, codexWithheldLine, got)
+	})
+}
+
+// A span the check cannot use counts as a miss, so the line is held back:
+// one with no string in it, and one the text pass leaves undecodable.
+func TestCodexTextPassMissesSecret_FailsClosed(t *testing.T) {
+	secret := registerTestSecret(t, "")
+	assert.True(t, codexTextPassMissesSecret([]byte(`, 12`)))
+	assert.True(t, codexTextPassMissesSecret([]byte(`,"\`+secret+`"`)))
+	assert.False(t, codexTextPassMissesSecret([]byte(`,"`+secret+`"`)))
+}
+
+// A string value under a key that names a credential is masked on an
+// oversized line as the decode path masks it, whether or not the text pass
+// could see the pair. The value is opaque and unregistered, so only the key
+// can drive the masking. The escaped forms leaked before (fullsend#10705),
+// and so did the literal pair once an escaped quote earlier on the line
+// shifted where the text pass's json_field pattern matched.
+func TestCodexRedactJSONLine_MasksSensitiveKeysOnAnOversizeLine(t *testing.T) {
+	t.Parallel()
+	const opaque = "zz-opaque-unregistered-field-value"
+	oversize := func(prefix string) []byte {
+		var b strings.Builder
+		b.WriteString(prefix)
+		b.WriteString(`,"pad":"`)
+		for b.Len() <= maxTranscriptLineSize {
+			b.WriteString("x")
+		}
+		b.WriteString(`"}`)
+		return []byte(b.String())
+	}
+	for name, prefix := range map[string]string{
+		"literal pair":                  `{"password":"` + opaque + `"`,
+		"escaped quote in the value":    `{"password":"zz\"` + opaque + `"`,
+		"escaped key":                   `{"pass` + "\\u0077" + `ord":"` + opaque + `"`,
+		"nested authorization":          `{"headers":{"Authorization":"` + opaque + `"}`,
+		"api key after a closed object": `{"a":{"b":1},"api_key":"` + opaque + `"`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			got := codexRedactJSONLine(oversize(prefix))
+			assert.NotContains(t, string(got), opaque)
+			assert.NotContains(t, string(got), "fullsend_withheld", "the line is masked, not held back")
+			assert.Contains(t, string(got), `"***"`)
+			assert.True(t, json.Valid(got), "masking keeps the line valid JSON")
+		})
+	}
+	// The escaped quotes in the first string make the text pass's json_field
+	// pattern match from inside it, ending at the password key's opening
+	// quote, so the pattern never sees the pair itself. (That stray match
+	// also rewrites the brackets, so the line is not checked for validity.)
+	t.Run("literal pair after a shifting quote", func(t *testing.T) {
+		got := string(codexRedactJSONLine(oversize(
+			`{"a":["\"token\": ",[[[[[[[[{"password":"` + opaque + `"}]]]]]]]]]`)))
+		assert.NotContains(t, got, opaque)
+		assert.NotContains(t, got, "fullsend_withheld", "the line is masked, not held back")
+		assert.Contains(t, got, `"password":"***"`)
+	})
+	// Only a string in a key's value position is masked: the same text as an
+	// array element, under an ordinary key, or after the sensitive key's
+	// value has closed is left alone, as is a value too short to mask.
+	for name, prefix := range map[string]string{
+		"ordinary key":              `{"note":"` + opaque + `"`,
+		"sensitive word as a value": `{"x":["password","` + opaque + `"]`,
+		"key after a sensitive one": `{"password":{"a":1},"note":"` + opaque + `"`,
+		"short value":               `{"password":"short","note":"` + opaque + `"`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			got := string(codexRedactJSONLine(oversize(prefix)))
+			assert.Contains(t, got, prefix, "the line is kept untouched")
+		})
+	}
 }
 
 // The live output tee is the path that reaches the oversize branch: Run
