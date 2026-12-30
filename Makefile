@@ -187,7 +187,7 @@ lint-md-links:
 
 # The suites are listed in hack/script-test.mk. Do not include that file here.
 script-test:
-	@$(MAKE) --no-print-directory -f hack/script-test.mk
+	@$(MAKE) --no-print-directory -f hack/script-test.mk script-test
 
 test: lint-all go-test script-test
 
