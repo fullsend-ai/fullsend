@@ -288,7 +288,7 @@ func TestPrepareGitHubBootstrapRejectsInputs(t *testing.T) {
 		{"no github section", GitHubBootstrapInput{ManifestPath: manifest("version: 1\n")}, "exactly one repository"},
 		{"gitlab section", GitHubBootstrapInput{ManifestPath: manifest(valid + "gitlab:\n  url: https://gitlab.example.com\n  repos:\n    - name: group/project\n")}, "remove the gitlab and forgejo sections"},
 		{"glob entry", GitHubBootstrapInput{ManifestPath: manifest(strings.Replace(valid, "acme/api", "acme/*", 1))}, "not the glob"},
-		{"other repository", GitHubBootstrapInput{ManifestPath: manifest(valid), Repo: "acme/web"}, "not the requested acme/web"},
+		{"other repository", GitHubBootstrapInput{ManifestPath: manifest(valid), Repo: "acme/web"}, `not the requested "acme/web"`},
 		{"no inference auth", GitHubBootstrapInput{ManifestPath: manifest(strings.Replace(valid, "defaults:\n  inference:\n    auth: vertex-wif\n", "", 1))}, "no inference authentication selected"},
 		{"tag fullsend_ref", GitHubBootstrapInput{ManifestPath: manifest(strings.Replace(valid, bootstrapCommit, "v1.2.3", 1))}, "full lowercase commit SHA"},
 		{"unset fullsend_ref", GitHubBootstrapInput{ManifestPath: manifest(strings.Replace(valid, "  fullsend_ref: "+bootstrapCommit+"\n", "", 1))}, "full lowercase commit SHA"},

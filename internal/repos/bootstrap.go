@@ -122,7 +122,7 @@ func PrepareGitHubBootstrap(ctx context.Context, client forge.Client, in GitHubB
 		target = DefaultGitHubURL
 	}
 	if !strings.EqualFold(strings.TrimSuffix(target, "/"), server) {
-		return nil, fmt.Errorf("the manifest github.url %q does not match the GitHub server %s; managed apply only accepts a manifest for the server it runs on", target, server)
+		return nil, fmt.Errorf("the manifest github.url %q does not match the GitHub server %q; managed apply only accepts a manifest for the server it runs on", target, server)
 	}
 	cfg, _ := m.ResolveConfig(owner, repo)
 	// Managed Apply rejects a manifest that resolves a config_base preset
@@ -144,7 +144,7 @@ func PrepareGitHubBootstrap(ctx context.Context, client forge.Client, in GitHubB
 		return nil, fmt.Errorf("bootstrap requires fullsend_ref for %s/%s to be a full lowercase commit SHA of %s/%s, got %q", owner, repo, shimOwner, shimRepo, sha)
 	}
 	if in.FullsendRef != "" && in.FullsendRef != sha {
-		return nil, fmt.Errorf("the manifest pins fullsend_ref %s for %s/%s, not the requested %s", sha, owner, repo, in.FullsendRef)
+		return nil, fmt.Errorf("the manifest pins fullsend_ref %q for %s/%s, not the requested %q", sha, owner, repo, in.FullsendRef)
 	}
 	// The checks above give specific guidance. Validate the exact bytes to
 	// propose with managed Apply's own validator last, so the two cannot
@@ -286,7 +286,7 @@ func bootstrapTarget(m *Manifest, want string) (string, string, error) {
 		return "", "", fmt.Errorf("invalid repository in bootstrap manifest: %w", err)
 	}
 	if want != "" && !strings.EqualFold(want, name) {
-		return "", "", fmt.Errorf("the manifest declares %s, not the requested %s", name, want)
+		return "", "", fmt.Errorf("the manifest declares %q, not the requested %q", name, want)
 	}
 	owner, repo, _ := strings.Cut(name, "/")
 	return owner, repo, nil
