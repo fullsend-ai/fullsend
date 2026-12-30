@@ -63,6 +63,10 @@ type OIDCProviderConfig struct {
 	// enables the provider, and takes precedence over
 	// RequiredConditionClause.
 	CreateOnly bool
+	// RejectExisting, with CreateOnly, makes a create conflict fail with
+	// ErrWIFProviderExists instead of accepting a provider that matches the
+	// config: the caller needs a provider this call created.
+	RejectExisting bool
 }
 
 // defaultGitHubAttributeMapping is the attribute mapping applied to WIF
@@ -114,6 +118,29 @@ type ProjectIAMRoleBinding struct {
 // IAM policy snapshot a write is about to modify. It returns
 // alreadyGranted=true when no write is needed, or an error to abort.
 type ProjectIAMBindingValidator func(bindings []ProjectIAMRoleBinding) (alreadyGranted bool, err error)
+
+// ErrWIFProviderExists reports that a provider this call had to create
+// already exists.
+var ErrWIFProviderExists = errors.New("WIF provider already exists")
+
+// ErrIAMPolicyChanged reports that the project IAM policy no longer has the
+// etag the caller expected.
+var ErrIAMPolicyChanged = errors.New("project IAM policy changed")
+
+// IAMWriteOption customizes SetProjectIAMBindingValidated.
+type IAMWriteOption func(*iamWriteOptions)
+
+type iamWriteOptions struct {
+	expectedEtag string
+}
+
+// WithExpectedPolicyEtag binds the write to the policy revision with this
+// etag. If the policy read for the write has a different etag, or the
+// conditional write conflicts, the call fails with ErrIAMPolicyChanged and
+// does not retry against a newer revision.
+func WithExpectedPolicyEtag(etag string) IAMWriteOption {
+	return func(o *iamWriteOptions) { o.expectedEtag = etag }
+}
 
 // WIFProviderStateActive is the State of a provider that is not soft-deleted.
 const WIFProviderStateActive = "ACTIVE"
@@ -219,16 +246,18 @@ type GCFClient interface {
 	SetProjectIAMBinding(ctx context.Context, projectID, member, role string) error
 	// GetProjectIAMRoleBindings reads a project's IAM policy (version 3,
 	// so conditional bindings keep their conditions) and returns every
-	// binding for role. Read-only.
-	GetProjectIAMRoleBindings(ctx context.Context, projectID, role string) ([]ProjectIAMRoleBinding, error)
+	// binding for role, with the policy's etag. Read-only.
+	GetProjectIAMRoleBindings(ctx context.Context, projectID, role string) (bindings []ProjectIAMRoleBinding, etag string, err error)
 	// SetProjectIAMBindingValidated adds member to an unconditional binding
 	// for role without disturbing any other binding or condition. Unlike
 	// SetProjectIAMBinding, it reads the version 3 policy it will write and
 	// passes that snapshot's bindings for role to validate before writing; a
 	// validate error aborts without a write. After an etag conflict it
 	// re-reads the policy and validates again. wrote is false when validate
-	// reports the binding already exists.
-	SetProjectIAMBindingValidated(ctx context.Context, projectID, member, role string, validate ProjectIAMBindingValidator) (wrote bool, err error)
+	// reports the binding already exists. With WithExpectedPolicyEtag the
+	// write is bound to that policy revision and is never retried against a
+	// newer one.
+	SetProjectIAMBindingValidated(ctx context.Context, projectID, member, role string, validate ProjectIAMBindingValidator, opts ...IAMWriteOption) (wrote bool, err error)
 
 	// Cloud Run IAM (for function invoker policy)
 	SetCloudRunInvoker(ctx context.Context, projectID, region, serviceName string) error
@@ -451,6 +480,9 @@ func (c *LiveGCFClient) CreateWIFProvider(ctx context.Context, projectNumber, po
 	if resp.StatusCode == http.StatusConflict {
 		io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
 		if cfg.CreateOnly {
+			if cfg.RejectExisting {
+				return fmt.Errorf("WIF provider %s: %w", providerID, ErrWIFProviderExists)
+			}
 			existing, err := c.GetWIFProvider(ctx, projectNumber, poolID, providerID)
 			if err != nil {
 				return fmt.Errorf("re-reading WIF provider %s after create conflict: %w", providerID, err)
@@ -1061,24 +1093,25 @@ func (c *LiveGCFClient) SetProjectIAMBinding(ctx context.Context, projectID, mem
 }
 
 // GetProjectIAMRoleBindings reads a project's IAM policy and returns the
-// bindings for role. It requests policy version 3: with version 1,
+// bindings for role and the policy's etag. It requests policy version 3: with version 1,
 // conditional bindings come back under a "<role>_withcond_<hash>" role
 // with their condition stripped.
-func (c *LiveGCFClient) GetProjectIAMRoleBindings(ctx context.Context, projectID, role string) ([]ProjectIAMRoleBinding, error) {
+func (c *LiveGCFClient) GetProjectIAMRoleBindings(ctx context.Context, projectID, role string) ([]ProjectIAMRoleBinding, string, error) {
 	getURL := fmt.Sprintf("https://cloudresourcemanager.googleapis.com/v1/projects/%s:getIamPolicy",
 		url.PathEscape(projectID))
 	resp, err := c.Client.DoRequest(ctx, http.MethodPost, getURL, `{"options":{"requestedPolicyVersion":3}}`)
 	if err != nil {
-		return nil, fmt.Errorf("getting IAM policy: %w", err)
+		return nil, "", fmt.Errorf("getting IAM policy: %w", err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-		return nil, fmt.Errorf("getting IAM policy returned %d: %s", resp.StatusCode, gcp.ExtractErrorMessage(body))
+		return nil, "", fmt.Errorf("getting IAM policy returned %d: %s", resp.StatusCode, gcp.ExtractErrorMessage(body))
 	}
 
 	var policy struct {
+		Etag     string `json:"etag"`
 		Bindings []struct {
 			Role      string   `json:"role"`
 			Members   []string `json:"members"`
@@ -1088,7 +1121,7 @@ func (c *LiveGCFClient) GetProjectIAMRoleBindings(ctx context.Context, projectID
 		} `json:"bindings"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&policy); err != nil {
-		return nil, fmt.Errorf("decoding IAM policy: %w", err)
+		return nil, "", fmt.Errorf("decoding IAM policy: %w", err)
 	}
 
 	var out []ProjectIAMRoleBinding
@@ -1102,7 +1135,7 @@ func (c *LiveGCFClient) GetProjectIAMRoleBindings(ctx context.Context, projectID
 		}
 		out = append(out, binding)
 	}
-	return out, nil
+	return out, policy.Etag, nil
 }
 
 // SetProjectIAMBindingValidated implements GCFClient. Each attempt reads the
@@ -1110,7 +1143,11 @@ func (c *LiveGCFClient) GetProjectIAMRoleBindings(ctx context.Context, projectID
 // role's bindings in that snapshot, and writes the same snapshot back with
 // its etag, so a concurrent change fails the write with a 409 and the next
 // attempt validates the newer policy. It retries like SetProjectIAMBinding.
-func (c *LiveGCFClient) SetProjectIAMBindingValidated(ctx context.Context, projectID, member, role string, validate ProjectIAMBindingValidator) (bool, error) {
+func (c *LiveGCFClient) SetProjectIAMBindingValidated(ctx context.Context, projectID, member, role string, validate ProjectIAMBindingValidator, opts ...IAMWriteOption) (bool, error) {
+	var o iamWriteOptions
+	for _, opt := range opts {
+		opt(&o)
+	}
 	const maxRetries = 7
 	getURL := fmt.Sprintf("https://cloudresourcemanager.googleapis.com/v1/projects/%s:getIamPolicy",
 		url.PathEscape(projectID))
@@ -1118,7 +1155,7 @@ func (c *LiveGCFClient) SetProjectIAMBindingValidated(ctx context.Context, proje
 		url.PathEscape(projectID))
 
 	for attempt := range maxRetries {
-		wrote, err := c.trySetValidatedIAMBinding(ctx, getURL, setURL, member, role, validate)
+		wrote, err := c.trySetValidatedIAMBinding(ctx, getURL, setURL, member, role, o.expectedEtag, validate)
 		if err == nil {
 			return wrote, nil
 		}
@@ -1135,7 +1172,7 @@ func (c *LiveGCFClient) SetProjectIAMBindingValidated(ctx context.Context, proje
 }
 
 // trySetValidatedIAMBinding performs one validated read-modify-write cycle.
-func (c *LiveGCFClient) trySetValidatedIAMBinding(ctx context.Context, getURL, setURL, member, role string, validate ProjectIAMBindingValidator) (bool, error) {
+func (c *LiveGCFClient) trySetValidatedIAMBinding(ctx context.Context, getURL, setURL, member, role, expectedEtag string, validate ProjectIAMBindingValidator) (bool, error) {
 	resp, err := c.Client.DoRequest(ctx, http.MethodPost, getURL, `{"options":{"requestedPolicyVersion":3}}`)
 	if err != nil {
 		return false, fmt.Errorf("getting IAM policy: %w", err)
@@ -1150,6 +1187,13 @@ func (c *LiveGCFClient) trySetValidatedIAMBinding(ctx context.Context, getURL, s
 	var policy map[string]interface{}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&policy); err != nil {
 		return false, fmt.Errorf("decoding IAM policy: %w", err)
+	}
+
+	// A write bound to an expected revision stops on any other revision.
+	if expectedEtag != "" {
+		if etag, _ := policy["etag"].(string); etag != expectedEtag {
+			return false, fmt.Errorf("IAM policy etag is %q, expected %q: %w", etag, expectedEtag, ErrIAMPolicyChanged)
+		}
 	}
 
 	bindings, _ := policy["bindings"].([]interface{})
@@ -1222,6 +1266,9 @@ func (c *LiveGCFClient) trySetValidatedIAMBinding(ctx context.Context, getURL, s
 
 	if setResp.StatusCode == http.StatusConflict {
 		io.Copy(io.Discard, io.LimitReader(setResp.Body, 1<<20))
+		if expectedEtag != "" {
+			return false, fmt.Errorf("IAM policy changed after etag %q was read: %w", expectedEtag, ErrIAMPolicyChanged)
+		}
 		return false, &conflictError{status: setResp.StatusCode}
 	}
 	if setResp.StatusCode != http.StatusOK {

@@ -147,6 +147,15 @@ func (e *QualifiedIdentityMismatchError) Error() string {
 // the default mode grants). Otherwise it creates whichever of the provider
 // and binding is missing; a re-run against a matching provider and binding
 // makes no writes.
+//
+// With Config.ExpectedIAMPolicyEtag set, it is a guarded create instead: the
+// provider must not exist on the first read and creation must not report
+// AlreadyExists (a matching provider is not accepted as this call's), and the
+// grant is bound to the project IAM policy revision with that etag. A
+// different etag on the first read, or a conflict on the conditional write,
+// stops without granting access and is never retried against a newer
+// revision. If this call already created the provider, the error says so; it
+// does not delete it.
 func (p *Provisioner) ProvisionQualifiedGitHubRepoWIF(ctx context.Context) (*QualifiedRepoWIFResult, error) {
 	if p.cfg.ProjectID == "" {
 		return nil, fmt.Errorf("GCP project ID is required")
@@ -175,9 +184,25 @@ func (p *Provisioner) ProvisionQualifiedGitHubRepoWIF(ctx context.Context) (*Qua
 	if err != nil {
 		return nil, fmt.Errorf("reading WIF provider %s (no changes were made): %w", plan.ProviderID, err)
 	}
-	bindings, err := p.gcpAPI.GetProjectIAMRoleBindings(ctx, p.cfg.ProjectID, vertexAIUserRole)
+	bindings, etag, err := p.gcpAPI.GetProjectIAMRoleBindings(ctx, p.cfg.ProjectID, vertexAIUserRole)
 	if err != nil {
 		return nil, fmt.Errorf("reading %s bindings on project %s (no changes were made): %w", vertexAIUserRole, p.cfg.ProjectID, err)
+	}
+
+	// A guarded create needs a provider this call creates and the policy
+	// revision the caller verified. Check both before any write.
+	expectedEtag := p.cfg.ExpectedIAMPolicyEtag
+	guarded := expectedEtag != ""
+	if guarded {
+		if existing != nil {
+			return nil, fmt.Errorf("WIF provider %s already exists; an expected IAM policy etag requires a new provider (no changes were made): %w",
+				plan.ProviderID, ErrWIFProviderExists)
+		}
+		if etag != expectedEtag {
+			return nil, fmt.Errorf("project %s IAM policy etag is %q, expected %q (no changes were made): %w",
+				p.cfg.ProjectID, etag, expectedEtag, ErrIAMPolicyChanged)
+		}
+		desired.RejectExisting = true
 	}
 
 	var mismatches []string
@@ -204,6 +229,10 @@ func (p *Provisioner) ProvisionQualifiedGitHubRepoWIF(ctx context.Context) (*Qua
 		// preflight read: another provisioner may have changed the policy
 		// since. The check repeats after every etag conflict.
 		legacy := plan.legacyPrincipal(projectNumber, pool)
+		var writeOpts []IAMWriteOption
+		if guarded {
+			writeOpts = append(writeOpts, WithExpectedPolicyEtag(expectedEtag))
+		}
 		wrote, err := p.gcpAPI.SetProjectIAMBindingValidated(ctx, p.cfg.ProjectID, result.Principal, vertexAIUserRole,
 			func(bindings []ProjectIAMRoleBinding) (bool, error) {
 				granted, mismatches := qualifiedBindingState(bindings, result.Principal, legacy)
@@ -211,11 +240,15 @@ func (p *Provisioner) ProvisionQualifiedGitHubRepoWIF(ctx context.Context) (*Qua
 					return false, &QualifiedIdentityMismatchError{Mismatches: mismatches, ChangesMade: result.ProviderCreated}
 				}
 				return granted, nil
-			})
+			}, writeOpts...)
 		if err != nil {
 			var mismatch *QualifiedIdentityMismatchError
 			if errors.As(err, &mismatch) {
 				return nil, err
+			}
+			if guarded && result.ProviderCreated {
+				return nil, fmt.Errorf("granting Agent Platform access for repo %s failed after this run created WIF provider %s; no IAM binding was granted and the provider was not deleted: %w",
+					plan.Identity, plan.ProviderID, err)
 			}
 			return nil, fmt.Errorf("granting Agent Platform access for repo %s: %w", plan.Identity, err)
 		}

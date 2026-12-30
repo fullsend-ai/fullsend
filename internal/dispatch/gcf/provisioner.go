@@ -129,6 +129,11 @@ type Config struct {
 	Repo              string // "owner/repo" to register/scope WIF for one repo; empty = no repo registration (Provision) or org-scoped WIF (inference ProvisionWIF)
 	FunctionSourceDir string // path to Cloud Function source directory
 
+	// ExpectedIAMPolicyEtag, when set, makes ProvisionQualifiedGitHubRepoWIF
+	// a guarded create: it requires a new provider and binds the IAM grant to
+	// the project IAM policy revision with this etag. Unused elsewhere.
+	ExpectedIAMPolicyEtag string
+
 	// AgentPEMs maps role → PEM private key data for all agent Apps.
 	AgentPEMs map[string][]byte
 

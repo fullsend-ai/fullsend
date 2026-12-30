@@ -291,6 +291,21 @@ func TestLiveGCFClient_CreateWIFProvider(t *testing.T) {
 			})
 		}
 
+		t.Run("reject-existing conflict fails without re-reading a matching provider", func(t *testing.T) {
+			callCount := 0
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				callCount++
+				w.WriteHeader(http.StatusConflict)
+			}))
+			defer srv.Close()
+
+			guarded := cfg
+			guarded.RejectExisting = true
+			err := newTestClient(srv).CreateWIFProvider(context.Background(), "123", "pool", plan.ProviderID, guarded)
+			require.ErrorIs(t, err, ErrWIFProviderExists)
+			assert.Equal(t, 1, callCount, "expected only the create request")
+		})
+
 		t.Run("provider gone on re-read", func(t *testing.T) {
 			callCount := 0
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -1032,7 +1047,7 @@ func TestLiveGCFClient_GetProjectIAMRoleBindings(t *testing.T) {
 			body, _ := io.ReadAll(r.Body)
 			assert.JSONEq(t, `{"options":{"requestedPolicyVersion":3}}`, string(body))
 			w.WriteHeader(http.StatusOK)
-			fmt.Fprintln(w, `{"version":3,"bindings":[
+			fmt.Fprintln(w, `{"version":3,"etag":"E7","bindings":[
 				{"role":"roles/viewer","members":["user:a@example.com"]},
 				{"role":"roles/aiplatform.user","members":["principalSet://one"]},
 				{"role":"roles/aiplatform.user","members":["principalSet://two"],"condition":{"title":"t","expression":"request.time < timestamp('2030-01-01T00:00:00Z')"}}
@@ -1040,8 +1055,9 @@ func TestLiveGCFClient_GetProjectIAMRoleBindings(t *testing.T) {
 		}))
 		defer srv.Close()
 
-		got, err := newTestClient(srv).GetProjectIAMRoleBindings(context.Background(), "my-project", "roles/aiplatform.user")
+		got, etag, err := newTestClient(srv).GetProjectIAMRoleBindings(context.Background(), "my-project", "roles/aiplatform.user")
 		require.NoError(t, err)
+		assert.Equal(t, "E7", etag)
 		assert.Equal(t, []ProjectIAMRoleBinding{
 			{Members: []string{"principalSet://one"}},
 			{Members: []string{"principalSet://two"}, Condition: "request.time < timestamp('2030-01-01T00:00:00Z')"},
@@ -1055,7 +1071,7 @@ func TestLiveGCFClient_GetProjectIAMRoleBindings(t *testing.T) {
 		}))
 		defer srv.Close()
 
-		_, err := newTestClient(srv).GetProjectIAMRoleBindings(context.Background(), "my-project", "roles/aiplatform.user")
+		_, _, err := newTestClient(srv).GetProjectIAMRoleBindings(context.Background(), "my-project", "roles/aiplatform.user")
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "403")
 		assert.Contains(t, err.Error(), "denied")
@@ -1068,7 +1084,7 @@ func TestLiveGCFClient_GetProjectIAMRoleBindings(t *testing.T) {
 		}))
 		defer srv.Close()
 
-		_, err := newTestClient(srv).GetProjectIAMRoleBindings(context.Background(), "my-project", "roles/aiplatform.user")
+		_, _, err := newTestClient(srv).GetProjectIAMRoleBindings(context.Background(), "my-project", "roles/aiplatform.user")
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "decoding IAM policy")
 	})
@@ -1317,6 +1333,68 @@ func TestLiveGCFClient_SetProjectIAMBindingValidated(t *testing.T) {
 		_, err := newTestClient(srv).SetProjectIAMBindingValidated(context.Background(), "my-project", member, role, acceptAll)
 		require.Error(t, err)
 		assert.True(t, isConflict(err))
+	})
+
+	t.Run("expected etag: matching revision is written", func(t *testing.T) {
+		var sets int
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, ":getIamPolicy") {
+				fmt.Fprintln(w, `{"etag":"E1","bindings":[]}`)
+				return
+			}
+			sets++
+			body, _ := io.ReadAll(r.Body)
+			assert.Contains(t, string(body), `"etag":"E1"`)
+		}))
+		defer srv.Close()
+
+		wrote, err := newTestClient(srv).SetProjectIAMBindingValidated(context.Background(), "my-project", member, role, acceptAll, WithExpectedPolicyEtag("E1"))
+		require.NoError(t, err)
+		assert.True(t, wrote)
+		assert.Equal(t, 1, sets)
+	})
+
+	t.Run("expected etag: different revision stops before validating or writing", func(t *testing.T) {
+		var gets int
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, ":getIamPolicy") {
+				gets++
+				fmt.Fprintln(w, `{"etag":"E2","bindings":[]}`)
+				return
+			}
+			t.Errorf("unexpected write %s", r.URL.Path)
+		}))
+		defer srv.Close()
+
+		validated := false
+		wrote, err := newTestClient(srv).SetProjectIAMBindingValidated(context.Background(), "my-project", member, role,
+			func([]ProjectIAMRoleBinding) (bool, error) { validated = true; return false, nil }, WithExpectedPolicyEtag("E1"))
+		require.ErrorIs(t, err, ErrIAMPolicyChanged)
+		assert.False(t, wrote)
+		assert.False(t, validated)
+		assert.Equal(t, 1, gets)
+	})
+
+	t.Run("expected etag: write conflict is not retried", func(t *testing.T) {
+		setIAMDelay(t)
+		var gets, sets int
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, ":getIamPolicy") {
+				gets++
+				fmt.Fprintln(w, `{"etag":"E1","bindings":[]}`)
+				return
+			}
+			sets++
+			w.WriteHeader(http.StatusConflict)
+		}))
+		defer srv.Close()
+
+		wrote, err := newTestClient(srv).SetProjectIAMBindingValidated(context.Background(), "my-project", member, role, acceptAll, WithExpectedPolicyEtag("E1"))
+		require.ErrorIs(t, err, ErrIAMPolicyChanged)
+		assert.False(t, isConflict(err))
+		assert.False(t, wrote)
+		assert.Equal(t, 1, gets)
+		assert.Equal(t, 1, sets)
 	})
 
 	t.Run("errors", func(t *testing.T) {

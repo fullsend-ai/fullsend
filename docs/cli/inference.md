@@ -58,6 +58,13 @@ The opt-in mode never changes existing configuration and never enables GCP APIs:
 
 Otherwise it creates whichever of the provider and the binding is missing. The binding write adds the principal to the policy it just read, keeping every existing binding and condition, and repeats the check above against the current policy after each etag conflict. If another provisioner adds a conflicting binding in the meantime, the command fails without granting. Re-running against a matching provider and binding makes no changes. Migrating providers or bindings created by the default mode is not supported: remove or fix them manually, then re-run. Without the flag, per-repo mode behaves as before.
 
+To bind a first-time creation to the project IAM policy you verified, pass its etag as the flag's optional value, with `=` (a space-separated value is read as a positional argument): `--forge-qualified-identity=<etag>`. The command then requires a new provider and stops without granting access if:
+
+- the provider already exists on the first read, or creation reports it already exists (a matching provider is not accepted as one this run created);
+- the project IAM policy etag differs from the expected one on the first read, or the conditional write conflicts. The command does not retry against a newer policy revision.
+
+If the run had already created the provider when the grant failed, the error says so. The command never deletes it; remove it manually or re-run without the etag. Dry-run output, the default behavior, and re-runs without an etag are unchanged. `--forge-qualified-identity=true` and `=false` keep their boolean meaning.
+
 `inference status` checks only the default-mode condition, so it reports a forge-qualified provider as a condition mismatch. `inference deprovision` deletes the provider in either mode; revoke the `attribute.repository/github.com/<owner/repo>` binding manually.
 
 GitLab mode creates a dedicated provider for one GitLab project:
@@ -90,7 +97,7 @@ Find the numeric project ID on the project's **Settings → General** page. The 
 | `--forge` | `github` | Forge whose CI identities the provider trusts: `github` or `gitlab` |
 | `--gitlab-project-id` | | Numeric GitLab project ID. Required with `--forge gitlab` |
 | `--gitlab-url` | `https://gitlab.com` | GitLab instance URL used as the OIDC issuer. Must match the instance that signs the project's `id_tokens` (`--forge gitlab` only) |
-| `--forge-qualified-identity` | `false` | Opt in to a `github.com/<owner/repo>` identity with a condition that checks the issuer and repository. Never modifies existing configuration or enables APIs. GitHub `owner/repo` targets only |
+| `--forge-qualified-identity[=<etag>]` | `false` | Opt in to a `github.com/<owner/repo>` identity with a condition that checks the issuer and repository. Never modifies existing configuration or enables APIs. GitHub `owner/repo` targets only. With an expected project IAM policy etag, requires a new provider and grants only on that policy revision |
 
 ### Required IAM roles
 

@@ -68,6 +68,11 @@ type fakeGCFClient struct {
 	// write sees instead of projectIAMRoleBindings, to simulate a change
 	// between the preflight read and the write.
 	iamWriteBindings []ProjectIAMRoleBinding
+	// projectIAMEtag is the policy etag GetProjectIAMRoleBindings returns.
+	projectIAMEtag string
+	// iamWriteEtag, when non-empty, is the etag a validated write sees
+	// instead of projectIAMEtag.
+	iamWriteEtag string
 }
 
 type projectIAMBinding struct {
@@ -185,15 +190,28 @@ func (f *fakeGCFClient) SetProjectIAMBinding(_ context.Context, projectID, membe
 	f.projectIAMBindings = append(f.projectIAMBindings, projectIAMBinding{projectID, member, role})
 	return f.record("SetProjectIAMBinding")
 }
-func (f *fakeGCFClient) GetProjectIAMRoleBindings(_ context.Context, _, _ string) ([]ProjectIAMRoleBinding, error) {
+func (f *fakeGCFClient) GetProjectIAMRoleBindings(_ context.Context, _, _ string) ([]ProjectIAMRoleBinding, string, error) {
 	if err := f.record("GetProjectIAMRoleBindings"); err != nil {
-		return nil, err
+		return nil, "", err
 	}
-	return f.projectIAMRoleBindings, nil
+	return f.projectIAMRoleBindings, f.projectIAMEtag, nil
 }
-func (f *fakeGCFClient) SetProjectIAMBindingValidated(_ context.Context, projectID, member, role string, validate ProjectIAMBindingValidator) (bool, error) {
+func (f *fakeGCFClient) SetProjectIAMBindingValidated(_ context.Context, projectID, member, role string, validate ProjectIAMBindingValidator, opts ...IAMWriteOption) (bool, error) {
 	if err := f.record("SetProjectIAMBindingValidated"); err != nil {
 		return false, err
+	}
+	var o iamWriteOptions
+	for _, opt := range opts {
+		opt(&o)
+	}
+	if o.expectedEtag != "" {
+		etag := f.projectIAMEtag
+		if f.iamWriteEtag != "" {
+			etag = f.iamWriteEtag
+		}
+		if etag != o.expectedEtag {
+			return false, fmt.Errorf("IAM policy etag is %q, expected %q: %w", etag, o.expectedEtag, ErrIAMPolicyChanged)
+		}
 	}
 	bindings := f.projectIAMRoleBindings
 	if f.iamWriteBindings != nil {
@@ -364,6 +382,12 @@ func WithFakeWIFProvider(p *WIFProviderInfo) FakeGCFOption {
 // returns.
 func WithFakeProjectIAMRoleBindings(bindings []ProjectIAMRoleBinding) FakeGCFOption {
 	return func(f *fakeGCFClient) { f.projectIAMRoleBindings = bindings }
+}
+
+// WithFakeProjectIAMEtag sets the policy etag GetProjectIAMRoleBindings
+// returns.
+func WithFakeProjectIAMEtag(etag string) FakeGCFOption {
+	return func(f *fakeGCFClient) { f.projectIAMEtag = etag }
 }
 
 // LastWIFProviderCondition returns the AttributeCondition passed to the most

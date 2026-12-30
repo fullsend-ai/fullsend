@@ -3,6 +3,7 @@ package gcf
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"testing"
 
@@ -94,6 +95,96 @@ func TestProvisionQualifiedGitHubRepoWIF_CreatesProviderAndBinding(t *testing.T)
 
 	require.Len(t, fake.projectIAMBindings, 1)
 	assert.Equal(t, projectIAMBinding{ProjectID: "my-project", Member: qualifiedTestPrincipal, Role: "roles/aiplatform.user"}, fake.projectIAMBindings[0])
+}
+
+func newGuardedQualifiedTestProvisioner(fake *fakeGCFClient, etag string) *Provisioner {
+	return NewProvisioner(Config{ProjectID: "my-project", Repo: "acme/widget", WIFPoolName: DefaultInferencePool, ExpectedIAMPolicyEtag: etag}, fake)
+}
+
+func TestProvisionQualifiedGitHubRepoWIF_GuardedCreate(t *testing.T) {
+	t.Run("matching etag creates the provider and binds the grant to it", func(t *testing.T) {
+		fake := newFakeGCFClient()
+		fake.projectIAMEtag = "E1"
+		res, err := newGuardedQualifiedTestProvisioner(fake, "E1").ProvisionQualifiedGitHubRepoWIF(context.Background())
+		require.NoError(t, err)
+		assert.True(t, res.ProviderCreated)
+		assert.True(t, res.BindingGranted)
+		assert.Equal(t, []string{"GetProjectNumber", "GetWIFProvider", "GetProjectIAMRoleBindings", "CreateWIFPool", "CreateWIFProvider", "SetProjectIAMBindingValidated"}, fake.calls)
+		assert.True(t, fake.lastWIFProviderConfig.RejectExisting)
+		require.Len(t, fake.projectIAMBindings, 1)
+		assert.Equal(t, qualifiedTestPrincipal, fake.projectIAMBindings[0].Member)
+	})
+
+	t.Run("unguarded create does not reject an existing provider", func(t *testing.T) {
+		fake := newFakeGCFClient()
+		_, err := newQualifiedTestProvisioner(fake).ProvisionQualifiedGitHubRepoWIF(context.Background())
+		require.NoError(t, err)
+		assert.False(t, fake.lastWIFProviderConfig.RejectExisting)
+	})
+
+	t.Run("stale etag on the first read stops before any write", func(t *testing.T) {
+		fake := newFakeGCFClient()
+		fake.projectIAMEtag = "E2"
+		_, err := newGuardedQualifiedTestProvisioner(fake, "E1").ProvisionQualifiedGitHubRepoWIF(context.Background())
+		require.ErrorIs(t, err, ErrIAMPolicyChanged)
+		assert.Contains(t, err.Error(), "no changes were made")
+		assert.Equal(t, []string{"GetProjectNumber", "GetWIFProvider", "GetProjectIAMRoleBindings"}, fake.calls)
+		assertNoWrites(t, fake.calls)
+	})
+
+	t.Run("policy changed before the write grants nothing and reports the created provider", func(t *testing.T) {
+		fake := newFakeGCFClient()
+		fake.projectIAMEtag = "E1"
+		fake.iamWriteEtag = "E2"
+		res, err := newGuardedQualifiedTestProvisioner(fake, "E1").ProvisionQualifiedGitHubRepoWIF(context.Background())
+		require.ErrorIs(t, err, ErrIAMPolicyChanged)
+		assert.Nil(t, res)
+		assert.Contains(t, err.Error(), "created WIF provider gh-acme-widget")
+		assert.Contains(t, err.Error(), "not deleted")
+		assert.Empty(t, fake.projectIAMBindings)
+		assert.Equal(t, 1, countCalls(fake.calls, "SetProjectIAMBindingValidated"), "must not retry against a newer revision")
+		assert.NotContains(t, fake.calls, "DeleteWIFProvider")
+	})
+
+	t.Run("conditional write conflict is not retried", func(t *testing.T) {
+		fake := newFakeGCFClient()
+		fake.projectIAMEtag = "E1"
+		fake.errs = map[string]error{"SetProjectIAMBindingValidated": fmt.Errorf("conflict: %w", ErrIAMPolicyChanged)}
+		_, err := newGuardedQualifiedTestProvisioner(fake, "E1").ProvisionQualifiedGitHubRepoWIF(context.Background())
+		require.ErrorIs(t, err, ErrIAMPolicyChanged)
+		assert.Contains(t, err.Error(), "created WIF provider")
+		assert.Equal(t, 1, countCalls(fake.calls, "SetProjectIAMBindingValidated"))
+	})
+
+	t.Run("existing matching provider on the first read stops before any write", func(t *testing.T) {
+		fake := newFakeGCFClient()
+		fake.projectIAMEtag = "E1"
+		fake.wifProvider = matchingQualifiedProvider(t)
+		_, err := newGuardedQualifiedTestProvisioner(fake, "E1").ProvisionQualifiedGitHubRepoWIF(context.Background())
+		require.ErrorIs(t, err, ErrWIFProviderExists)
+		assert.Equal(t, []string{"GetProjectNumber", "GetWIFProvider", "GetProjectIAMRoleBindings"}, fake.calls)
+		assertNoWrites(t, fake.calls)
+	})
+
+	t.Run("create conflict stops before granting IAM", func(t *testing.T) {
+		fake := newFakeGCFClient()
+		fake.projectIAMEtag = "E1"
+		fake.errs = map[string]error{"CreateWIFProvider": fmt.Errorf("WIF provider gh-acme-widget: %w", ErrWIFProviderExists)}
+		_, err := newGuardedQualifiedTestProvisioner(fake, "E1").ProvisionQualifiedGitHubRepoWIF(context.Background())
+		require.ErrorIs(t, err, ErrWIFProviderExists)
+		assert.NotContains(t, fake.calls, "SetProjectIAMBindingValidated")
+		assert.Empty(t, fake.projectIAMBindings)
+	})
+}
+
+func countCalls(calls []string, name string) int {
+	n := 0
+	for _, c := range calls {
+		if c == name {
+			n++
+		}
+	}
+	return n
 }
 
 func TestProvisionQualifiedGitHubRepoWIF_MatchingProviderAndBindingMakesNoWrites(t *testing.T) {

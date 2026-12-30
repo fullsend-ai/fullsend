@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -75,7 +76,7 @@ func newInferenceProvisionCmd() *cobra.Command {
 	var forgeName string
 	var gitlabProjectID string
 	var gitlabURL string
-	var qualifiedIdentity bool
+	var qualifiedIdentity qualifiedIdentityFlag
 
 	cmd := &cobra.Command{
 		Use:   "provision <org|owner/repo|group/project>",
@@ -96,6 +97,12 @@ Repo-scoped mode (e.g. 'fullsend inference provision acme/widget'):
   configuration is never modified: if the provider or the IAM policy cannot
   be read, or an existing provider or binding for the repo differs, the
   command reports it and makes no changes.
+
+  An optional expected IAM policy etag makes the command a guarded create:
+  --forge-qualified-identity=<etag>. It then requires a new provider and
+  grants access only on the project IAM policy revision with that etag.
+  A provider that already exists, or a different or changed policy revision,
+  stops the command before it grants access, without retrying.
 
 GitLab mode (e.g. 'fullsend inference provision acme/team/app --forge gitlab
 --gitlab-project-id 12345'):
@@ -144,7 +151,7 @@ Required IAM roles on the target project:
 				if cmd.Flags().Changed("provider") {
 					return fmt.Errorf("--provider is not supported with --forge gitlab (provider ID is auto-generated from the project path)")
 				}
-				if qualifiedIdentity {
+				if qualifiedIdentity.enabled {
 					return fmt.Errorf("--forge-qualified-identity is only supported with --forge github")
 				}
 				if gitlabProjectID == "" {
@@ -179,7 +186,7 @@ Required IAM roles on the target project:
 
 			printer := ui.New(cmd.OutOrStdout())
 
-			if qualifiedIdentity {
+			if qualifiedIdentity.enabled {
 				if repo == "" {
 					return fmt.Errorf("--forge-qualified-identity requires a repo-scoped target (owner/repo)")
 				}
@@ -190,7 +197,7 @@ Required IAM roles on the target project:
 				if dryRun {
 					return runInferenceProvisionQualifiedDryRun(printer, plan, project, pool)
 				}
-				return runInferenceProvisionQualified(cmd, printer, repo, project, pool, nil, nil)
+				return runInferenceProvisionQualified(cmd, printer, repo, project, pool, qualifiedIdentity.etag, nil, nil)
 			}
 
 			if dryRun {
@@ -208,7 +215,8 @@ Required IAM roles on the target project:
 	cmd.Flags().StringVar(&forgeName, "forge", "github", "forge whose CI identities the provider trusts: github or gitlab")
 	cmd.Flags().StringVar(&gitlabProjectID, "gitlab-project-id", "", "numeric GitLab project ID (required with --forge gitlab)")
 	cmd.Flags().StringVar(&gitlabURL, "gitlab-url", gcf.DefaultGitLabURL, "GitLab instance URL used as the OIDC issuer (--forge gitlab only)")
-	cmd.Flags().BoolVar(&qualifiedIdentity, "forge-qualified-identity", false, "opt in to a github.com/<owner>/<repo> identity with an issuer-checking condition; never modifies existing configuration (GitHub repo-scoped only)")
+	qualifiedFlag := cmd.Flags().VarPF(&qualifiedIdentity, "forge-qualified-identity", "", "opt in to a github.com/<owner>/<repo> identity with an issuer-checking condition; never modifies existing configuration (GitHub repo-scoped only). Optionally =<etag> of the expected project IAM policy to require a new provider and bind the grant to that policy revision")
+	qualifiedFlag.NoOptDefVal = "true"
 
 	return cmd
 }
@@ -301,7 +309,37 @@ func runInferenceProvisionQualifiedDryRun(printer *ui.Printer, plan *gcf.GitHubQ
 	return nil
 }
 
-func runInferenceProvisionQualified(cmd *cobra.Command, printer *ui.Printer, repo, project, pool string, client gcf.GCFClient, serviceUsage gcf.ServiceUsageClient) error {
+// qualifiedIdentityFlag is the value of --forge-qualified-identity: a boolean
+// opt-in that may carry the expected project IAM policy etag
+// (--forge-qualified-identity=<etag>). Boolean spellings keep their meaning;
+// any other non-empty value is the etag.
+type qualifiedIdentityFlag struct {
+	enabled bool
+	etag    string
+}
+
+func (f *qualifiedIdentityFlag) Set(v string) error {
+	if b, err := strconv.ParseBool(v); err == nil {
+		f.enabled, f.etag = b, ""
+		return nil
+	}
+	if strings.TrimSpace(v) == "" {
+		return fmt.Errorf("expected IAM policy etag must not be empty")
+	}
+	f.enabled, f.etag = true, v
+	return nil
+}
+
+func (f *qualifiedIdentityFlag) String() string {
+	if f.etag != "" {
+		return f.etag
+	}
+	return strconv.FormatBool(f.enabled)
+}
+
+func (f *qualifiedIdentityFlag) Type() string { return "etag" }
+
+func runInferenceProvisionQualified(cmd *cobra.Command, printer *ui.Printer, repo, project, pool, expectedEtag string, client gcf.GCFClient, serviceUsage gcf.ServiceUsageClient) error {
 	printer.Banner(Version())
 	printer.Blank()
 	printer.Header("Provisioning WIF for repo-scoped inference (forge-qualified identity): " + repo)
@@ -313,6 +351,8 @@ func runInferenceProvisionQualified(cmd *cobra.Command, printer *ui.Printer, rep
 		ProjectID:   project,
 		Repo:        repo,
 		WIFPoolName: pool,
+
+		ExpectedIAMPolicyEtag: expectedEtag,
 	}, gcpClient)
 
 	if err := requireInferenceAPIsEnabled(ctx, printer, serviceUsage, project); err != nil {
