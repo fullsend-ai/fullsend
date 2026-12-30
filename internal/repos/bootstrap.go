@@ -146,6 +146,13 @@ func PrepareGitHubBootstrap(ctx context.Context, client forge.Client, in GitHubB
 	if in.FullsendRef != "" && in.FullsendRef != sha {
 		return nil, fmt.Errorf("the manifest pins fullsend_ref %s for %s/%s, not the requested %s", sha, owner, repo, in.FullsendRef)
 	}
+	// The checks above give specific guidance. Validate the exact bytes to
+	// propose with managed Apply's own validator last, so the two cannot
+	// drift: whatever it would reject after merge is rejected here.
+	managed := ManagedTarget{Owner: owner, Repo: repo, Revision: sha, ServerURL: server}
+	if err := managed.ValidateManifest(data); err != nil {
+		return nil, fmt.Errorf("the bootstrap manifest for %s/%s would be rejected by managed apply: %w", owner, repo, err)
+	}
 
 	entries, err := client.ListDirectoryContents(ctx, shimOwner, shimRepo, bootstrapWorkflowsDir, sha, false)
 	if err != nil {

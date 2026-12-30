@@ -346,3 +346,32 @@ func TestPrepareGitHubBootstrapChecksWorkflowsAtCommit(t *testing.T) {
 		assert.Contains(t, err.Error(), "listing .github/workflows at fullsend-ai/fullsend@"+bootstrapCommit)
 	})
 }
+
+// The final manifest is checked with the validator managed Apply runs after
+// merge. These manifests pass every other bootstrap check, so only that
+// validator rejects them.
+func TestPrepareGitHubBootstrapUsesManagedValidator(t *testing.T) {
+	const (
+		head = "version: 1\ndefaults:\n  inference:\n    auth: vertex-wif\n"
+		tail = "github:\n  fullsend_ref: " + bootstrapCommit + "\n  repos:\n    - name: acme/api\n"
+	)
+	prepare := func(t *testing.T, manifest string) error {
+		t.Helper()
+		_, err := PrepareGitHubBootstrap(context.Background(), completeBootstrapClient(),
+			GitHubBootstrapInput{ManifestPath: writeBootstrapManifest(t, manifest)})
+		return err
+	}
+
+	t.Run("legacy issue-tracking keys", func(t *testing.T) {
+		err := prepare(t, head+"  config:\n    create_issues:\n      allow_targets:\n        orgs: [acme]\n"+tail)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "would be rejected by managed apply")
+	})
+
+	t.Run("accepted manifest also passes the managed validator", func(t *testing.T) {
+		boot, err := PrepareGitHubBootstrap(context.Background(), completeBootstrapClient(), vertexBootstrapInput())
+		require.NoError(t, err)
+		managed := ManagedTarget{Owner: boot.Owner, Repo: boot.Repo, Revision: boot.CommitSHA}
+		require.NoError(t, managed.ValidateManifest(boot.Manifest.Content))
+	})
+}
