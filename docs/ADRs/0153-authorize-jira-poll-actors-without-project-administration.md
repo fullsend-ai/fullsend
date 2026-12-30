@@ -30,6 +30,10 @@ poller from dropping label-added events from its own account and from
 accounts the `jira` entry lists. They take the `labels:` rule below; other bot
 events stay dropped.
 
+[ADR 0182](0182-let-labels-set-at-issue-creation-start-agents-on-jira.md)
+applies the lists and project roles below, without the Edit Issues rule, to
+labels set when an issue is created.
+
 ## Context
 
 The `jira-poll` input driver

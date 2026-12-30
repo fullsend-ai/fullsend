@@ -19,6 +19,11 @@ Date: 2026-11-12
 
 Accepted
 
+[ADR 0182](0182-let-labels-set-at-issue-creation-start-agents-on-jira.md)
+applies Decision 3 to labels that a bot sets when it creates an issue. The
+`jira_editors` grant in Decision 2 and the limit in Decision 5 do not cover
+them.
+
 ## Context
 
 [ADR 0107](0107-bot-identity-resolution-for-dispatch-authorization.md) keeps

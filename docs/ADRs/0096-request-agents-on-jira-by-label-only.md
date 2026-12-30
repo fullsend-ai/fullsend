@@ -22,6 +22,9 @@ Accepted
 start agents when the poller's own account, or an account that the `jira`
 entry lists by account ID, adds it.
 
+[ADR 0182](0182-let-labels-set-at-issue-creation-start-agents-on-jira.md)
+counts a label set at issue creation as a request by the issue's creator.
+
 Narrows [ADR 0061](0061-harness-cel-dispatch.md) for Jira: an agent's trigger
 rule cannot start it from a comment there. The rest of that ADR stands.
 
