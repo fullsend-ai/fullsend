@@ -2,6 +2,7 @@ package cf
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io/fs"
 	"net/http"
@@ -2072,6 +2073,95 @@ type fakeCloudflareAPIClient struct {
 	deleteDNSErr   error
 	listDNSCalls   []listDNSCall
 	deleteDNSCalls []deleteDNSCall
+
+	// WAF ruleset fakes. ruleset is the zone's custom rules entry
+	// point (nil: none exists). rulesetCalls records every Rulesets
+	// API call as "<op> <zone>". A reconcile must make one read and at
+	// most one write ("replace" or "create"). The *Err fields fail that
+	// operation without changing the ruleset.
+	ruleset        *Ruleset
+	rulesetCalls   []string
+	getRulesetErr  error
+	createRuleErr  error
+	replaceRuleErr error
+	// written and writtenRuleset hold the rules (exactly as sent) and
+	// the ruleset passed to the most recent write.
+	written        []json.RawMessage
+	writtenRuleset *Ruleset
+	// maxRules, when > 0, caps the ruleset size like the Free plan's
+	// custom rule quota: a write that leaves more rules fails whole.
+	maxRules int
+}
+
+// rulesetWrites returns how many Rulesets writes the fake has seen.
+func (f *fakeCloudflareAPIClient) rulesetWrites() int {
+	n := 0
+	for _, c := range f.rulesetCalls {
+		if strings.HasPrefix(c, "replace ") || strings.HasPrefix(c, "create ") {
+			n++
+		}
+	}
+	return n
+}
+
+// storeRules saves rules as the zone's entry point rules, as the API
+// does: rules without an ID get one, everything else is kept as sent.
+func (f *fakeCloudflareAPIClient) storeRules(rules []json.RawMessage) error {
+	if f.maxRules > 0 && len(rules) > f.maxRules {
+		return fmt.Errorf("custom rule quota of %d exceeded", f.maxRules)
+	}
+	stored := make([]json.RawMessage, 0, len(rules))
+	for i, raw := range rules {
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &fields); err != nil {
+			return err
+		}
+		if _, ok := fields["id"]; !ok {
+			fields["id"] = json.RawMessage(fmt.Sprintf("%q", fmt.Sprintf("rule-%d", i+1)))
+		}
+		out, err := json.Marshal(fields)
+		if err != nil {
+			return err
+		}
+		stored = append(stored, out)
+	}
+	f.ruleset.Rules = stored
+	return nil
+}
+
+func (f *fakeCloudflareAPIClient) GetCustomRulesEntrypoint(_ context.Context, zoneID string) (*Ruleset, error) {
+	f.rulesetCalls = append(f.rulesetCalls, "get "+zoneID)
+	if f.getRulesetErr != nil {
+		return nil, f.getRulesetErr
+	}
+	if f.ruleset == nil {
+		return nil, nil
+	}
+	cp := *f.ruleset
+	cp.Rules = append([]json.RawMessage(nil), f.ruleset.Rules...)
+	return &cp, nil
+}
+
+func (f *fakeCloudflareAPIClient) ReplaceCustomRulesEntrypoint(_ context.Context, zoneID string, rs *Ruleset, rules []json.RawMessage) error {
+	f.rulesetCalls = append(f.rulesetCalls, "replace "+zoneID)
+	f.written, f.writtenRuleset = rules, rs
+	if f.replaceRuleErr != nil {
+		return f.replaceRuleErr
+	}
+	if f.ruleset == nil {
+		return fmt.Errorf("no entry point to replace in zone %s", zoneID)
+	}
+	return f.storeRules(rules)
+}
+
+func (f *fakeCloudflareAPIClient) CreateCustomRulesEntrypoint(_ context.Context, zoneID string, rules []json.RawMessage) error {
+	f.rulesetCalls = append(f.rulesetCalls, "create "+zoneID)
+	f.written = rules
+	if f.createRuleErr != nil {
+		return f.createRuleErr
+	}
+	f.ruleset = &Ruleset{ID: "rs-1"}
+	return f.storeRules(rules)
 }
 
 type listDNSCall struct {
