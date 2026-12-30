@@ -17,6 +17,7 @@ import (
 	"github.com/fullsend-ai/fullsend/internal/forge"
 	"github.com/fullsend-ai/fullsend/internal/mintclient"
 	"github.com/fullsend-ai/fullsend/internal/repos"
+	"github.com/fullsend-ai/fullsend/internal/scaffold"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -63,6 +64,43 @@ func (f *applyForge) CommitFilesToBranch(ctx context.Context, owner, repo, branc
 	return f.FakeClient.CommitFilesToBranch(ctx, owner, repo, branch, msg, files)
 }
 
+func applyManifest(auth string) string {
+	return strings.NewReplacer(
+		"v1.0.0", applyPin, "vertex-wif", auth,
+		"github:\n", "github:\n  code_owners: [\"@alice\"]\n",
+	).Replace(testManifestYAML)
+}
+
+// Model the merged bootstrap block using the real renderer. Keep setup
+// writes on a separate fake so the apply client's write log starts empty.
+func seedApplyProtection(t *testing.T, f *applyForge) {
+	t.Helper()
+	f.BranchRulesets["acme/api/main"] = []forge.BranchRuleset{{
+		ID: 7, Name: "protect main", Enforcement: "active", CurrentUserCanBypass: "never",
+		PullRequest: &forge.PullRequestRule{
+			RequiredApprovingReviewCount: 1,
+			RequireCodeOwnerReview:       true,
+			DismissStaleReviewsOnPush:    true,
+			RequireLastPushApproval:      true,
+		},
+	}}
+	cfg := repos.InstallConfig{
+		Owner: "acme", Repo: "api", Forge: repos.ForgeGitHub,
+		MintURL: "https://mint.example.com", CodeOwners: []string{"@alice"},
+	}
+	_, err := repos.Install(t.Context(), cfg, newInstallFakeClient("acme/api"),
+		func(_ context.Context, _, _ string, files []forge.TreeFile, _, _ bool) error {
+			for _, file := range files {
+				if file.Path == ".github/CODEOWNERS" {
+					f.FileContents["acme/api/"+file.Path] = file.Content
+				}
+			}
+			return nil
+		}, nil)
+	require.NoError(t, err)
+	require.Contains(t, string(f.FileContents["acme/api/.github/CODEOWNERS"]), "/"+scaffold.ReposCallerPath+" @alice\n")
+}
+
 func setupApply(t *testing.T) (ManagedApply, *applyForge, InstallerClient) {
 	t.Helper()
 	old := upstreamRefOverride
@@ -72,9 +110,10 @@ func setupApply(t *testing.T) (ManagedApply, *applyForge, InstallerClient) {
 	a := ManagedApply{
 		Target:       repos.ManagedTarget{Owner: "acme", Repo: "api", Revision: applyPin},
 		RepositoryID: 42, DefaultBranch: "main",
-		Reviewed: []byte(strings.NewReplacer("v1.0.0", applyPin, "vertex-wif", "openai-api-key").Replace(testManifestYAML)),
+		Reviewed: []byte(applyManifest("openai-api-key")),
 	}
 	f := &applyForge{FakeClient: newInstallFakeClient("acme/api")}
+	seedApplyProtection(t, f)
 	serveInstallTemplates(f.FakeClient, applyPin)
 	f.Repos[0].ID = a.RepositoryID
 	f.Secrets["acme/api/"+forge.SecretOpenAIAPIKey] = true
@@ -128,6 +167,59 @@ func TestManagedApplyInstallAndWriteback(t *testing.T) {
 	requireNoTraceSeed(t, f.FakeClient, []byte(f.body))
 }
 
+func TestManagedApplyRequiresOwnersBeforeMint(t *testing.T) {
+	a, f, _ := setupApply(t)
+	a.Reviewed = []byte(strings.Replace(string(a.Reviewed), "  code_owners: [\"@alice\"]\n", "", 1))
+	// A bootstrap manifest can still be validated before owners are added.
+	require.NoError(t, a.Target.ValidateManifest(a.Reviewed))
+	result, err := a.Run(t.Context(), func(context.Context, mintclient.MintRequest) (forge.Client, error) {
+		t.Fatal("a manifest without owners reached the mint")
+		return nil, nil
+	})
+	require.ErrorContains(t, err, "code_owners")
+	require.Empty(t, result)
+	assertNoInstallWrites(t, f.FakeClient)
+}
+
+func TestManagedApplyRequiresLiveProtection(t *testing.T) {
+	const branch = "acme/api/main"
+	const owners = "acme/api/.github/CODEOWNERS"
+	for _, tc := range []struct {
+		name   string
+		change func(*applyForge)
+	}{
+		{"no rulesets", func(f *applyForge) { delete(f.BranchRulesets, branch) }},
+		{"bypass allowed", func(f *applyForge) { f.BranchRulesets[branch][0].CurrentUserCanBypass = "always" }},
+		{"bypass unknown", func(f *applyForge) { f.BranchRulesets[branch][0].CurrentUserCanBypass = "" }},
+		{"ruleset read failed", func(f *applyForge) { f.Errors["ListBranchRulesets"] = errors.New("private diagnostics") }},
+		{"missing CODEOWNERS", func(f *applyForge) { delete(f.FileContents, owners) }},
+		{"unprotected caller", func(f *applyForge) {
+			entry := "/" + scaffold.ReposCallerPath + " @alice\n"
+			f.FileContents[owners] = []byte(strings.Replace(string(f.FileContents[owners]), entry, "", 1))
+		}},
+		{"owner ineligible", func(f *applyForge) { f.CodeOwnersIneligible["@alice"] = true }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, f, mint := setupApply(t)
+			// Change protection at the grant boundary, after local validation.
+			result, err := a.Run(t.Context(), func(ctx context.Context, req mintclient.MintRequest) (forge.Client, error) {
+				tc.change(f)
+				return mint(ctx, req)
+			})
+			require.ErrorContains(t, err, "managed install failed")
+			require.NotContains(t, err.Error(), "private diagnostics")
+			require.Empty(t, result.ScaffoldURL)
+			require.Empty(t, result.WritebackURL)
+			require.Empty(t, result.GeneratedPath)
+			recovered, err := os.ReadFile(result.RecoveryPath)
+			require.NoError(t, err)
+			require.Equal(t, a.Reviewed, recovered)
+			assertNoInstallWrites(t, f.FakeClient)
+			require.Empty(t, f.CreatedBranchSHAs)
+		})
+	}
+}
+
 func TestManagedApplyWritebackMergeIsNoOp(t *testing.T) {
 	a, f, _ := setupApply(t)
 	// Exercise the real OIDC and mint client against localhost. The first
@@ -169,9 +261,17 @@ func TestManagedApplyWritebackMergeIsNoOp(t *testing.T) {
 	denied, err := a.Run(t.Context(), issue)
 	require.ErrorContains(t, err, "installer/write was not granted")
 	require.Empty(t, denied)
-	require.Empty(t, f.CreatedProposals)
-	require.Empty(t, f.CreatedSecrets)
-	require.Empty(t, f.Variables)
+	assertNoInstallWrites(t, f.FakeClient)
+
+	// Even a grant on the same push cannot replace a live protection check.
+	// Restore the inherited rule before retrying the exact same revision.
+	rule := &f.BranchRulesets["acme/api/main"][0]
+	rule.SourceType, rule.Source = "Organization", "acme"
+	rule.PullRequest.RequireLastPushApproval = false
+	_, err = a.Run(t.Context(), issue)
+	require.ErrorContains(t, err, "managed install failed")
+	assertNoInstallWrites(t, f.FakeClient)
+	rule.PullRequest.RequireLastPushApproval = true
 	first, err := a.Run(t.Context(), issue)
 	require.NoError(t, err)
 	require.NotEmpty(t, first.WritebackURL)
@@ -189,7 +289,7 @@ func TestManagedApplyWritebackMergeIsNoOp(t *testing.T) {
 	f.CommittedFilesToBranch = nil
 	second, err := a.Run(t.Context(), issue)
 	require.NoError(t, err)
-	require.Equal(t, int32(3), requests.Load())
+	require.Equal(t, int32(4), requests.Load())
 	require.Empty(t, second)
 	require.Empty(t, f.CreatedProposals)
 	require.Empty(t, f.CommittedFilesToBranch)
@@ -204,7 +304,7 @@ func TestManagedApplyWritebackMergeIsNoOp(t *testing.T) {
 func TestManagedApplyVertexWriteback(t *testing.T) {
 	a, f, mint := setupApply(t)
 	const provider = "projects/42/locations/global/workloadIdentityPools/pool/providers/declared"
-	manifest := strings.Replace(testManifestYAML, "v1.0.0", applyPin, 1) + `      config:
+	manifest := applyManifest("vertex-wif") + `      config:
         inference:
           project: declared-project
           region: europe-west1

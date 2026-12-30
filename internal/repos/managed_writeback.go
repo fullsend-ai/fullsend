@@ -27,6 +27,20 @@ func (t ManagedTarget) ValidateManifest(data []byte) error {
 	return err
 }
 
+// ValidateApplyManifest rejects a target that the interactive install would
+// skip as out of scope for protection. Check before requesting write access.
+func (t ManagedTarget) ValidateApplyManifest(data []byte) error {
+	m, err := t.parse(data)
+	if err != nil {
+		return err
+	}
+	cfg, ok := m.ResolveConfig(t.Owner, t.Repo)
+	if !ok || len(cfg.CodeOwners) == 0 {
+		return errors.New("managed apply requires code_owners for the calling repository")
+	}
+	return nil
+}
+
 func (t ManagedTarget) parse(data []byte) (*Manifest, error) {
 	var m Manifest
 	invalid := errors.New("expected one valid GitHub manifest for the reviewed repository and revision")

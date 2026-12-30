@@ -47,7 +47,7 @@ func (a ManagedApply) Run(ctx context.Context, mint InstallerClient) (result Man
 		upstreamRefOverride != t.Revision || t.Repo == "" || t.Owner == "" || strings.ContainsAny(t.Owner+t.Repo, "/*?[") {
 		return result, errors.New("expected the reviewed repository and verified apply build")
 	}
-	if err := t.ValidateManifest(a.Reviewed); err != nil {
+	if err := t.ValidateApplyManifest(a.Reviewed); err != nil {
 		return result, err
 	}
 	fc, err := mint(ctx, mintclient.MintRequest{Role: "installer", Level: "write", Repos: []string{t.Repo}})
@@ -83,7 +83,13 @@ func (a ManagedApply) Run(ctx context.Context, mint InstallerClient) (result Man
 	// Keep its file on every subsequent failure, including a failed PR.
 	result.RecoveryPath = path
 	report := newInstallJSONReport(false)
-	opts := &reposInstallConfig{manifest: path, concurrency: 1}
+	// A grant cannot vouch for protection at install time. Check the live
+	// rulesets and managed CODEOWNERS block on every attempt, including reruns.
+	opts := &reposInstallConfig{
+		manifest:                  path,
+		concurrency:               1,
+		requireManifestProtection: true,
+	}
 	if err := runReposInstallWithClient(ctx, opts, report, io.Discard, fc); err != nil {
 		return result, errors.New("managed install failed, retain the recovery manifest")
 	}

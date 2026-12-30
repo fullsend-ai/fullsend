@@ -151,6 +151,20 @@ func TestManagedManifestValidation(t *testing.T) {
 	require.NoError(t, target.ValidateManifest([]byte(inherited+"      vendor: false\n")))
 }
 
+func TestManagedManifestApplyOwners(t *testing.T) {
+	target := ManagedTarget{Owner: "acme", Repo: "api", Revision: managedRevision}
+	require.ErrorContains(t, target.ValidateApplyManifest([]byte(managedOriginal)), "code_owners")
+	for _, manifest := range []string{
+		"defaults:\n  code_owners: [\"@alice\"]\n" + managedOriginal,
+		strings.Replace(managedOriginal, "github:", "github:\n  code_owners: [\"@alice\"]", 1),
+		managedOriginal + "      code_owners: [\"@alice\"]\n",
+	} {
+		require.NoError(t, target.ValidateApplyManifest([]byte(manifest)))
+		wrongPin := strings.Replace(manifest, managedRevision, "main", 1)
+		require.Error(t, target.ValidateApplyManifest([]byte(wrongPin)))
+	}
+}
+
 func TestManagedManifestPreflight(t *testing.T) {
 	target := ManagedTarget{Owner: "Acme", Repo: "API", Revision: managedRevision}
 	noAuth := strings.Replace(managedOriginal, "  inference: {auth: vertex-wif}\n", "", 1)
