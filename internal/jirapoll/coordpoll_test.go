@@ -68,28 +68,48 @@ func TestRunSharedJira_RequestRegistersCandidate(t *testing.T) {
 	}
 }
 
-func TestRunSharedJira_RegistrationFailureOnlyWarns(t *testing.T) {
+// TestRunSharedJira_RegistrationFailureHoldsTheIssue covers ADR 0186 item
+// 2: the search for open steps finds an issue only by this repository's
+// candidate: label, so a cycle that cannot add it sends none of the
+// issue's records and leaves its lastCheck, and the next cycle takes the
+// request once the label goes on.
+func TestRunSharedJira_RegistrationFailureHoldsTheIssue(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	logs := captureLog(t)
 	r := newSharedRun(t, true, []string{"triage"}, []string{"ready-for-triage"}, labelAdd("100", coordPerson, now.Add(-30*time.Minute), "ready-for-triage"))
+	before := storedLastCheckAt(t, r.mc, "PROJ-1")
 	r.mc.addLabelErr = errors.New("jira api: 403")
-	r.run(t)
-	if !strings.Contains(logs.String(), "WARNING: adding label "+ownCandidate+" on PROJ-1 failed: jira api: 403") {
+	if err := r.p.Run(context.Background()); err == nil {
+		t.Fatal("Run() = nil, want the failure of the only issue to fail the cycle")
+	}
+	if !strings.Contains(logs.String(), "WARNING: PROJ-1: registering as a candidate with label "+ownCandidate+" failed: jira api: 403") {
 		t.Errorf("no warning for the failed registration; log:\n%s", logs.String())
 	}
-	if len(r.p.dispatches) != 1 {
-		t.Errorf("dispatched %d records, want the request's one: the label write does not hold the cycle", len(r.p.dispatches))
+	if len(r.p.dispatches) != 0 {
+		t.Errorf("dispatched %d records, want none while the issue is not registered", len(r.p.dispatches))
+	}
+	if got := storedLastCheckAt(t, r.mc, "PROJ-1"); !got.Equal(before) {
+		t.Errorf("lastCheck = %v, want it left at %v", got, before)
+	}
+
+	r.mc.addLabelErr = nil
+	r.mc.addedLabels = nil
+	r.run(t)
+	if len(r.p.dispatches) != 1 || !slices.Equal(r.mc.addedLabels, []string{"PROJ-1 " + ownCandidate}) {
+		t.Errorf("next cycle: dispatched %d, added %v; want the request taken once registered", len(r.p.dispatches), r.mc.addedLabels)
 	}
 }
 
-func TestRunSharedJira_RegistrationOutOfTime(t *testing.T) {
+// TestRunSharedJira_RegistrationIsNotBoundByTheLabelBudget covers the
+// registration's own time limit: it is part of taking the issue, so the
+// budget of the label writes after the commit does not apply to it.
+func TestRunSharedJira_RegistrationIsNotBoundByTheLabelBudget(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
-	logs := captureLog(t)
 	r := newSharedRun(t, true, []string{"triage"}, []string{"ready-for-triage"}, labelAdd("100", coordPerson, now.Add(-30*time.Minute), "ready-for-triage"))
 	r.p.opts.RemoveLabelsTimeout = time.Nanosecond
 	r.run(t)
-	if len(r.mc.addedLabels) != 0 || !strings.Contains(logs.String(), "WARNING: adding label "+ownCandidate+" on PROJ-1: no time was left") {
-		t.Errorf("added %v; log:\n%s", r.mc.addedLabels, logs.String())
+	if !slices.Equal(r.mc.addedLabels, []string{"PROJ-1 " + ownCandidate}) || len(r.p.dispatches) != 1 {
+		t.Errorf("added %v, dispatched %d; want the registration and the request", r.mc.addedLabels, len(r.p.dispatches))
 	}
 }
 

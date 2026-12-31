@@ -314,6 +314,17 @@ reading:
 			log.Printf("the cycle holds %d dispatch records and the %d of %s do not fit in the room left (limit: %s); it and the %d active issue(s) behind it wait for the next cycle", held, len(pc.records), issue.Key, limits, len(active)-i-1)
 			break
 		}
+		// This repository's candidate: label goes on before the issue's
+		// records are sent or its checkpoint is saved: a cycle that could
+		// not add it takes nothing from the issue, so the next cycle reads
+		// it again (ADR 0186 item 2).
+		if p.opts.SharedJira {
+			if err := p.registerCandidate(ctx, &pc); err != nil {
+				log.Printf("WARNING: %s: %v; none of its records were sent and its lastCheck was not advanced, so the next cycle reads it again (ADR 0186)", issue.Key, err)
+				failed++
+				continue reading
+			}
+		}
 		batchSize = newSize
 		p.dispatches = append(p.dispatches, pc.records...)
 		p.eventsSeen += pc.eventsSeen
