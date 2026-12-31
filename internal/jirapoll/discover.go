@@ -49,6 +49,22 @@ type changeResult struct {
 	changelogComplete bool
 }
 
+// openedEvent returns the synthetic "opened" event of issue, created at
+// createdAt.
+func (p *Poller) openedEvent(issue jira.Issue, createdAt time.Time) JiraEvent {
+	return JiraEvent{
+		Type:      "opened",
+		IssueID:   issue.ID,
+		IssueKey:  issue.Key,
+		IssueURL:  strings.TrimRight(p.opts.JiraBaseURL, "/") + "/browse/" + issue.Key,
+		UpdatedAt: createdAt,
+		Labels:    issue.Fields.Labels,
+		IssueType: issue.Fields.IssueType,
+		Reporter:  issue.Fields.Reporter,
+		Assignee:  issue.Fields.Assignee,
+	}
+}
+
 // detectChanges finds all changes on an issue since lastCheck.
 // maxSeen in the returned changeResult tracks the latest timestamp across all
 // inspected entries — including unsupported changelog fields — so the caller
@@ -108,17 +124,7 @@ func (p *Poller) detectChanges(ctx context.Context, issue jira.Issue, lastCheck 
 				maxSeen = createdAt
 			}
 			if createdAt.After(backfillCutoff) {
-				events = append(events, JiraEvent{
-					Type:      "opened",
-					IssueID:   issue.ID,
-					IssueKey:  issue.Key,
-					IssueURL:  issueURL,
-					UpdatedAt: createdAt,
-					Labels:    issue.Fields.Labels,
-					IssueType: issue.Fields.IssueType,
-					Reporter:  issue.Fields.Reporter,
-					Assignee:  issue.Fields.Assignee,
-				})
+				events = append(events, p.openedEvent(issue, createdAt))
 			}
 		}
 	}

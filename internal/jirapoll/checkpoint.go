@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"net/url"
 	"strings"
 	"time"
@@ -89,54 +90,120 @@ func (p *Poller) lastCheckKey() string {
 	return lastCheckPropertyKey(owner, repo)
 }
 
-// codeHoldKey returns the entity property key of the code hold for the
-// poller's target, beside its lastCheck (see readCodeHold).
-func (p *Poller) codeHoldKey() string {
-	return strings.TrimSuffix(p.lastCheckKey(), ".lastCheck") + ".codeHold"
+// requestHolds maps an agent to the time of the request this repository
+// holds for it (see readHolds). Under runKey(agent) it keeps, for a step
+// this repository leads, the time its lead turn began once it dispatched
+// the turn's run.
+type requestHolds map[string]time.Time
+
+// runKey is the requestHolds key of the lead turn agent's run was
+// dispatched for.
+func runKey(agent string) string { return agent + ":run" }
+
+// holdKeys are the keys a stored hold may use: the agents whose requests a
+// hold can keep, and the run of a lead step.
+var holdKeys = []string{agentTriage, agentCode, runKey(agentTriage)}
+
+// isRequestKey reports whether a requestHolds key holds a request, not a
+// run.
+func isRequestKey(key string) bool { return !strings.HasSuffix(key, ":run") }
+
+// earliest returns the earliest held request, zero when none is held.
+func (h requestHolds) earliest() time.Time {
+	var first time.Time
+	for key, t := range h {
+		if isRequestKey(key) && (first.IsZero() || t.Before(first)) {
+			first = t
+		}
+	}
+	return first
 }
 
-// readCodeHold reads the issue's code hold: with SharedJira, the time of a
-// code request this repository has not acted on because the issue had no
-// code target yet (ADR 0186 item 5). The poller reads the changelog again
-// from just before it until the request is acted on, while lastCheck moves
-// on as usual, so the request is not lost and nothing else is dispatched
-// twice. Like lastCheck the property is writable by issue editors, so it is
-// untrusted: an unset, null or unparsable value, or one in the future, is
-// no hold. One older than the backfill window has expired: expired is true
-// and the caller clears it, so a rewound hold replays nothing.
-func (p *Poller) readCodeHold(ctx context.Context, issueKey string) (hold time.Time, expired bool, err error) {
-	raw, err := p.client.GetEntityProperty(ctx, issueKey, p.codeHoldKey())
+// heldAt reports whether a request held for any agent was made at t.
+func (h requestHolds) heldAt(t time.Time) bool {
+	for key, at := range h {
+		if isRequestKey(key) && at.Equal(t) {
+			return true
+		}
+	}
+	return false
+}
+
+// equalHolds reports whether a and b hold the same requests.
+func equalHolds(a, b requestHolds) bool {
+	return maps.EqualFunc(a, b, time.Time.Equal)
+}
+
+// holdsAdvanced reports whether next holds a request that was not held, or
+// holds one from earlier than was held.
+func holdsAdvanced(was, next requestHolds) bool {
+	for agent, t := range next {
+		if w, ok := was[agent]; !ok || t.Before(w) {
+			return true
+		}
+	}
+	return false
+}
+
+// holdsKey returns the entity property key of the request holds for the
+// poller's target, beside its lastCheck (see readHolds).
+func (p *Poller) holdsKey() string {
+	return strings.TrimSuffix(p.lastCheckKey(), ".lastCheck") + ".holds"
+}
+
+// readHolds reads the issue's request holds: with SharedJira, for each
+// agent whose step is open, the time of the request this repository has
+// not finished with, such as a code request that waits for a target or a
+// triage request that waits for a lead (ADR 0186 items 2 and 5). The poller
+// reads the changelog again from just before the earliest one until it is
+// done with them, while lastCheck moves on as usual, so the requests are not
+// lost and nothing else is dispatched twice. Like lastCheck the property is
+// writable by issue editors, so it is untrusted: an agent that cannot be
+// held, a value that is not a timestamp, or one in the future holds
+// nothing. A hold older than the backfill window has expired: it is
+// returned in expired, not holds, and the caller clears it, so a rewound
+// hold replays nothing.
+func (p *Poller) readHolds(ctx context.Context, issueKey string) (holds, expired requestHolds, err error) {
+	raw, err := p.client.GetEntityProperty(ctx, issueKey, p.holdsKey())
 	if err != nil {
 		if errors.Is(err, forge.ErrNotFound) {
-			return time.Time{}, false, nil
+			return requestHolds{}, requestHolds{}, nil
 		}
-		return time.Time{}, false, fmt.Errorf("get codeHold property: %w", err)
+		return nil, nil, fmt.Errorf("get holds property: %w", err)
 	}
-	hold, expired = p.parseCodeHold(raw)
-	return hold, expired, nil
+	holds, expired = p.parseHolds(raw)
+	return holds, expired, nil
 }
 
-// parseCodeHold parses a stored code hold as readCodeHold describes.
-func (p *Poller) parseCodeHold(raw json.RawMessage) (hold time.Time, expired bool) {
-	var ts string
-	if len(raw) == 0 || json.Unmarshal(raw, &ts) != nil {
-		return time.Time{}, false
+// parseHolds parses stored request holds as readHolds describes.
+func (p *Poller) parseHolds(raw json.RawMessage) (holds, expired requestHolds) {
+	holds, expired = requestHolds{}, requestHolds{}
+	var stored map[string]string
+	if len(raw) == 0 || json.Unmarshal(raw, &stored) != nil {
+		return holds, expired
 	}
-	t, err := time.Parse(time.RFC3339Nano, ts)
 	const clockSkew = 2 * time.Minute
-	if err != nil || t.After(time.Now().Add(clockSkew)) {
-		return time.Time{}, false
+	now := time.Now()
+	for _, key := range holdKeys {
+		t, err := time.Parse(time.RFC3339Nano, stored[key])
+		switch {
+		case err != nil, t.After(now.Add(clockSkew)):
+		case t.Before(now.Add(-p.opts.FirstPollBackfillWindow)):
+			expired[key] = t
+		default:
+			holds[key] = t
+		}
 	}
-	return t, t.Before(time.Now().Add(-p.opts.FirstPollBackfillWindow))
+	return holds, expired
 }
 
-// writeCodeHold stores the issue's code hold, or clears it when t is zero.
-func (p *Poller) writeCodeHold(ctx context.Context, issueKey string, t time.Time) error {
-	value := ""
-	if !t.IsZero() {
-		value = t.UTC().Format(time.RFC3339Nano)
+// writeHolds stores the issue's request holds; an empty set clears them.
+func (p *Poller) writeHolds(ctx context.Context, issueKey string, holds requestHolds) error {
+	value := map[string]string{}
+	for agent, t := range holds {
+		value[agent] = t.UTC().Format(time.RFC3339Nano)
 	}
-	return p.client.SetEntityProperty(ctx, issueKey, p.codeHoldKey(), value)
+	return p.client.SetEntityProperty(ctx, issueKey, p.holdsKey(), value)
 }
 
 // splitOwnerRepo splits "owner/repo" into owner and repo.
@@ -253,14 +320,17 @@ func (p *Poller) parseLastCheck(raw json.RawMessage) storedLastCheck {
 }
 
 // commitIssue saves an issue's checkpoint after its records are written:
-// its lastCheck when t is set and, when holdChanged, its code hold. A new
-// hold is saved before lastCheck moves past the request it holds, and a
-// cleared one after lastCheck covers the request, so a failed write never
-// loses the request; it can only read it again.
-func (p *Poller) commitIssue(ctx context.Context, pc pendingCheckpoint, holdChanged bool) error {
-	if holdChanged && !pc.codeHold.IsZero() {
-		if err := p.writeCodeHold(ctx, pc.issueKey, pc.codeHold); err != nil {
-			return fmt.Errorf("save codeHold: %w", err)
+// its lastCheck when t is set and, when they changed, its request holds. A
+// hold that is new or earlier is saved before lastCheck moves past the
+// request it holds, and holds that only shrink are saved after lastCheck
+// covers the requests, so a failed write never loses a request; it can
+// only read it again.
+func (p *Poller) commitIssue(ctx context.Context, pc pendingCheckpoint) error {
+	changed := !equalHolds(pc.holds, pc.holdsWas)
+	early := changed && holdsAdvanced(pc.holdsWas, pc.holds)
+	if early {
+		if err := p.writeHolds(ctx, pc.issueKey, pc.holds); err != nil {
+			return fmt.Errorf("save holds: %w", err)
 		}
 	}
 	if !pc.t.IsZero() {
@@ -268,9 +338,9 @@ func (p *Poller) commitIssue(ctx context.Context, pc pendingCheckpoint, holdChan
 			return err
 		}
 	}
-	if holdChanged && pc.codeHold.IsZero() {
-		if err := p.writeCodeHold(ctx, pc.issueKey, time.Time{}); err != nil {
-			return fmt.Errorf("clear codeHold: %w", err)
+	if changed && !early {
+		if err := p.writeHolds(ctx, pc.issueKey, pc.holds); err != nil {
+			return fmt.Errorf("save holds: %w", err)
 		}
 	}
 	return nil

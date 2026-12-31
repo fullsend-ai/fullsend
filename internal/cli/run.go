@@ -44,6 +44,7 @@ import (
 	"github.com/fullsend-ai/fullsend/internal/harness"
 	vertexinference "github.com/fullsend-ai/fullsend/internal/inference/vertex"
 	"github.com/fullsend-ai/fullsend/internal/inference/vertexauth"
+	"github.com/fullsend-ai/fullsend/internal/jiradispatch"
 	"github.com/fullsend-ai/fullsend/internal/mintclient"
 	"github.com/fullsend-ai/fullsend/internal/mintcore"
 	"github.com/fullsend-ai/fullsend/internal/normevent"
@@ -4818,7 +4819,8 @@ func buildRoleSlugEnvLines(h *harness.Harness) []string {
 }
 
 // defaultTimeoutMinutes applies when a harness sets no timeout_minutes.
-const defaultTimeoutMinutes = 30
+// The Jira poller budgets a shared lead's lease with the same value.
+const defaultTimeoutMinutes = jiradispatch.DefaultTimeoutMinutes
 
 // effectiveTimeoutMinutes is the per-iteration budget the runner enforces
 // and exports as FULLSEND_TIMEOUT_MINUTES.

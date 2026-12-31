@@ -80,12 +80,31 @@ func (m *Matcher) Match(_ context.Context, event *normevent.Event) ([]jirapoll.D
 			TriggerSource: ref.TriggerSource,
 			StatusRepo:    ref.StatusRepo,
 			StatusNumber:  ref.StatusNumber,
+
+			RunMinutes: RunMinutes(h.Harness),
 		})
 	}
 	return records, nil
 }
 
 var _ jirapoll.RefusalReporter = (*Matcher)(nil)
+
+// DefaultTimeoutMinutes is the per-iteration budget fullsend run gives a
+// harness that sets no timeout_minutes.
+const DefaultTimeoutMinutes = 30
+
+// RunMinutes is the longest a run of h can take: its timeout_minutes, or
+// DefaultTimeoutMinutes, for each iteration its validation loop allows.
+func RunMinutes(h *harness.Harness) int {
+	timeout := h.TimeoutMinutes
+	if timeout <= 0 {
+		timeout = DefaultTimeoutMinutes
+	}
+	if h.ValidationLoop != nil && h.ValidationLoop.MaxIterations > 1 {
+		return timeout * h.ValidationLoop.MaxIterations
+	}
+	return timeout
+}
 
 // RefusedAgents names the agents whose trigger matches a person's Jira
 // label add but whose role threshold the person does not meet, so the

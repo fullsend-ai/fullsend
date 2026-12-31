@@ -24,9 +24,10 @@ const (
 // coordWrite is one coordination label the poller adds to or removes from
 // an issue after the commit, for this repository.
 type coordWrite struct {
-	kind        string // coordCandidate, coordLead, ...
+	kind        string // coordCandidate or coordLead: this repository's own label of that kind
+	label       string // instead of kind, a label written as is, such as fs:triage:needs-human
 	add         bool
-	afterCommit bool // only once the issue's checkpoint is committed
+	afterCommit bool // only once the issue's lastCheck is committed
 }
 
 // searchOwnCandidates returns the issues of the project set that carry this
@@ -40,7 +41,7 @@ func (p *Poller) searchOwnCandidates(ctx context.Context) ([]jira.Issue, error) 
 		return nil, fmt.Errorf("shared_jira: %w", err)
 	}
 	jql := config.ScopeJQLToProjects(p.opts.JiraProjects, fmt.Sprintf("labels = %q", label)) + " ORDER BY updated ASC"
-	issues, err := p.client.SearchIssues(ctx, jql, 0, p.lastCheckKey(), p.codeHoldKey())
+	issues, err := p.client.SearchIssues(ctx, jql, 0, p.lastCheckKey(), p.holdsKey())
 	if errors.Is(err, jira.ErrSearchTruncated) {
 		log.Printf("WARNING: the search for issues labelled %s stopped after %d issues with more remaining; the open steps beyond them were not examined this cycle", label, len(issues))
 		err = nil
@@ -148,14 +149,18 @@ func (p *Poller) writeCoordLabels(ctx context.Context, pending []pendingCheckpoi
 		done[pc.issueKey] = true
 	}
 	for _, pc := range pending {
+		added := map[string]bool{} // labels this pass added
 		for _, w := range pc.coordWrites {
 			if w.afterCommit && !done[pc.issueKey] {
 				continue
 			}
-			label, err := formatCoordLabel(w.kind, p.selfRepoID)
-			if err != nil {
-				log.Printf("WARNING: %s: %v", pc.issueKey, err)
-				continue
+			label := w.label
+			if label == "" {
+				var err error
+				if label, err = formatCoordLabel(w.kind, p.selfRepoID); err != nil {
+					log.Printf("WARNING: %s: %v", pc.issueKey, err)
+					continue
+				}
 			}
 			verb := "removing"
 			if w.add {
@@ -172,6 +177,7 @@ func (p *Poller) writeCoordLabels(ctx context.Context, pending []pendingCheckpoi
 				continue
 			}
 			wctx, cancel := context.WithTimeout(ctx, p.opts.RemoveLabelTimeout)
+			var err error
 			if w.add {
 				err = p.client.AddIssueLabel(wctx, pc.issueKey, label)
 			} else {
@@ -180,6 +186,25 @@ func (p *Poller) writeCoordLabels(ctx context.Context, pending []pendingCheckpoi
 			cancel()
 			if err != nil {
 				log.Printf("WARNING: %s label %s on %s failed: %v", verb, label, pc.issueKey, err)
+			} else if w.add {
+				added[label] = true
+			}
+		}
+		for _, c := range pc.coordComments {
+			// A comment goes with its label: posted only once the label is
+			// on, so a failed label write does not repeat the comment.
+			if c.label != "" && !added[c.label] {
+				continue
+			}
+			if ctx.Err() != nil {
+				log.Printf("WARNING: commenting on %s: no time was left (%v)", pc.issueKey, ctx.Err())
+				continue
+			}
+			wctx, cancel := context.WithTimeout(ctx, p.opts.RemoveLabelTimeout)
+			_, err := p.client.CreateCommentWithProperties(wctx, pc.issueKey, c.body, c.properties)
+			cancel()
+			if err != nil {
+				log.Printf("WARNING: commenting on %s failed: %v", pc.issueKey, err)
 			}
 		}
 	}
@@ -302,16 +327,14 @@ func heldCodeDropped(gated []issueRecord, kept []DispatchRecord) bool {
 }
 
 // planCandidate queues the write of this repository's candidate: label
-// (ADR 0186 item 2). The label is needed while this repository has
-// something left to do for the issue: a triage request of this cycle, or a
-// code request waiting for a target. A request that needs it registers the
-// repository; once nothing needs it, the repository removes it: right away
-// when targets are set and it is not one, and after the commit when it acts
-// on the request as a target, so a failed commit keeps the label for the
-// replay.
-func (p *Poller) planCandidate(pc *pendingCheckpoint, st *coordState, records []issueRecord, code codeOutcome) {
+// (ADR 0186 item 2). The label is needed while this repository has a step
+// open for the issue, which is while it holds a request. A step that needs
+// it registers the repository; once nothing needs it, the repository
+// removes it: after the commit when it dispatches code as a target, so a
+// failed commit keeps the label for the replay, and otherwise right away.
+func (p *Poller) planCandidate(pc *pendingCheckpoint, st *coordState, code codeOutcome) {
 	_, registered := st.candidateAt(p.selfRepoID)
-	needed := code == codeWaiting || slices.ContainsFunc(records, func(r issueRecord) bool { return r.record.Agent == agentTriage })
+	needed := !pc.holds.earliest().IsZero()
 	switch {
 	case needed && !registered:
 		// A present candidate: label that another account added last is
@@ -323,10 +346,10 @@ func (p *Poller) planCandidate(pc *pendingCheckpoint, st *coordState, records []
 		}
 		pc.coordWrites = append(pc.coordWrites, coordWrite{kind: coordCandidate, add: true})
 	case needed || !registered:
-	case code == codeElsewhere:
-		pc.coordWrites = append(pc.coordWrites, coordWrite{kind: coordCandidate})
 	case code == codeHere:
 		pc.coordWrites = append(pc.coordWrites, coordWrite{kind: coordCandidate, afterCommit: true})
+	default:
+		pc.coordWrites = append(pc.coordWrites, coordWrite{kind: coordCandidate})
 	}
 }
 
