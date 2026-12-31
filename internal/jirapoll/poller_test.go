@@ -83,6 +83,10 @@ type mockClient struct {
 	addLabelErr  error    // returned by every AddIssueLabel call
 	addLabelHook func(ctx context.Context, key, label string) error
 
+	fieldValues map[string]map[string]json.RawMessage // issueKey -> field ID -> raw value, for GetIssueFieldValues
+	fieldErr    error                                 // returned by every GetIssueFieldValues call
+	fieldReads  []string                              // one "KEY field..." per GetIssueFieldValues call
+
 	postedComments   []postedComment // one per CreateCommentWithProperties call
 	createCommentErr error           // returned by every CreateCommentWithProperties call
 
@@ -392,6 +396,20 @@ func (m *mockClient) writeLabels(key string, edit func([]string) []string) {
 		issue.Fields.Updated = at.Format(jiraTimeLayout)
 		return
 	}
+}
+
+func (m *mockClient) GetIssueFieldValues(_ context.Context, issueIDOrKey string, fieldIDs ...string) (*jira.IssueFieldValues, error) {
+	m.fieldReads = append(m.fieldReads, issueIDOrKey+" "+strings.Join(fieldIDs, ","))
+	if m.fieldErr != nil {
+		return nil, m.fieldErr
+	}
+	out := &jira.IssueFieldValues{Values: map[string]json.RawMessage{}}
+	for _, id := range fieldIDs {
+		if v, ok := m.fieldValues[issueIDOrKey][id]; ok {
+			out.Values[id] = v
+		}
+	}
+	return out, nil
 }
 
 // postedComment is one CreateCommentWithProperties call.
