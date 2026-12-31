@@ -714,6 +714,7 @@ GitLab is a normative v1 source system ([gitlab-implementation.md](../../../prob
 | Notes | `note` → `transition.kind: comment_added` |
 | Role mapping | Guest→`read`, Reporter→`triage`, Developer→`write`, Maintainer→`maintain`, Owner→`admin` |
 | Bot identity | GitLab provider metadata may classify project-token actors as bots, but bot classification alone does not provide the registered `bot_role` required for non-label bot dispatch; an equivalent provider lookup is required. |
+| Trigger modes | The poller and the webhook builder check [trigger modes](../../../ADRs/0110-per-agent-trigger-modes.md) on every stage the GitLab router selects, using `actor.kind` of the note author, label actor, opener, merger, or closer. An MR push leaves the actor unclassified for this check because the actor is the MR author, not a verified pusher. The review agent's changes-requested note counts as a bot event for Fix, not a command. The check adds no normalized event fields. |
 
 The issue/MR/note rows above are the **cron-poll** watermark mappings. The webhook
 fast-path derives the transition from the payload action instead of a

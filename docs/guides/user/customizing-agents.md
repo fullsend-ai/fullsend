@@ -589,8 +589,9 @@ if neither layer sets it. Enabling a mode preserves the existing routes.
 A CEL `trigger` cannot start an agent whose mode is off.
 
 On GitHub, dispatch checks the switches for built-in jobs (including Code and
-Fix) and for custom harnesses. GitLab, Forgejo, and Jira still use their
-existing routers.
+Fix) and for custom harnesses. On GitLab, the poller and the webhook dispatcher
+check them for every stage their router selects. Forgejo and Jira still use
+their existing routers.
 
 A new comment whose command asks that agent to run counts only as `manual`. With
 `manual: false`, `/fs-review` does not start review even when `human: true`.
@@ -613,6 +614,10 @@ the opener, the account that marked the PR ready, or the closer for the
 corresponding action. The workflow cannot verify who pushed an inferred
 `synchronize` event, so it skips that event when only one of `human` and
 `bot` is on. Permission checks still use the PR author or closer.
+
+On GitLab, the poller cannot tell who pushed to a merge request, so it skips
+the re-review of a push when only one of `human` and `bot` is on. The review
+agent's changes-requested note that starts Fix is a bot event for Fix.
 
 If the workflow cannot read either configuration
 layer, it asks the CLI to decide. If that also fails, it skips the stage.

@@ -121,6 +121,43 @@ func TestBuildRouter_WithConfigAgents(t *testing.T) {
 	}
 }
 
+// TestBuildRouter_TriggerModes is the issue #10833 reproduction: review with
+// every trigger mode off must not route an opened merge request or an
+// authorized /fs-review, while other agents keep routing.
+func TestBuildRouter_TriggerModes(t *testing.T) {
+	dir := t.TempDir()
+	configYAML := `agents:
+  - name: review
+    trigger_modes:
+      manual: false
+      human: false
+      bot: false
+`
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "config.yaml"), []byte(configYAML), 0o644))
+
+	router, err := buildRouter(dir)
+	require.NoError(t, err)
+
+	cp := dispatch.State{ChangeProposal: &dispatch.ChangeProposalState{ID: 3}}
+	alice := dispatch.Actor{ID: "alice", Kind: "human", Role: "write"}
+	for _, ev := range []*dispatch.NormalizedEvent{
+		{Entity: dispatch.Entity{Kind: "change_proposal", ID: 3}, Transition: dispatch.Transition{Kind: "opened"}, Actor: alice, State: cp},
+		{Entity: dispatch.Entity{Kind: "change_proposal", ID: 3}, Transition: dispatch.Transition{Kind: "comment_added", Comment: &dispatch.TransitionComment{Command: "/fs-review", Body: "/fs-review"}}, Actor: alice, State: cp},
+	} {
+		stages, err := router.Route(ev)
+		require.NoError(t, err)
+		assert.Empty(t, stages, "%s must not route review", ev.Transition.Kind)
+	}
+
+	stages, err := router.Route(&dispatch.NormalizedEvent{
+		Entity:     dispatch.Entity{Kind: "work_item", ID: 1},
+		Transition: dispatch.Transition{Kind: "comment_added", Comment: &dispatch.TransitionComment{Command: "/fs-triage", Body: "/fs-triage"}},
+		Actor:      alice,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"triage"}, stages)
+}
+
 // TestCELMatcher_JiraBuiltinAgentDispatched verifies the poll path still
 // dispatches agents registered under built-in names. Only GitHub events
 // drop built-in names (their stage jobs route them); Jira has no such
