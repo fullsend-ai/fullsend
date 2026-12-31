@@ -671,8 +671,9 @@ The existing design principle is that [the repo is the coordinator](problems/age
   ([ADR 0182](ADRs/0182-let-labels-set-at-issue-creation-start-agents-on-jira.md)).
 - Shared Jira projects (target state): when repositories share a project and
   opt in with `shared_jira`, their pollers coordinate through labels on the
-  issue. One lead repository at a time runs triage and `repo-finder`, and the
-  code agent runs only in target repositories. The `lead:` label is a lock
+  issue. One lead repository at a time runs triage and `repo-finder`, one
+  step at a time per issue, and the code agent runs only in target
+  repositories. The `lead:` label is a lock
   between repositories; each repository still has one poller and no lock of its
   own
   ([ADR 0186](ADRs/0186-assign-shared-jira-work-through-labels.md)).
@@ -955,6 +956,10 @@ The existing design principle is that [the repo is the coordinator](problems/age
   recoverable effects, while adapter implementation and external-system
   guarantees remain open.)
 - How does work assignment interact with the backlog/priority agent described in [agent-architecture.md](problems/agent-architecture.md)?
+- How should a public repository's triage run in a shared Jira project keep
+  the private candidates' names it reads from the issue's labels out of its
+  logs and artifacts
+  ([ADR 0186](ADRs/0186-assign-shared-jira-work-through-labels.md))?
 - How should explicit cancellation, retry, and reassignment interact with the
   automatic event-coalescing policy in
   [ADR 0106](ADRs/0106-serialize-agent-runs-and-coalesce-subsequent-events.md)?
