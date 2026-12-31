@@ -2871,7 +2871,10 @@ Every repository that shares the project must:
   credentials. A coordination label added by any other account is ignored;
 - use the same request labels, such as `ready-for-triage` and
   `ready-to-code`;
-- keep `backfill_window_hours` at 24 or more. The default is 24.
+- keep `backfill_window_hours` at 24 or more. The default is 24;
+- if it is a private GitHub repository, let the other private candidates
+  read it, so that `repo-finder` can compare them (see
+  [Private repositories](#private-repositories)).
 
 This differs from the advice in [Multi-repo polling](#multi-repo-polling)
 to give each repository its own account: with `shared_jira`, the labels one
@@ -2954,9 +2957,18 @@ be read counts as private.
 - this repository's own checkout;
 - an anonymous fetch of a public candidate;
 - for a private candidate, and only when this repository is private, a
-  read token from the fullsend token mint (GitHub only). For a candidate in
-  another organization, that organization must allow it, as for other
-  cross-organization triage reads.
+  read token from the fullsend token mint (GitHub only). The candidate must
+  allow each repository that may read it, in the same organization or
+  another one, in its repository-level `FULLSEND_FOREIGN_TRIAGE_REPOS`
+  variable:
+
+  ```bash
+  fullsend admin foreign allow --repo acme/backend --role triage \
+    --caller acme/frontend
+  ```
+
+  A grant lets that repository's runs read the candidate's code whenever it
+  leads `repo-finder`. Without a grant, the candidate is unreadable.
 
 A candidate that cannot be read is named as unreadable in the comment, and
 is never a target. The triage agent still reads the issue from Jira, with

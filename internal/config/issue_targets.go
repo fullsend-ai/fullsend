@@ -297,7 +297,7 @@ func validateJiraSharedPoll(field string, shared bool, hours int, repositoryURLF
 		}
 	}
 	if shared && hours < MinSharedJiraBackfillWindowHours {
-		return fmt.Errorf("%s.shared_jira needs backfill_window_hours of at least %d (got %d): a shared step not done within one backfill window stops for a person", field, MinSharedJiraBackfillWindowHours, hours)
+		return fmt.Errorf("%s.shared_jira needs backfill_window_hours of at least %d (got %d): a shared step not done within one backfill window stops for a person; see \"Shared Jira projects\" in the Jira integration guide", field, MinSharedJiraBackfillWindowHours, hours)
 	}
 	return nil
 }

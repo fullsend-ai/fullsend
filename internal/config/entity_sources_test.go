@@ -1276,7 +1276,7 @@ func TestJiraSharedPoll(t *testing.T) {
 		name, poll, want string
 	}{
 		{name: "window too short", poll: "      shared_jira: true\n      backfill_window_hours: 23\n",
-			want: "poll.shared_jira needs backfill_window_hours of at least 24 (got 23)"},
+			want: `poll.shared_jira needs backfill_window_hours of at least 24 (got 23): a shared step not done within one backfill window stops for a person; see "Shared Jira projects" in the Jira integration guide`},
 		{name: "field without shared_jira", poll: "      repository_url_field: customfield_10100\n",
 			want: "poll.repository_url_field is read only with shared_jira: true"},
 		{name: "field that is not a custom field ID", poll: "      shared_jira: true\n      repository_url_field: Repository URL\n",
