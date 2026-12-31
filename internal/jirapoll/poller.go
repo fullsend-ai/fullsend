@@ -525,14 +525,20 @@ reading:
 	// which should not masquerade as a clean run.
 	var advanceErrors, advanceAttempts int
 	var committed []pendingCheckpoint
+	uncommitted := map[string]bool{} // issues whose dispatch or commit failed
 	for _, pc := range pending {
-		if (pc.t.IsZero() && equalHolds(pc.holds, pc.holdsWas)) || pc.dispatchFailed {
+		if pc.dispatchFailed {
+			uncommitted[pc.issueKey] = true
+			continue
+		}
+		if pc.t.IsZero() && equalHolds(pc.holds, pc.holdsWas) {
 			continue
 		}
 		advanceAttempts++
 		if err := p.commitIssue(ctx, pc); err != nil {
 			log.Printf("WARNING: advancing lastCheck for %s: %v", pc.issueKey, err)
 			advanceErrors++
+			uncommitted[pc.issueKey] = true
 			continue
 		}
 		// Only an issue whose lastCheck moved counts as committed: a hold
@@ -547,9 +553,10 @@ reading:
 	// committing the checkpoints have used it.
 	p.removeRefusedLabels(ctx, committed, readEnd.Add(p.opts.RemoveLabelsTimeout))
 	// With SharedJira, coordination labels are written after the commit,
-	// for every issue the cycle took, with time limits of their own.
+	// for every issue the cycle took whose commit did not fail, with time
+	// limits of their own.
 	if p.opts.SharedJira {
-		p.writeCoordLabels(ctx, pending, committed)
+		p.writeCoordLabels(ctx, pending, committed, uncommitted)
 	}
 
 	log.Printf("poll complete: %d candidates, %d active, %d served, %d dispatches",
@@ -1300,6 +1307,13 @@ func (p *Poller) coordinate(ctx context.Context, pc pendingCheckpoint, issue jir
 				pc.holds[agentCode] = r.at
 			}
 			code = codeWaiting
+		}
+		// A lead turn whose triage run the cap dropped was not dispatched:
+		// its run is not recorded, so the next cycle dispatches it.
+		key := runKey(agentTriage)
+		if ran, ok := pc.holds[key]; ok && !ran.Equal(pc.holdsWas[key]) &&
+			!slices.ContainsFunc(pc.records, func(r DispatchRecord) bool { return r.Agent == agentTriage }) {
+			delete(pc.holds, key) // an older run is of an earlier turn and counts for nothing
 		}
 		p.planCandidate(&pc, coord, code)
 	}

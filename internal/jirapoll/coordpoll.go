@@ -138,10 +138,12 @@ func (p *Poller) registerCandidate(ctx context.Context, pc *pendingCheckpoint) e
 // cycle took, after the checkpoint commit. Each write gets
 // RemoveLabelTimeout and all of them share RemoveLabelsTimeout, counted
 // from the call: unlike refused labels, these writes are part of the
-// coordination, so a slow dispatch does not use up their time. A write
+// coordination, so a slow dispatch does not use up their time. An issue in
+// failed, whose dispatch or commit failed, gets no writes: they would act
+// on a cycle that did not happen, and the next cycle reads it again. A write
 // that fails or runs out of time logs a WARNING and the cycle goes on: the
 // labels are best effort, as the lock is (ADR 0186).
-func (p *Poller) writeCoordLabels(ctx context.Context, pending []pendingCheckpoint, committed []pendingCheckpoint) {
+func (p *Poller) writeCoordLabels(ctx context.Context, pending, committed []pendingCheckpoint, failed map[string]bool) {
 	ctx, cancelAll := context.WithTimeout(ctx, p.opts.RemoveLabelsTimeout)
 	defer cancelAll()
 	done := make(map[string]bool, len(committed))
@@ -149,6 +151,9 @@ func (p *Poller) writeCoordLabels(ctx context.Context, pending []pendingCheckpoi
 		done[pc.issueKey] = true
 	}
 	for _, pc := range pending {
+		if failed[pc.issueKey] {
+			continue
+		}
 		added := map[string]bool{} // labels this pass added
 		for _, w := range pc.coordWrites {
 			if w.afterCommit && !done[pc.issueKey] {

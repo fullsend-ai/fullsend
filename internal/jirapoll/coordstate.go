@@ -118,6 +118,9 @@ func deriveCoordState(in coordInput) coordState {
 
 	var changes []labelChange
 	for _, label := range createdWith {
+		if agent, ok := parseNeedsHumanLabel(label); ok && !in.created.IsZero() {
+			st.needsHuman[agent] = in.created // a stop asked for at creation, by anyone
+		}
 		if kind, repo, ok := parseCoordLabel(label); ok {
 			changes = append(changes, labelChange{kind: kind, repo: repo, label: label, added: true, at: in.created, by: in.creator, creation: true})
 		}

@@ -134,15 +134,15 @@ func equalHolds(a, b requestHolds) bool {
 	return maps.EqualFunc(a, b, time.Time.Equal)
 }
 
-// holdsAdvanced reports whether next holds a request that was not held, or
-// holds one from earlier than was held.
-func holdsAdvanced(was, next requestHolds) bool {
-	for agent, t := range next {
-		if w, ok := was[agent]; !ok || t.Before(w) {
-			return true
+// holdsOnlyShrink reports whether next only drops holds of was: every
+// hold in next was held, at the same time.
+func holdsOnlyShrink(was, next requestHolds) bool {
+	for key, t := range next {
+		if w, ok := was[key]; !ok || !t.Equal(w) {
+			return false
 		}
 	}
-	return false
+	return true
 }
 
 // holdsKey returns the entity property key of the request holds for the
@@ -320,14 +320,14 @@ func (p *Poller) parseLastCheck(raw json.RawMessage) storedLastCheck {
 }
 
 // commitIssue saves an issue's checkpoint after its records are written:
-// its lastCheck when t is set and, when they changed, its request holds. A
-// hold that is new or earlier is saved before lastCheck moves past the
-// request it holds, and holds that only shrink are saved after lastCheck
-// covers the requests, so a failed write never loses a request; it can
-// only read it again.
+// its lastCheck when t is set and, when they changed, its request holds.
+// Holds that gain or change a key are saved before lastCheck moves past the
+// requests they hold, and holds that only shrink are saved after lastCheck
+// covers the requests, so a failed write never loses a request or a
+// recorded run; it can only read them again.
 func (p *Poller) commitIssue(ctx context.Context, pc pendingCheckpoint) error {
 	changed := !equalHolds(pc.holds, pc.holdsWas)
-	early := changed && holdsAdvanced(pc.holdsWas, pc.holds)
+	early := changed && !holdsOnlyShrink(pc.holdsWas, pc.holds)
 	if early {
 		if err := p.writeHolds(ctx, pc.issueKey, pc.holds); err != nil {
 			return fmt.Errorf("save holds: %w", err)

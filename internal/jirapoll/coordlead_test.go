@@ -518,3 +518,116 @@ func TestRunSharedJira_UnregisteredWaits(t *testing.T) {
 		t.Error("request not held")
 	}
 }
+
+// commitIssue saves holds that gain or change a key before lastCheck, so a
+// failed write cannot lose a request whose hold moved later, and saves
+// holds that only shrink after lastCheck.
+func TestCommitIssue_HoldsOrder(t *testing.T) {
+	t1 := time.Now().Add(-3 * time.Hour).Truncate(time.Second)
+	t2 := t1.Add(time.Hour)
+	lastCheck := "fullsend.poll.acme.platform.lastCheck"
+	tests := []struct {
+		name          string
+		was, next     requestHolds
+		wantLastCheck bool
+	}{
+		{name: "a hold moved later", was: requestHolds{agentTriage: t1}, next: requestHolds{agentTriage: t2}},
+		{name: "a new run", was: requestHolds{agentTriage: t1}, next: requestHolds{agentTriage: t1, runKey(agentTriage): t2}},
+		{name: "a run of a later turn", was: requestHolds{agentTriage: t1, runKey(agentTriage): t1}, next: requestHolds{agentTriage: t1, runKey(agentTriage): t2}},
+		{name: "a new hold", was: requestHolds{}, next: requestHolds{agentCode: t1}},
+		{name: "holds that only shrink", was: requestHolds{agentTriage: t1, runKey(agentTriage): t2}, next: requestHolds{agentTriage: t1}, wantLastCheck: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mc := newMockClient()
+			mc.propertySetErr[holdsKey] = errors.New("jira api: 500")
+			p := &Poller{client: mc, opts: Options{TargetRepo: "acme/platform"}}
+			err := p.commitIssue(context.Background(), pendingCheckpoint{issueKey: "PROJ-1", t: t2, holdsWas: tt.was, holds: tt.next})
+			if err == nil || !strings.Contains(err.Error(), "save holds") {
+				t.Errorf("commitIssue() = %v, want the holds write error", err)
+			}
+			if _, wrote := mc.properties["PROJ-1"][lastCheck]; wrote != tt.wantLastCheck {
+				t.Errorf("lastCheck written = %v, want %v", wrote, tt.wantLastCheck)
+			}
+		})
+	}
+}
+
+// A new step does not inherit the run recorded for the step before it.
+func TestRunSharedJira_NewStepDropsTheOldRun(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	first := now.Add(-3 * time.Hour)
+	otherLead := "lead:" + otherRepo
+	r := newTargetRun(t, true, []string{triageRequest, ownCandidate},
+		labelAdd("90", coordSelf, first.Add(time.Minute), ownCandidate),
+		labelAdd("100", coordPerson, first, triageRequest),
+		labelAdd("200", coordSelf, first.Add(20*time.Minute), otherLead),
+		labelRemove("201", coordSelf, first.Add(30*time.Minute), otherLead),
+		labelAdd("300", coordPerson, now.Add(-2*time.Minute), triageRequest))
+	setLastCheck(r.mc, "PROJ-1", "acme", "platform", now.Add(-5*time.Minute))
+	setHold(r.mc, "PROJ-1", agentTriage, first)
+	setHold(r.mc, "PROJ-1", runKey(agentTriage), first.Add(20*time.Minute))
+	r.run(t)
+	holds := storedHolds(t, r.mc, "PROJ-1")
+	if _, ok := holds[runKey(agentTriage)]; ok || holds[agentTriage] != formatHold(now.Add(-2*time.Minute)) {
+		t.Errorf("holds = %v, want only the new request", holds)
+	}
+}
+
+// A lead turn whose triage run the per-issue cap dropped records no run, so
+// the next cycle dispatches it.
+func TestRunSharedJira_CapDroppedTriageRunIsNotRecorded(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	request := now.Add(-40 * time.Minute)
+	r := newTargetRun(t, true, []string{triageRequest, ownCandidate, ownLead},
+		labelAdd("90", coordSelf, request.Add(time.Minute), ownCandidate),
+		labelAdd("100", coordPerson, request, triageRequest),
+		labelAdd("200", coordSelf, now.Add(-10*time.Minute), ownLead))
+	setHold(r.mc, "PROJ-1", agentTriage, request)
+	r.p.matcher = hugeCodeMatcher{}
+	r.run(t)
+	if len(r.p.dispatches) != 0 {
+		t.Fatalf("dispatched %v; want the oversized record dropped", dispatchedAgents(r.p))
+	}
+	holds := storedHolds(t, r.mc, "PROJ-1")
+	if _, ok := holds[runKey(agentTriage)]; ok || holds[agentTriage] != formatHold(request) {
+		t.Errorf("holds = %v, want the request held and no run recorded", holds)
+	}
+}
+
+// An issue whose commit failed gets no coordination writes.
+func TestRunSharedJira_FailedCommitWritesNoLabels(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	r := newTargetRun(t, true, []string{triageRequest}, labelAdd("100", coordPerson, now.Add(-5*time.Minute), triageRequest))
+	r.mc.propertySetErr["fullsend.poll.acme.platform.lastCheck"] = errors.New("jira api: 500")
+	if err := r.p.Run(context.Background()); err == nil {
+		t.Fatal("Run() = nil, want the failed commit reported")
+	}
+	if len(r.mc.addedLabels) != 0 || len(r.mc.removedLabels) != 0 {
+		t.Errorf("added %v, removed %v for an issue whose commit failed", r.mc.addedLabels, r.mc.removedLabels)
+	}
+}
+
+// A record without a run budget is taken to need the default one.
+func TestRunNeeds(t *testing.T) {
+	if got, want := runNeeds(DispatchRecord{}), time.Duration(unknownRunMinutes)*time.Minute+runSetupMargin; got != want {
+		t.Errorf("runNeeds(no budget) = %s, want %s", got, want)
+	}
+	if got, want := runNeeds(DispatchRecord{RunMinutes: 20}), 30*time.Minute; got != want {
+		t.Errorf("runNeeds(20m) = %s, want %s", got, want)
+	}
+}
+
+// A recorded run with no step held, as an edited property can leave, does
+// not carry into the step a new request opens.
+func TestRunSharedJira_StrayRunIsDropped(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	request := now.Add(-5 * time.Minute)
+	r := newTargetRun(t, true, []string{triageRequest}, labelAdd("100", coordPerson, request, triageRequest))
+	setHold(r.mc, "PROJ-1", runKey(agentTriage), now.Add(-time.Hour))
+	r.run(t)
+	holds := storedHolds(t, r.mc, "PROJ-1")
+	if _, ok := holds[runKey(agentTriage)]; ok || holds[agentTriage] != formatHold(request) {
+		t.Errorf("holds = %v, want only the new request", holds)
+	}
+}

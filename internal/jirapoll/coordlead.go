@@ -171,6 +171,7 @@ func (p *Poller) gateTriage(pc *pendingCheckpoint, issue jira.Issue, st *coordSt
 			return records
 		}
 		request = asked[0]
+		delete(pc.holds, runKey(agentTriage)) // a new step has had no run
 	}
 
 	v := evalStep(st, agentTriage, request, now, p.selfRepoID)
@@ -178,6 +179,7 @@ func (p *Poller) gateTriage(pc *pendingCheckpoint, issue jira.Issue, st *coordSt
 		// A request after the step ended opens a new step.
 		if i := slices.IndexFunc(asked, func(t time.Time) bool { return t.After(v.ended) }); i >= 0 {
 			request = asked[i]
+			delete(pc.holds, runKey(agentTriage)) // a new step has had no run
 			v = evalStep(st, agentTriage, request, now, p.selfRepoID)
 		}
 	}
@@ -246,10 +248,19 @@ func (p *Poller) gateTriage(pc *pendingCheckpoint, issue jira.Issue, st *coordSt
 	return kept
 }
 
+// unknownRunMinutes is the budget runNeeds assumes for a record that does
+// not state one: the default harness timeout_minutes
+// (jiradispatch.DefaultTimeoutMinutes).
+const unknownRunMinutes = 30
+
 // runNeeds is how much of a lease a run of record needs: its budget and
 // the time it may take to start.
 func runNeeds(r DispatchRecord) time.Duration {
-	return time.Duration(r.RunMinutes)*time.Minute + runSetupMargin
+	minutes := r.RunMinutes
+	if minutes <= 0 {
+		minutes = unknownRunMinutes
+	}
+	return time.Duration(minutes)*time.Minute + runSetupMargin
 }
 
 // endStep releases the triage step's request and run, and cleans up this
