@@ -48,9 +48,9 @@ const (
 	// reach a terminal state.
 	countSettlePoll = 5 * time.Second
 
-	// maxJobsRereads bounds how often CountHarnessDispatches reads the
-	// jobs of a completed run again while they do not show what the
-	// harness dispatched. At countSettlePoll that is 30 seconds.
+	// maxJobsRereads bounds how often the dispatch count and absence checks
+	// reread an inconclusive jobs list for a completed run. At countSettlePoll
+	// that is 30 seconds.
 	maxJobsRereads = 6
 
 	// pollMinBudget is the least wait budget a harness poll is started
@@ -2307,9 +2307,10 @@ func (d *Driver) CountHarnessDispatches(ctx context.Context, owner, repo, agent 
 // runs as CountHarnessDispatches does, but checks every listing it reads on
 // the way, so a job that one listing shows and a later one misses still
 // fails the wait. A cancelled job fails it too, because it can have run
-// before it was cancelled. A completed run that never shows its matrix is an
-// error rather than a pass, except for a cancelled run or a failed run
-// that never listed any jobs.
+// before it was cancelled. A completed run may first list only some of its
+// matrix jobs, so reread unless an explicit empty matrix and the relevant
+// built-in stage already rule out the agent. A run that never shows its
+// matrix is inconclusive, except if it was cancelled or failed without jobs.
 func (d *Driver) WaitForHarnessAbsence(ctx context.Context, owner, repo, agent string, after time.Time) error {
 	_, err := d.waitDispatches(ctx, owner, repo, agent, after, true)
 	return err
@@ -2516,28 +2517,29 @@ func (d *Driver) settleHarnessDispatchCount(ctx context.Context, owner, repo, ag
 					return 0, 0, fmt.Errorf("expected harness %q not to run, but job %q found in workflow run %d", agent, job.Name, r.ID)
 				}
 			}
+			// Skip further polling once both dispatch paths are ruled out.
+			if !builtinPending && (builtinRoleJobName(agent) == "" || builtinSkipped) && emptyHarnessMatrixDecided(jobs) {
+				continue
+			}
 			if r.Status != "completed" {
-				// Ignore long-running siblings once both possible jobs
-				// for this agent have been ruled out.
-				if builtinPending || (builtinRoleJobName(agent) != "" && !builtinSkipped) || !emptyHarnessMatrixDecided(jobs) {
-					pending++
-				}
+				pending++
 				continue
 			}
 			if r.Conclusion == "startup_failure" && len(jobs) == 0 {
 				continue
 			}
-			if harnessMatrixUnresolved(jobs) {
-				key := runAttempt{r.ID, r.RunAttempt}
-				if rereads[key] >= maxJobsRereads {
-					if r.Conclusion == "cancelled" || (r.Conclusion == "failure" && len(jobs) == 0) {
-						continue
-					}
-					return 0, 0, fmt.Errorf("cannot tell whether harness %q ran: the jobs of workflow run %d (conclusion %s) never showed the harness matrix",
-						agent, r.ID, r.Conclusion)
-				}
+			// Completion and a visible matrix peer do not establish that the
+			// job listing already shows every agent. Allow the same bounded
+			// settling window whether the matrix is missing or partly visible.
+			key := runAttempt{r.ID, r.RunAttempt}
+			if rereads[key] < maxJobsRereads {
 				rereads[key]++
 				pending++
+				continue
+			}
+			if harnessMatrixUnresolved(jobs) && r.Conclusion != "cancelled" && !(r.Conclusion == "failure" && len(jobs) == 0) {
+				return 0, 0, fmt.Errorf("cannot tell whether harness %q ran: the jobs of workflow run %d (conclusion %s) never showed the harness matrix",
+					agent, r.ID, r.Conclusion)
 			}
 			continue
 		}

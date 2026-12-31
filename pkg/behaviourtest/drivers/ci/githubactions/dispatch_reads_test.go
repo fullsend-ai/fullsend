@@ -453,11 +453,18 @@ func TestWaitForHarnessAbsence(t *testing.T) {
 		wantErr string
 	}{
 		{"no run", []poll{{}}, 0, ""},
-		{"only another agent ran", []poll{{done, map[int][]forge.WorkflowJob{1: {route, builtin, other}}}}, 0, ""},
+		{"only another agent ran", []poll{{done, map[int][]forge.WorkflowJob{1: {route, builtin, dispatched, other}}}}, maxJobsRereads, ""},
+		{"confirmed empty matrix and skipped built-in settle immediately", []poll{
+			{done, map[int][]forge.WorkflowJob{1: {route, builtin, dispatched, placeholder}}},
+		}, 0, ""},
+		{"empty matrix without built-in confirmation still waits", []poll{
+			{done, map[int][]forge.WorkflowJob{1: {route, dispatched, placeholder}}},
+			{done, map[int][]forge.WorkflowJob{1: {route, dispatched, placeholder, {Name: builtin.Name, Status: "completed", Conclusion: "success"}}}},
+		}, 1, "not to run"},
 		{"queued, then deciding, then an empty matrix", []poll{
 			{[]forge.WorkflowRun{run(1, "queued", "")}, nil},
 			{[]forge.WorkflowRun{run(1, "in_progress", "")}, map[int][]forge.WorkflowJob{1: {route}}},
-			{done, map[int][]forge.WorkflowJob{1: {route, placeholder}}},
+			{done, map[int][]forge.WorkflowJob{1: {route, builtin, dispatched, placeholder}}},
 		}, 2, ""},
 		{"startup failure without jobs", []poll{
 			{[]forge.WorkflowRun{run(1, "completed", "startup_failure")}, nil},
@@ -486,6 +493,10 @@ func TestWaitForHarnessAbsence(t *testing.T) {
 		{"partial nonempty matrix can still show the prohibited agent later", []poll{
 			{[]forge.WorkflowRun{run(1, "in_progress", "")}, map[int][]forge.WorkflowJob{1: {route, builtin, dispatched, other}}},
 			{[]forge.WorkflowRun{run(1, "in_progress", "")}, map[int][]forge.WorkflowJob{1: {route, builtin, dispatched, other, running}}},
+		}, 1, "not to run"},
+		{"completed run can list the prohibited agent after another agent", []poll{
+			{done, map[int][]forge.WorkflowJob{1: {route, builtin, dispatched, other}}},
+			{done, map[int][]forge.WorkflowJob{1: {route, builtin, dispatched, other, cancelled}}},
 		}, 1, "not to run"},
 		{"skipped built-in waits for independent matrix", []poll{
 			{[]forge.WorkflowRun{run(1, "in_progress", "")}, map[int][]forge.WorkflowJob{1: {route, builtin, other}}},
