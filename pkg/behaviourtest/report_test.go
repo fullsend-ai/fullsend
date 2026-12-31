@@ -441,7 +441,39 @@ func TestBootstrapFailureMessageNeutralizesWorkflowCommands(t *testing.T) {
 
 func TestSuiteFeaturePathsNotARetry(t *testing.T) {
 	t.Setenv("BEHAVIOUR_RETRY_FROM", "")
+	t.Setenv("BEHAVIOUR_TRACE_COLLECTOR", "")
 	assert.Equal(t, []string{"features"}, suiteFeaturePaths(t, "behaviour", []string{"features"}))
+	assert.Empty(t, os.Getenv("BEHAVIOUR_TRACE_COLLECTOR"))
+}
+
+func TestTargetedRetryTraceCollector(t *testing.T) {
+	t.Chdir(t.TempDir())
+	const feature = "sample.feature"
+	report := behaviourfail.Report{
+		Class: behaviourfail.Infrastructure,
+		Failures: []behaviourfail.FailureRecord{
+			{Source: "scenario", Feature: feature, Scenario: "retry", Class: behaviourfail.Infrastructure},
+		},
+	}
+	data, err := json.Marshal(report)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile("first.json", data, 0o600))
+	t.Setenv("BEHAVIOUR_RETRY_FROM", "first.json")
+	for _, tc := range []struct{ name, suite, setting, step, want string }{
+		{"unrelated", "behaviour", "", "a plain step", "false"},
+		{"forced", "behaviour", "true", "a plain step", "true"},
+		{"playback", "playback", "", "a plain step", ""},
+		{"headers", "behaviour", "", `the Vault test server holds the trace collector headers as "OTEL_EXPORTER_OTLP_TRACES_HEADERS"`, ""},
+		{"trace", "behaviour", "", `the trace collector received a trace from the harness "example" run`, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("BEHAVIOUR_TRACE_COLLECTOR", tc.setting)
+			body := "Feature: collector\n  Background:\n    Given " + tc.step + "\n  Scenario: retry\n    Then it passes\n"
+			require.NoError(t, os.WriteFile(feature, []byte(body), 0o600))
+			assert.Equal(t, []string{feature + ":4"}, suiteFeaturePaths(t, tc.suite, []string{feature}))
+			assert.Equal(t, tc.want, os.Getenv("BEHAVIOUR_TRACE_COLLECTOR"))
+		})
+	}
 }
 
 func TestSuiteFeaturePathsRetryAfterBootstrapRunsWholeSuite(t *testing.T) {

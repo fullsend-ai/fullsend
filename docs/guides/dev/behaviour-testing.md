@@ -867,7 +867,7 @@ everything else stays `scenario` — never retried, never masked.
 | Post-install validation reads a file setup has just committed and GitHub still answers 404 after every retry (5 attempts, backing off 2, 4, 8 and 16 seconds) | `behaviourfail.Mark` in `getFileWithRetry` (`drivers/install/validate.go`) |
 | GCP WIF quota or rate limit during inference provisioning (provision and status wait) | `behaviourfail.Mark` on matched CLI stderr signatures |
 | `fullsend github setup` fails during repo setup because the forge client gave up on a GitHub 500–504, or GitHub reset the HTTP/2 stream (`stream error: stream ID N; CANCEL; received from peer`), or GitHub answered `github api: 404 Not Found` on the just-created repo during `create blob`, `create tree`, `create commit`, `update ref` or `get public key` ([#10324](https://github.com/fullsend-ai/fullsend/issues/10324)). Setup runs as a subprocess, so `gh.IsServerError` cannot see a typed error. Any other setup failure, a 404 on another step (a repo lookup or an App installation, for example), another 4xx or a validation error, stays `scenario`. A GraphQL server error during setup also stays `scenario`, because none has been observed there (#9497). | `behaviourfail.Mark` on the CLI's final `Error:` line (`markGitHubSetupTransient` in `drivers/install/common/setup.go`) |
-| The Cloudflare quick-tunnel service fails while the OpenBao server for Vault scenarios starts: Cloudflare rate-limits the quick tunnel (`error code: 1015` in the tunnel container's output), or the service returns no tunnel ID (`failed to parse quick Tunnel ID` in the tunnel container's output, after which cloudflared exits; [#10337](https://github.com/fullsend-ai/fullsend/issues/10337)). The tunnel wait stops at once instead of waiting for its timeout. OpenBao removes the tunnel, waits 15 seconds and starts one replacement tunnel, which counts toward its 3 tunnel attempts. If the replacement fails too, however it fails, the start fails as a service failure. With `BEHAVIOUR_OPENBAO=true`, the feature's Vault scenarios then fail as `infrastructure`, so the run can earn the infrastructure retry, which starts a fresh tunnel. In auto mode (unset, what CI uses) this row applies only when the containers cannot be removed: otherwise, as a stopgap for runs without a [named tunnel](#named-tunnel) ([#10376](https://github.com/fullsend-ai/fullsend/issues/10376)), the Vault scenarios are skipped instead, with a `::warning title=Vault scenarios skipped::` annotation ([#10375](https://github.com/fullsend-ai/fullsend/issues/10375)); see [Vault (OpenBao) server](#vault-openbao-server). The trace collector runs the same check, but its start failure only logs a warning and tracing is skipped. | `behaviourfail.Mark` in `quickTunnelServiceFailed` (`drivers/install/trace_collector.go`), reached from `openBao.awaitTunnel` |
+| The Cloudflare quick-tunnel service fails while the OpenBao server for Vault scenarios starts: Cloudflare rate-limits the quick tunnel (`error code: 1015` in the tunnel container's output), or the service returns no tunnel ID (`failed to parse quick Tunnel ID` in the tunnel container's output, after which cloudflared exits; [#10337](https://github.com/fullsend-ai/fullsend/issues/10337)). The tunnel wait stops at once instead of waiting for its timeout. OpenBao removes the tunnel, waits 15 seconds and starts one replacement tunnel, which counts toward its 3 tunnel attempts. If the replacement fails too, however it fails, the start fails as a service failure. With `BEHAVIOUR_OPENBAO=true`, the feature's Vault scenarios then fail as `infrastructure`, so the run can earn the infrastructure retry, which starts a fresh tunnel. In auto mode (unset, what CI uses) this row applies only when the containers cannot be removed: otherwise, as a stopgap for runs without a [named tunnel](#named-tunnel) ([#10376](https://github.com/fullsend-ai/fullsend/issues/10376)), the Vault scenarios are skipped instead, with a `::warning title=Vault scenarios skipped::` annotation ([#10375](https://github.com/fullsend-ai/fullsend/issues/10375)); see [Vault (OpenBao) server](#vault-openbao-server). The trace collector runs the same check. Its startup failure reaches the Vault trace scenario with the original failure class. | `behaviourfail.Mark` in `quickTunnelServiceFailed` (`drivers/install/trace_collector.go`), reached from `openBao.awaitTunnel` |
 | A Cloudflare API call fails while the OpenBao server for Vault scenarios sets up or deletes its [named tunnel](#named-tunnel): a transport error, or a 429 or 5xx response. The start fails, and the feature's Vault scenarios fail as `infrastructure` in auto mode too: the quick-tunnel skip does not apply to a named tunnel. The same applies when the tunnel's connector does not report ready within 2 minutes. Other API errors, such as a 403 from a token that lacks a permission, are not infrastructure. | `behaviourfail.Mark` in `cloudflareTunnelAPI.call` and `openBao.startNamedTunnel` (`drivers/install/openbao_named_tunnel.go`) |
 | e2e auth-token mint or download failure at bootstrap: a transport error, or a 429 or 5xx response | `behaviourfail.Mark` at the e2etest token source |
 | A write that times out ambiguously and is not resent, because the request may already have been applied (`forge.WithoutAmbiguousRetry`, whoever set it — a guarded step-time mutation or an install-path write such as a slot delete alike); the suite retries the scenario, it does not resend the request — the timeout counterpart of the server-error row above, with the same scope | the forge client's `NotRetriedError` (`internal/forge/github`), matched by `failclass` |
@@ -1339,10 +1339,16 @@ The tested fullsend workflows run on separate GitHub-hosted runners, so the suit
 3. Probe the receiver. Startup fails unless a request without a token and a request with a wrong token are both rejected and the job token is accepted.
 4. Start a Cloudflare quick tunnel (`cloudflared` container) that gives the
    receiver a public HTTPS endpoint under `trycloudflare.com`, so TLS protects
-   the token in transit. Startup waits until `cloudflared` registers the
-   tunnel, but not until the tunnel's hostname resolves: Cloudflare can take
-   minutes to publish it, and no scenario runs during startup. Until then,
-   trace exports fail and those traces are lost.
+   the token in transit. After `cloudflared` registers the tunnel, wait until
+   its hostname resolves at the `trycloudflare.com` authoritative nameservers.
+   The suite bypasses the worker's caching resolver, so the worker cannot cache
+   an early "no such host" answer. Cloudflare can take minutes to publish a
+   registered tunnel's hostname. The collector allows three minutes from
+   registration for DNS. If the name still does not resolve after 150 seconds,
+   the remaining 30 seconds cover removal, registration of one replacement
+   and its DNS check. The suite publishes only a resolved endpoint. If the worker cannot
+   reach the nameservers (for example, outbound DNS is blocked), the suite logs
+   that and checks the hostname with the system resolver instead.
 5. On every `AllocateLease`, set the leased repository's `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` variable to the tunnel endpoint (path `/v1/traces`) and its `OTEL_EXPORTER_OTLP_TRACES_HEADERS` secret to `Authorization=Bearer%20<token>`. The reusable workflows already forward both to `fullsend`. Deleting the repository at deallocation removes both.
 
 `NewRepoPoolCFMintPreviews` starts the collector before it deploys the preview mint and points the mint at it too: it writes `Authorization=Bearer%20<token>` to a private (`0600`) temporary file, runs `fullsend mint deploy` with `--otlp-traces-endpoint <tunnel endpoint>` and `--otlp-headers-file <file>`, and deletes the file once the deploy returns. The token reaches the Worker only as the version-scoped `MINT_OTLP_HEADERS` secret (see [`mint deploy` tracing](../../cli/mint.md#tracing)). Workflow and mint spans share trace IDs through `traceparent` propagation, so each `trace-<trace ID>.jsonl` file holds the mint's server and stage spans next to the workflow spans that called it. If the mint deploy fails, the collector is stopped before the factory returns. `NewRepoPoolCFMintStage` does not configure its mint: the stage mint is a durable Worker shared across runs, so it is not pointed at a per-job collector.
@@ -1352,19 +1358,15 @@ The tested fullsend workflows run on separate GitHub-hosted runners, so the suit
 `BEHAVIOUR_TRACE_COLLECTOR` controls the collector. When unset, it runs only in
 GitHub Actions and only when `BEHAVIOUR_ARTIFACT_DIR` is set. Set it to `true`
 to run the collector locally (requires Podman and `BEHAVIOUR_ARTIFACT_DIR`), or
-`false` to turn it off. Trace collection is diagnostic: if the collector cannot
-start (no Podman, image pull or tunnel failure), the suite logs a warning and
-runs without it. If a repository cannot be configured, the suite logs that and
-continues. A suite killed by the `go test` timeout skips `t.Cleanup`, so no
-trace files are saved for that run.
-
-A scenario that checks received traces first waits, for up to 3 minutes, until
-the tunnel's hostname resolves at the `trycloudflare.com` authoritative
-nameservers. If it does not, the scenario is skipped, and the log names the
-hostname and the last lookup error. The check bypasses the worker's caching
-resolver, so the worker cannot cache an early "no such host" answer. If the
-worker cannot reach the nameservers (for example, outbound DNS is blocked), the
-suite logs that and checks the hostname with the system resolver instead.
+`false` to turn it off. When an enabled collector fails to start, the
+Vault trace scenario fails with the original cause. A DNS timeout is an
+infrastructure failure. Other scenarios continue without diagnostic traces.
+On a targeted behaviour retry, automatic startup is omitted only if all
+selected feature files can be parsed and none uses either trace step.
+Explicit settings take precedence. If a
+repository cannot be configured, the suite logs that and continues. A suite
+killed by the `go test` timeout skips `t.Cleanup`, so no trace files are saved
+for that run.
 
 To check the per-trace routing against the pinned Collector image, run `BT_OTELCOL_INTEGRATION=1 go test ./pkg/behaviourtest/drivers/install -run PerTraceFilesWithRealCollector` (requires Podman). The test sends interleaved spans of two trace IDs across several export requests and verifies that every span is preserved and each trace ID has its own file. The test is skipped otherwise.
 
@@ -1392,7 +1394,7 @@ start it.
    Vault connections require: a per-run [named tunnel](#named-tunnel) when
    `CLOUDFLARE_TUNNEL_API_TOKEN` and `CLOUDFLARE_TUNNEL_ZONE` are both set,
    otherwise a quick tunnel. A quick tunnel's hostname must resolve before
-   the suite uses it, checked as in
+   the suite uses it, as in
    [trace collection](#job-scoped-trace-collection); a hostname that does not
    resolve in time makes the suite replace the tunnel. The address goes into
    trusted base configuration as the connection's `vault_address`.
@@ -1494,7 +1496,8 @@ steps live in `pkg/behaviourtest/steps/vault.go`:
 - The trace scenario stores the trace collector's headers in OpenBao and
   replaces the repository's native `OTEL_EXPORTER_OTLP_TRACES_HEADERS` secret
   with a wrong token. It then waits for a trace file from the harness run.
-  It is skipped when no trace collector is running.
+  It skips when collection is disabled or unsupported. An enabled collector's
+  startup error fails this scenario.
 
 The scenarios are listed in `github-emulator/not-sharded.txt`: the emulator
 issues no GitHub Actions job OIDC token, so they run only in the live

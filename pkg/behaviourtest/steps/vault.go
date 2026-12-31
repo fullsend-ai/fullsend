@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"path"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -189,6 +190,45 @@ func StopVaultServers(ctx context.Context) error {
 	return vaultServers.stopAll(ctx)
 }
 
+var (
+	traceHeadersStep  = regexp.MustCompile(`^the Vault test server holds the trace collector headers as "OTEL_EXPORTER_OTLP_TRACES_HEADERS"$`)
+	traceReceivedStep = regexp.MustCompile(`^the trace collector received a trace from the harness "([^"]+)" run$`)
+)
+
+// RetryNeedsTraceCollector checks the actual registered steps, including
+// backgrounds and expanded examples. Keep tracing on for unknown inputs.
+func RetryNeedsTraceCollector(paths []string) bool {
+	if len(paths) == 0 {
+		return true
+	}
+	seen := make(map[string]bool)
+	for _, selected := range paths {
+		file, _, _ := strings.Cut(selected, ":")
+		if !strings.HasSuffix(file, ".feature") {
+			return true
+		}
+		if seen[file] {
+			continue
+		}
+		seen[file] = true
+		// Read the whole file so a retry containing several rows from a
+		// single feature cannot hide a trace dependency behind a line filter.
+		suite := godog.TestSuite{Options: &godog.Options{Paths: []string{file}}}
+		features, err := suite.RetrieveFeatures()
+		if err != nil || len(features) != 1 || len(features[0].Pickles) == 0 {
+			return true
+		}
+		for _, scenario := range features[0].Pickles {
+			for _, step := range scenario.Steps {
+				if traceHeadersStep.MatchString(step.Text) || traceReceivedStep.MatchString(step.Text) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 func registerVaultSteps(sc *godog.ScenarioContext) {
 	sc.Step(`^the Vault test server is running$`, func(ctx context.Context) (context.Context, error) {
 		return ctx, givenVaultServer(world.FromContext(ctx))
@@ -199,7 +239,7 @@ func registerVaultSteps(sc *godog.ScenarioContext) {
 	sc.Step(`^the Vault test server holds a synthetic "([A-Z][A-Z0-9_]*)"$`, func(ctx context.Context, name string) (context.Context, error) {
 		return ctx, givenVaultSyntheticSecret(ctx, world.FromContext(ctx), name)
 	})
-	sc.Step(`^the Vault test server holds the trace collector headers as "OTEL_EXPORTER_OTLP_TRACES_HEADERS"$`, func(ctx context.Context) (context.Context, error) {
+	sc.Step(traceHeadersStep, func(ctx context.Context) (context.Context, error) {
 		return ctx, givenVaultTraceCollectorHeaders(ctx, world.FromContext(ctx))
 	})
 	sc.Step(`^the repository's native "OTEL_EXPORTER_OTLP_TRACES_HEADERS" secret holds a wrong token$`, func(ctx context.Context) (context.Context, error) {
@@ -226,7 +266,7 @@ func registerVaultSteps(sc *godog.ScenarioContext) {
 	sc.Step(`^the harness "([^"]+)" workflow logs do not contain the fingerprint of the overriding "([A-Z][A-Z0-9_]*)"$`, func(ctx context.Context, agent, name string) (context.Context, error) {
 		return ctx, thenVaultOverrideFingerprintNotInLogs(ctx, world.FromContext(ctx), agent, name)
 	})
-	sc.Step(`^the trace collector received a trace from the harness "([^"]+)" run$`, func(ctx context.Context, agent string) (context.Context, error) {
+	sc.Step(traceReceivedStep, func(ctx context.Context, agent string) (context.Context, error) {
 		return ctx, thenTraceCollectorReceived(ctx, world.FromContext(ctx), agent)
 	})
 }
@@ -366,25 +406,21 @@ func traceInspector(w *world.World) install.TraceInspector {
 
 // givenVaultTraceCollectorHeaders stores the trace collector's bearer
 // headers on the server as OTEL_EXPORTER_OTLP_TRACES_HEADERS. The
-// scenario is skipped when no collector runs, or when the hostname of its
-// tunnel still does not resolve, since no trace could arrive then.
+// scenario can skip when tracing is disabled or unsupported. A collector
+// that failed to start must surface its original failure classification.
 func givenVaultTraceCollectorHeaders(ctx context.Context, w *world.World) error {
 	if err := requireVault(w); err != nil {
 		return err
 	}
 	ti := traceInspector(w)
 	if ti == nil {
+		if driver, ok := w.Driver.(interface{ TraceCollectorStartError() error }); ok {
+			if err := driver.TraceCollectorStartError(); err != nil {
+				return fmt.Errorf("Vault trace check requires the trace collector: %w", err)
+			}
+		}
 		worldLogf(w, "[vault] skipping %q: no trace collector is running (BEHAVIOUR_TRACE_COLLECTOR)", w.ScenarioName)
 		return godog.ErrSkip
-	}
-	if tw, ok := ti.(install.TraceTunnelWaiter); ok {
-		if err := tw.AwaitTraceTunnel(ctx); err != nil {
-			if ctx.Err() != nil {
-				return fmt.Errorf("waiting for the trace collector's tunnel: %w", err)
-			}
-			worldLogf(w, "[vault] skipping %q: the trace collector cannot be reached: %v", w.ScenarioName, err)
-			return godog.ErrSkip
-		}
 	}
 	headers := ti.TraceCollectorHeaders()
 	p, err := putVaultSecret(ctx, w, "trusted", vaultTracesHeadersName, headers)

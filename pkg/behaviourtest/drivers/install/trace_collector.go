@@ -88,6 +88,11 @@ const (
 	// tunnel whose public hostname did not resolve in time.
 	quickTunnelUnresolvedReason = "setup: cloudflare quick tunnel hostname did not resolve"
 
+	// quickTunnelHostAttempts is how many quick tunnels Start tries
+	// when the hostname of a registered tunnel does not resolve in
+	// time.
+	quickTunnelHostAttempts = 2
+
 	// quickTunnelZone is the DNS zone of every quick-tunnel hostname
 	// (quickTunnelHostRe). The hostname is checked against the zone's
 	// authoritative nameservers.
@@ -326,7 +331,6 @@ type traceCollector struct {
 
 	token         string
 	endpoint      string
-	tunnelHost    string
 	workDir       string
 	collectorName string
 	tunnelName    string
@@ -384,24 +388,25 @@ func newTraceCollector(artifactDir string, logf func(string, ...any)) *traceColl
 // whose cleanup Finalize must retry. Both are nil when collection is off.
 type traceStart struct {
 	started *traceCollector
+	err     error
 	pending interface{ Stop(context.Context) error }
 }
 
 // startTraceCollector starts the collector when the environment enables
-// it. Failures are logged and leave started nil: trace collection is
-// diagnostic and must not fail the suite.
+// it. Save the error for the Vault trace scenario while other scenarios
+// continue without diagnostic traces.
 func startTraceCollector(logf func(string, ...any)) traceStart {
 	enabled, err := traceCollectorEnabled(os.Getenv)
 	if err != nil {
 		logf("[trace-collector] WARNING: not collecting traces: %v", err)
-		return traceStart{}
+		return traceStart{err: err}
 	}
 	if !enabled {
 		return traceStart{}
 	}
 	if _, err := exec.LookPath("podman"); err != nil {
 		logf("[trace-collector] WARNING: not collecting traces: podman not found: %v", err)
-		return traceStart{}
+		return traceStart{err: fmt.Errorf("podman not found: %w", err)}
 	}
 	tc := newTraceCollector(strings.TrimSpace(os.Getenv("BEHAVIOUR_ARTIFACT_DIR")), logf)
 	// Bounds image pulls and readiness waits.
@@ -413,9 +418,9 @@ func startTraceCollector(logf func(string, ...any)) traceStart {
 		// containers (and the token) are still around: have Finalize
 		// retry, without pointing any repository at the collector.
 		if tc.cleanupPending() {
-			return traceStart{pending: tc}
+			return traceStart{err: err, pending: tc}
 		}
-		return traceStart{}
+		return traceStart{err: err}
 	}
 	return traceStart{started: tc}
 }
@@ -429,6 +434,7 @@ func (s traceStart) attach(d Driver) Driver {
 		s.abort()
 		return d
 	}
+	cd.traceStartErr = s.err
 	if s.started != nil {
 		cd.traces = s.started
 	}
@@ -491,10 +497,7 @@ func (c *traceCollector) collectorHeaders() string {
 }
 
 // Start generates the token, starts the Collector and the tunnel, and
-// checks that the receiver enforces the token. It does not wait for the
-// tunnel's hostname to resolve: that can take minutes, no scenario runs
-// before Start returns, and only a scenario that checks received traces
-// needs it (see composedDriver.AwaitTraceTunnel). On failure everything
+// checks that the receiver enforces the token. On failure everything
 // started so far is stopped (including the artifact scrub).
 func (c *traceCollector) Start(ctx context.Context) (err error) {
 	defer func() {
@@ -572,27 +575,54 @@ func (c *traceCollector) Start(ctx context.Context) (err error) {
 		return err
 	}
 
-	c.tunnelUp = true
-	if out, err := c.run(ctx, nil, "podman", "run", "-d",
-		"--name", c.tunnelName,
-		"--network", "host",
-		cloudflaredImage,
-		"tunnel",
-		"--metrics", fmt.Sprintf("127.0.0.1:%d", metricsPort),
-		"--url", fmt.Sprintf("http://127.0.0.1:%d", receiverPort),
-	); err != nil {
-		return fmt.Errorf("starting tunnel container: %w: %s", err, strings.TrimSpace(string(out)))
-	}
-
-	host, err := c.awaitTunnel(ctx, fmt.Sprintf("http://127.0.0.1:%d", metricsPort))
+	host, err := c.startTunnel(ctx, metricsPort, receiverPort)
 	if err != nil {
 		return err
 	}
-	c.tunnelHost = host
+	// The first registration can include an image pull. Start the shared
+	// DNS budget after that, reserving 30s of 3m for one replacement.
+	deadline := time.Now().Add(c.readyTimeout)
+	budget, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+	first, cancelFirst := context.WithDeadline(budget, deadline.Add(-c.readyTimeout/6))
+	err = c.awaitHostResolves(first, host)
+	cancelFirst()
+	if err != nil {
+		if budget.Err() != nil || !quickTunnelHostUnresolved(err) {
+			return err
+		}
+		c.logf("[trace-collector] quick tunnel attempt 1 of %d failed: %v; retrying with a new tunnel", quickTunnelHostAttempts, err)
+		if removeErr := c.removeContainer(budget, c.tunnelName); removeErr != nil {
+			return replacementError(ctx, budget, err, removeErr)
+		}
+		c.tunnelUp = false
+		replacement, startErr := c.startTunnel(budget, metricsPort, receiverPort)
+		if startErr != nil {
+			return replacementError(ctx, budget, err, startErr)
+		}
+		host = replacement
+		if err := c.awaitHostResolves(budget, host); err != nil {
+			return err
+		}
+	}
 	c.endpoint = "https://" + host + "/v1/traces"
 	c.logf("[trace-collector] collecting traces at %s into %s", c.endpoint,
 		filepath.Join(c.artifactDir, collectorArtifactSubdir))
 	return nil
+}
+
+// replacementError keeps the original DNS failure if its budget expired
+// while replacing the tunnel. CommandContext can report a killed subprocess
+// as an ExitError. Preserve independent command failures and cancellation.
+func replacementError(parent, budget context.Context, dnsErr, opErr error) error {
+	if parent.Err() != nil || budget.Err() != context.DeadlineExceeded {
+		return opErr
+	}
+	var exit *exec.ExitError
+	if errors.Is(opErr, context.DeadlineExceeded) || (errors.As(opErr, &exit) && exit.ExitCode() == -1) {
+		return fmt.Errorf("tunnel replacement timed out (%v): %w", opErr, dnsErr)
+	}
+	return opErr
 }
 
 // verifyReceiverAuth waits for the receiver to answer, then checks that
@@ -689,11 +719,29 @@ func quickTunnelServiceFailed(ctx context.Context, run commandRunner, tunnelName
 	return out, nil
 }
 
-// awaitHostResolves waits until host resolves, so the tested workflows
-// can reach the tunnel. A registered tunnel's hostname can take minutes
-// to be published. The wait has its own readyTimeout; when it runs out,
-// the error names the host and is marked as infrastructure, since the
-// tunnel, not the code under test, is at fault.
+// startTunnel registers a tunnel. Its hostname still needs DNS verification
+// before it can be published to repositories or preview mints.
+func (c *traceCollector) startTunnel(ctx context.Context, metricsPort, receiverPort int) (string, error) {
+	c.tunnelUp = true
+	if out, err := c.run(ctx, nil, "podman", "run", "-d",
+		"--name", c.tunnelName,
+		"--network", "host",
+		cloudflaredImage,
+		"tunnel",
+		"--metrics", fmt.Sprintf("127.0.0.1:%d", metricsPort),
+		"--url", fmt.Sprintf("http://127.0.0.1:%d", receiverPort),
+	); err != nil {
+		return "", fmt.Errorf("starting tunnel container: %w: %s", err, strings.TrimSpace(string(out)))
+	}
+	return c.awaitTunnelReady(ctx, fmt.Sprintf("http://127.0.0.1:%d", metricsPort))
+}
+
+// awaitHostResolves waits until host resolves, so no repository is
+// pointed at a tunnel the tested workflows cannot reach. A registered
+// tunnel's hostname can take minutes to be published. When the shared
+// budget runs out, the error names the host and is
+// marked as infrastructure, since the tunnel, not the code under test,
+// is at fault.
 func (c *traceCollector) awaitHostResolves(ctx context.Context, host string) error {
 	logf := func(format string, args ...any) {
 		c.logf("[trace-collector] "+format, args...)
@@ -759,11 +807,16 @@ func awaitQuickTunnelHost(ctx context.Context, host string, lookup, fallback hos
 	return behaviourfail.Mark(fmt.Errorf("%w (last lookup: %v)", err, lastErr), quickTunnelUnresolvedReason)
 }
 
-// awaitTunnel waits until cloudflared has registered a connection and
-// reports its quick-tunnel hostname. Until a hostname is reported, it
-// also checks the tunnel output and fails at once with an infrastructure
-// error when the quick-tunnel service failed.
-func (c *traceCollector) awaitTunnel(ctx context.Context, metricsURL string) (string, error) {
+// quickTunnelHostUnresolved reports whether err is a tunnel hostname
+// that did not resolve in time.
+func quickTunnelHostUnresolved(err error) bool {
+	var infra *behaviourfail.InfraError
+	return errors.As(err, &infra) && infra.Reason == quickTunnelUnresolvedReason
+}
+
+// awaitTunnelReady waits until cloudflared has registered a connection
+// and reports its quick-tunnel hostname.
+func (c *traceCollector) awaitTunnelReady(ctx context.Context, metricsURL string) (string, error) {
 	var host string
 	err := c.poll(ctx, "cloudflared quick tunnel", func() (bool, error) {
 		if host == "" {

@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -773,16 +774,7 @@ func (r *flakyResolver) calls() []string {
 	return append([]string(nil), r.hosts...)
 }
 
-// quickTunnelHostUnresolved reports whether err is a tunnel hostname
-// that did not resolve in time.
-func quickTunnelHostUnresolved(err error) bool {
-	var infra *behaviourfail.InfraError
-	return errors.As(err, &infra) && infra.Reason == quickTunnelUnresolvedReason
-}
-
-// Start must not hold up the suite until the tunnel's hostname resolves:
-// only AwaitTraceTunnel waits for that.
-func TestTraceCollector_OnlyAwaitTraceTunnelWaitsForTunnelHost(t *testing.T) {
+func TestTraceCollector_StartWaitsForTunnelHostToResolve(t *testing.T) {
 	f := newFakeCollectorEnv(t)
 	tc := newTestTraceCollector(t, f, forge.NewFakeClient(), t.TempDir())
 	r := &flakyResolver{failures: 3}
@@ -790,29 +782,150 @@ func TestTraceCollector_OnlyAwaitTraceTunnelWaitsForTunnelHost(t *testing.T) {
 
 	require.NoError(t, tc.Start(context.Background()))
 	assert.Equal(t, "https://abc-def.trycloudflare.com/v1/traces", tc.endpoint)
-	assert.Empty(t, r.calls(), "Start does not look up the tunnel host")
-
-	d := &composedDriver{traces: tc}
-	assert.True(t, d.TraceCollectorRunning())
-	require.NoError(t, d.AwaitTraceTunnel(context.Background()))
-	host := "abc-def.trycloudflare.com"
-	assert.Equal(t, []string{host, host, host, host}, r.calls(), "it waits until the tunnel host resolves")
+	assert.Equal(t, []string{"abc-def.trycloudflare.com", "abc-def.trycloudflare.com",
+		"abc-def.trycloudflare.com", "abc-def.trycloudflare.com"}, r.calls(),
+		"the endpoint is set only once the tunnel host resolves")
 	require.NoError(t, tc.Stop(context.Background()))
 }
 
-func TestTraceCollector_AwaitTraceTunnelFailsWhenHostNeverResolves(t *testing.T) {
+func TestTraceCollector_StartFailsWhenTunnelHostNeverResolves(t *testing.T) {
 	f := newFakeCollectorEnv(t)
 	tc := newTestTraceCollector(t, f, forge.NewFakeClient(), t.TempDir())
-	tc.lookupHost = (&flakyResolver{failures: 1 << 30}).lookup
+	r := &flakyResolver{failures: 1 << 30}
+	tc.lookupHost = r.lookup
+	tc.readyTimeout = 600 * time.Millisecond
 
-	require.NoError(t, tc.Start(context.Background()), "an unresolved tunnel host does not fail the start")
-	tc.readyTimeout = 100 * time.Millisecond
-	err := (&composedDriver{traces: tc}).AwaitTraceTunnel(context.Background())
+	err := tc.Start(context.Background())
 	require.Error(t, err)
-	assert.True(t, quickTunnelHostUnresolved(err), "an unresolved tunnel host is an infrastructure failure")
+	assert.Empty(t, tc.endpoint, "no repository is pointed at an unresolved tunnel")
+	var infra *behaviourfail.InfraError
+	require.ErrorAs(t, err, &infra, "an unresolved tunnel host is an infrastructure failure")
+	assert.Equal(t, quickTunnelUnresolvedReason, infra.Reason)
 	assert.Contains(t, err.Error(), `cloudflared quick tunnel host "abc-def.trycloudflare.com" to resolve`)
 	assert.Contains(t, err.Error(), "last lookup:")
 	assert.Contains(t, err.Error(), "no such host")
+	assert.NotEmpty(t, r.calls())
+
+	tunnelRuns, tunnelRemovals := 0, 0
+	for _, c := range f.commands() {
+		if len(c) >= 2 && c[1] == "run" && slices.Contains(c, cloudflaredImage) {
+			tunnelRuns++
+		}
+		if len(c) == 4 && c[1] == "rm" && c[3] == tc.tunnelName {
+			tunnelRemovals++
+		}
+	}
+	assert.Equal(t, quickTunnelHostAttempts, tunnelRuns, "the tunnel is replaced once before giving up")
+	assert.Equal(t, quickTunnelHostAttempts, tunnelRemovals, "one removal between the attempts and one in Start's cleanup")
+}
+
+func TestTraceCollector_ReplacementSharesDNSBudget(t *testing.T) {
+	f := newFakeCollectorEnv(t)
+	tc := newTestTraceCollector(t, f, forge.NewFakeClient(), t.TempDir())
+	tc.readyTimeout = 600 * time.Millisecond
+	var limits []time.Time
+	tc.lookupHost = func(ctx context.Context, host string) ([]string, error) {
+		deadline, ok := ctx.Deadline()
+		require.True(t, ok)
+		limits = append(limits, deadline)
+		// Stop an old implementation that gives each lookup 15 seconds.
+		require.LessOrEqual(t, time.Until(deadline), tc.readyTimeout)
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	err := tc.Start(context.Background())
+	require.True(t, quickTunnelHostUnresolved(err), "%v", err)
+	require.Empty(t, tc.endpoint)
+	require.Len(t, limits, 2)
+	// The first hostname gets 150s of the 180s budget. Removal,
+	// registration and DNS for the replacement share the remainder.
+	assert.Equal(t, tc.readyTimeout/6, limits[1].Sub(limits[0]))
+}
+
+func TestTraceCollector_ReplacementErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name, action string
+		timeout      bool
+	}{
+		{"removal timeout", "rm", true},
+		{"registration timeout", "run", true},
+		{"parent cancelled", "cancel", false},
+		{"command failed", "fail", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFakeCollectorEnv(t)
+			collector := newTestTraceCollector(t, f, forge.NewFakeClient(), t.TempDir())
+			collector.readyTimeout = 600 * time.Millisecond
+			collector.lookupHost = (&flakyResolver{failures: 1 << 30}).lookup
+			parent, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			run := collector.run
+			calls := 0
+			injected := false
+			otherErr := errors.New("unrelated podman error")
+			collector.run = func(ctx context.Context, env []string, name string, args ...string) ([]byte, error) {
+				if slices.Contains(args, cloudflaredImage) {
+					calls++
+				}
+				removing := args[0] == "rm" && slices.Contains(args, collector.tunnelName)
+				if !injected && ((tc.action == "rm" && removing) || calls == 2) {
+					injected = true
+					switch tc.action {
+					case "cancel":
+						cancel()
+						return nil, ctx.Err()
+					case "fail":
+						return nil, otherErr
+					default:
+						// CommandContext returns an ExitError when it kills
+						// a running process at the deadline.
+						return execCommandRunner(ctx, nil, "sleep", "5")
+					}
+				}
+				return run(ctx, env, name, args...)
+			}
+			err := collector.Start(parent)
+			require.True(t, injected)
+			require.Empty(t, collector.endpoint)
+			require.False(t, collector.cleanupPending())
+			require.Equal(t, tc.timeout, quickTunnelHostUnresolved(err), "%v", err)
+			switch tc.action {
+			case "cancel":
+				require.ErrorIs(t, err, context.Canceled)
+			case "fail":
+				require.ErrorIs(t, err, otherErr)
+			default:
+				require.ErrorContains(t, err, "replacement")
+				require.ErrorContains(t, err, "no such host")
+			}
+		})
+	}
+}
+
+func TestTraceCollector_StartReplacesTunnelWhoseHostDoesNotResolve(t *testing.T) {
+	f := newFakeCollectorEnv(t)
+	tc := newTestTraceCollector(t, f, forge.NewFakeClient(), t.TempDir())
+	tunnelRuns := func() int {
+		n := 0
+		for _, c := range f.commands() {
+			if len(c) >= 2 && c[1] == "run" && slices.Contains(c, cloudflaredImage) {
+				n++
+			}
+		}
+		return n
+	}
+	// Only the second tunnel's hostname resolves.
+	tc.lookupHost = func(_ context.Context, host string) ([]string, error) {
+		if tunnelRuns() < 2 {
+			return nil, &net.DNSError{Err: "no such host", Name: host, IsNotFound: true}
+		}
+		return []string{"192.0.2.1"}, nil
+	}
+	tc.readyTimeout = 600 * time.Millisecond
+
+	require.NoError(t, tc.Start(context.Background()))
+	assert.Equal(t, "https://abc-def.trycloudflare.com/v1/traces", tc.endpoint)
+	assert.Equal(t, 2, tunnelRuns())
 	require.NoError(t, tc.Stop(context.Background()))
 }
 
@@ -1299,17 +1412,23 @@ func TestStartTraceCollector_NotStarted(t *testing.T) {
 	t.Run("disabled", func(t *testing.T) {
 		t.Setenv("GITHUB_ACTIONS", "")
 		t.Setenv(envTraceCollector, "")
-		assert.Nil(t, attach(t).traces)
+		d := attach(t)
+		assert.Nil(t, d.traces)
+		assert.NoError(t, d.TraceCollectorStartError())
 	})
 	t.Run("invalid setting", func(t *testing.T) {
 		t.Setenv(envTraceCollector, "sometimes")
-		assert.Nil(t, attach(t).traces)
+		d := attach(t)
+		assert.Nil(t, d.traces)
+		assert.ErrorContains(t, d.TraceCollectorStartError(), "unsupported value")
 	})
 	t.Run("podman missing", func(t *testing.T) {
 		t.Setenv(envTraceCollector, "true")
 		t.Setenv("BEHAVIOUR_ARTIFACT_DIR", t.TempDir())
 		t.Setenv("PATH", t.TempDir())
-		assert.Nil(t, attach(t).traces)
+		d := attach(t)
+		assert.Nil(t, d.traces)
+		assert.ErrorContains(t, d.TraceCollectorStartError(), "podman not found")
 	})
 	t.Run("non-composed driver", func(t *testing.T) {
 		td := newTestPoolDriver(t, StagePoolLayout(1))

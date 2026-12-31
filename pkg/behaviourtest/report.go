@@ -68,6 +68,10 @@ func suiteFeaturePaths(t *testing.T, suite string, featurePaths []string) []stri
 	switch {
 	case sel.Targeted:
 		t.Logf("[infra-retry] rerunning only the scenarios that failed in attempt 1: %s", strings.Join(sel.Paths, " "))
+		if suite == "behaviour" && os.Getenv("BEHAVIOUR_TRACE_COLLECTOR") == "" && !steps.RetryNeedsTraceCollector(sel.Paths) {
+			t.Log("[infra-retry] selected features have no trace checks, omitting automatic collector startup")
+			t.Setenv("BEHAVIOUR_TRACE_COLLECTOR", "false")
+		}
 	case reportPath != "":
 		t.Logf("[infra-retry] rerunning the whole suite: %s", sel.Reason)
 	}

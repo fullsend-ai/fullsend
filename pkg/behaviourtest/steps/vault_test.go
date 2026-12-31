@@ -18,6 +18,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"gopkg.in/yaml.v3"
 
+	"github.com/fullsend-ai/fullsend/internal/behaviourfail"
 	"github.com/fullsend-ai/fullsend/internal/forge"
 	"github.com/fullsend-ai/fullsend/pkg/behaviourtest/drivers/install"
 	"github.com/fullsend-ai/fullsend/pkg/behaviourtest/drivers/scm"
@@ -106,25 +107,17 @@ func (f *fakeVaultSCM) CreateChangeProposal(context.Context, string, string, str
 // fakeTraceDriver is an install.Driver with a trace inspector.
 type fakeTraceDriver struct {
 	install.Driver
-	running bool
-	headers string
-	counts  []int
-	err     error
-	calls   int
+	startErr error
+	running  bool
+	headers  string
+	counts   []int
+	err      error
+	calls    int
 }
 
-func (d *fakeTraceDriver) TraceCollectorRunning() bool   { return d.running }
-func (d *fakeTraceDriver) TraceCollectorHeaders() string { return d.headers }
-
-// fakeTunnelTraceDriver is a fakeTraceDriver whose collector is behind a
-// tunnel.
-type fakeTunnelTraceDriver struct {
-	fakeTraceDriver
-	await func(context.Context) error
-}
-
-func (d *fakeTunnelTraceDriver) AwaitTraceTunnel(ctx context.Context) error { return d.await(ctx) }
-
+func (d *fakeTraceDriver) TraceCollectorStartError() error { return d.startErr }
+func (d *fakeTraceDriver) TraceCollectorRunning() bool     { return d.running }
+func (d *fakeTraceDriver) TraceCollectorHeaders() string   { return d.headers }
 func (d *fakeTraceDriver) TracesContaining(time.Time, ...string) (int, error) {
 	d.calls++
 	if d.err != nil {
@@ -374,6 +367,26 @@ func TestGivenUntrustedVaultOverridePR(t *testing.T) {
 	require.ErrorContains(t, givenUntrustedVaultOverridePR(ctx, vaultWorld(srv, &fakeVaultSCM{}), "JIRA_TOKEN"), "reading config")
 }
 
+func TestRetryNeedsTraceCollector(t *testing.T) {
+	t.Chdir(t.TempDir())
+	require.NoError(t, os.WriteFile("plain.feature", []byte("Feature: plain\n  Scenario: run\n    Then it passes\n"), 0o600))
+	require.NoError(t, os.WriteFile("broken.feature", []byte("bad input"), 0o600))
+	require.NoError(t, os.WriteFile("mixed.feature", []byte(`Feature: mixed
+  Scenario: ordinary
+    Then it passes
+  Scenario Outline: requires collector
+    Then the trace collector received a trace from the harness "<agent>" run
+    Examples:
+      | agent |
+      | demo  |
+`), 0o600))
+	assert.False(t, RetryNeedsTraceCollector([]string{"plain.feature:2", "plain.feature:2"}))
+	assert.True(t, RetryNeedsTraceCollector(nil))
+	for _, path := range []string{"features", "missing.feature", "broken.feature", "mixed.feature:2"} {
+		assert.True(t, RetryNeedsTraceCollector([]string{"plain.feature:2", path}), path)
+	}
+}
+
 func TestGivenVaultTraceCollectorHeaders(t *testing.T) {
 	ctx := context.Background()
 	srv := &fakeVaultServer{}
@@ -381,31 +394,22 @@ func TestGivenVaultTraceCollectorHeaders(t *testing.T) {
 	require.ErrorIs(t, givenVaultTraceCollectorHeaders(ctx, w), godog.ErrSkip, "no inspector")
 	w.Driver = &fakeTraceDriver{}
 	require.ErrorIs(t, givenVaultTraceCollectorHeaders(ctx, w), godog.ErrSkip, "collector not running")
+	dns := behaviourfail.Mark(errors.New("last lookup: no such host"), "setup: cloudflare quick tunnel hostname did not resolve")
+	w.Driver = &fakeTraceDriver{startErr: dns}
+	err := givenVaultTraceCollectorHeaders(ctx, w)
+	require.ErrorIs(t, err, dns)
+	require.True(t, behaviourfail.Is(err))
+	require.NotErrorIs(t, err, godog.ErrSkip)
+	require.Empty(t, w.VaultSecrets)
+
+	configErr := errors.New("invalid collector configuration")
+	w.Driver = &fakeTraceDriver{startErr: configErr}
+	err = givenVaultTraceCollectorHeaders(ctx, w)
+	require.ErrorIs(t, err, configErr)
+	require.False(t, behaviourfail.Is(err))
 	w.Driver = &fakeTraceDriver{running: true, headers: "Authorization=Bearer%20tok-123456789012345678"}
 	require.NoError(t, givenVaultTraceCollectorHeaders(ctx, w))
 	assert.Equal(t, "Authorization=Bearer%20tok-123456789012345678", w.VaultSecrets[vaultTracesHeadersName].Value)
-
-	tunnel := func(await func(context.Context) error) *world.World {
-		w := vaultWorld(srv, &fakeVaultSCM{})
-		w.Driver = &fakeTunnelTraceDriver{
-			fakeTraceDriver: fakeTraceDriver{running: true, headers: "Authorization=Bearer%20tok-123456789012345678"},
-			await:           await,
-		}
-		return w
-	}
-	w = tunnel(func(context.Context) error { return nil })
-	require.NoError(t, givenVaultTraceCollectorHeaders(ctx, w), "the tunnel resolves")
-	assert.Contains(t, w.VaultSecrets, vaultTracesHeadersName)
-
-	w = tunnel(func(context.Context) error { return errors.New("no such host") })
-	require.ErrorIs(t, givenVaultTraceCollectorHeaders(ctx, w), godog.ErrSkip, "the tunnel never resolves")
-	assert.NotContains(t, w.VaultSecrets, vaultTracesHeadersName)
-
-	cctx, cancel := context.WithCancel(ctx)
-	w = tunnel(func(ctx context.Context) error { cancel(); return ctx.Err() })
-	err := givenVaultTraceCollectorHeaders(cctx, w)
-	require.ErrorIs(t, err, context.Canceled, "a cancelled scenario is not a skip")
-	require.NotErrorIs(t, err, godog.ErrSkip)
 }
 
 func TestThenTraceCollectorReceived(t *testing.T) {

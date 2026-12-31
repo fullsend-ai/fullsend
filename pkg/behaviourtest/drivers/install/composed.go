@@ -234,6 +234,8 @@ type composedDriver struct {
 	// allocated repo is pointed at it, and Finalize stops it and
 	// saves its trace files. Set by traceStart.attach.
 	traces traceSink
+	// Only scenarios that require traces consume the startup failure.
+	traceStartErr error
 
 	// pendingTraces is a collector that failed to start and whose own
 	// cleanup also failed. It is never used to configure repos; Finalize
