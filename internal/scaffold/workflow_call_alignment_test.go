@@ -116,6 +116,85 @@ func TestStartupFailureReportingGuards(t *testing.T) {
 	}
 }
 
+// TestFinalizeStatusJobReconcilesLostAgentJobs pins the out-of-job finalizer.
+func TestFinalizeStatusJobReconcilesLostAgentJobs(t *testing.T) {
+	content, err := os.ReadFile(filepath.Join("..", "..", ".github", "workflows", "reusable-dispatch.yml"))
+	require.NoError(t, err)
+
+	var wf struct {
+		Jobs map[string]struct {
+			If          string               `yaml:"if"`
+			Needs       finalizeStatusNeeds  `yaml:"needs"`
+			Permissions map[string]string    `yaml:"permissions"`
+			Steps       []finalizeStatusStep `yaml:"steps"`
+		} `yaml:"jobs"`
+	}
+	require.NoError(t, yaml.Unmarshal(content, &wf))
+
+	job, ok := wf.Jobs["finalize-status"]
+	require.True(t, ok, "reusable-dispatch.yml must contain a finalize-status job")
+	require.Equal(t, []string{"route", "triage", "code", "review", "fix", "retro", "prioritize"}, []string(job.Needs),
+		"the finalizer must run after the route job and every built-in agent job")
+	assert.Contains(t, job.If, "always()",
+		"the finalizer must run even when an agent job is cancelled or failed")
+	assert.Contains(t, job.If, "needs.route.outputs.stage != ''",
+		"the finalizer must only run when a built-in agent stage was routed")
+	require.Equal(t, "write", job.Permissions["id-token"],
+		"the finalizer must mint a status token")
+	require.Equal(t, "write", job.Permissions["issues"],
+		"the finalizer must update status comments")
+	require.Equal(t, "read", job.Permissions["pull-requests"],
+		"the finalizer must inspect pull request context")
+
+	steps := make(map[string]finalizeStatusStep, len(job.Steps))
+	for _, step := range job.Steps {
+		require.NotEmpty(t, step.Name, "every finalize-status step must have a name")
+		steps[step.Name] = step
+	}
+	for _, name := range []string{
+		"Checkout caller repository",
+		"Checkout upstream install action",
+		"Install fullsend CLI",
+		"Reconcile orphaned status comments",
+	} {
+		require.Contains(t, steps, name, "finalize-status must contain step %q", name)
+	}
+
+	reconcile := steps["Reconcile orphaned status comments"]
+	require.NotEmpty(t, reconcile.Run, "the finalizer must run a reconciliation script")
+	assert.Contains(t, reconcile.Run, "fullsend reconcile-status",
+		"the finalizer must call the status reconciliation command")
+	assert.Contains(t, reconcile.Run, `[[ "${JOB_STATUS}" != "failure" && "${JOB_STATUS}" != "cancelled" ]]`,
+		"the finalizer must only reconcile failed or cancelled agent jobs")
+	assert.Contains(t, reconcile.Run, `if [[ "${JOB_STATUS}" == "cancelled" ]]; then`,
+		"the finalizer must preserve cancellation-specific guidance")
+	assert.Contains(t, reconcile.Run, "fullsend reconcile-status --help",
+		"the finalizer must preserve the review-run compatibility probe")
+	assert.Contains(t, reconcile.Run, "--review-run",
+		"the finalizer must preserve built-in review cancellation guidance")
+}
+
+type finalizeStatusStep struct {
+	Name string `yaml:"name"`
+	If   string `yaml:"if"`
+	Run  string `yaml:"run"`
+}
+
+type finalizeStatusNeeds []string
+
+func (n *finalizeStatusNeeds) UnmarshalYAML(value *yaml.Node) error {
+	if value.Kind == yaml.ScalarNode {
+		*n = finalizeStatusNeeds{value.Value}
+		return nil
+	}
+	var out []string
+	if err := value.Decode(&out); err != nil {
+		return err
+	}
+	*n = out
+	return nil
+}
+
 type workflowInput struct {
 	Required bool   `yaml:"required"`
 	Type     string `yaml:"type"`
@@ -219,7 +298,7 @@ var dispatchStageConcurrencyExpectations = map[string]stageConcurrencyExpectatio
 // dispatchNonAgentJobs lists reusable-dispatch.yml jobs that intentionally
 // carry no concurrency expectation. Every other job in the workflow must have
 // an entry in dispatchStageConcurrencyExpectations.
-var dispatchNonAgentJobs = []string{"route", "harness-dispatch"}
+var dispatchNonAgentJobs = []string{"route", "finalize-status", "harness-dispatch"}
 
 // stepDeclRe matches a YAML step declaration line: "      - name: <marker>".
 var stepDeclRe = regexp.MustCompile(`(?m)^      - name: (.+)$`)
