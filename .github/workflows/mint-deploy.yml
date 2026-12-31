@@ -10,18 +10,24 @@ on:
   workflow_dispatch:
     inputs:
       domain:
-        description: Deployment hostname; production is automatic after the initial manual cutover.
+        description: >-
+          Deployment hostname. Do not overlap pre-prod and production deploys;
+          both hosts share a WAF zone. Production promotion is automatic after
+          the initial manual cutover.
         required: true
         type: string
         default: pre-prod-mint.fullsend.sh
       waf:
         description: >-
-          Reconcile mint-owned WAF rules on this durable hostname. true adds or
-          updates them; false (default) removes them. The CLI preserves WAF state
-          when called without either flag.
+          Choose preserve (default), reconcile, or remove for this hostname's
+          mint-owned WAF rules. Only reconcile and remove change the zone.
         required: true
-        type: boolean
-        default: false
+        type: choice
+        options:
+          - preserve
+          - reconcile
+          - remove
+        default: preserve
 
 permissions: {}
 
@@ -223,6 +229,36 @@ jobs:
           fi
           echo "Using the lockfile-pinned Wrangler version"
 
+      - name: Install pinned Cloudflare cf CLI for WAF changes
+        if: steps.resolve_domain.outputs.deploy == 'true' && github.event_name == 'workflow_dispatch' && inputs.waf != 'preserve'
+        run: |
+          set -euo pipefail
+          expected_version=1.4.0
+          install_dir="${RUNNER_TEMP}/cf-cli"
+          mkdir -p "$install_dir"
+          npm install --prefix "$install_dir" --no-save --no-audit --no-fund --ignore-scripts "cf@${expected_version}"
+
+          installed_version=$(node -p "require(process.env.CF_CLI_INSTALL_DIR + '/node_modules/cf/package.json').version" \
+            2>/dev/null) || {
+            echo "::error::Could not read the installed cf CLI package version"
+            exit 1
+          }
+          if [[ "$installed_version" != "$expected_version" ]]; then
+            echo "::error::Expected cf CLI ${expected_version}, got ${installed_version:-unknown}"
+            exit 1
+          fi
+
+          cf_bin_dir="${install_dir}/node_modules/.bin"
+          cli_version=$("${cf_bin_dir}/cf" --version)
+          if [[ "$cli_version" != "$expected_version" ]]; then
+            echo "::error::Expected cf CLI ${expected_version}, got ${cli_version:-unknown}"
+            exit 1
+          fi
+          echo "$cf_bin_dir" >> "$GITHUB_PATH"
+          echo "Using pinned Cloudflare cf CLI ${expected_version}"
+        env:
+          CF_CLI_INSTALL_DIR: ${{ runner.temp }}/cf-cli
+
       - name: Deploy public mint Worker with production App keys
         if: steps.resolve_domain.outputs.deploy == 'true'
         env:
@@ -231,7 +267,7 @@ jobs:
           WORKER_NAME: ${{ steps.resolve_domain.outputs.worker_name }}
           CUSTOM_DOMAIN: ${{ steps.resolve_domain.outputs.domain }}
           EVENT_NAME: ${{ github.event_name }}
-          WAF_ENABLED: ${{ inputs.waf }}
+          WAF_ACTION: ${{ inputs.waf }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           FULLSEND_FULLSEND_APP_PRIVATE_KEY: ${{ secrets.FULLSEND_FULLSEND_APP_PRIVATE_KEY }}
@@ -320,13 +356,14 @@ jobs:
             --allowed-workflow-files '*'
           )
           # Manual deployments accept only the durable named hosts validated
-          # above. Automatic promotion intentionally leaves WAF state unchanged.
+          # above. Automatic promotion and preserve mode leave WAF state alone.
           if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
-            case "$WAF_ENABLED" in
-              true) mint_deploy_args+=(--waf) ;;
-              false) mint_deploy_args+=(--no-waf) ;;
+            case "$WAF_ACTION" in
+              preserve) ;;
+              reconcile) mint_deploy_args+=(--waf) ;;
+              remove) mint_deploy_args+=(--no-waf) ;;
               *)
-                echo "::error::Manual deployment received an invalid WAF setting"
+                echo "::error::Manual deployment received an invalid WAF action"
                 exit 1
                 ;;
             esac
