@@ -115,6 +115,16 @@ type fakeTraceDriver struct {
 
 func (d *fakeTraceDriver) TraceCollectorRunning() bool   { return d.running }
 func (d *fakeTraceDriver) TraceCollectorHeaders() string { return d.headers }
+
+// fakeTunnelTraceDriver is a fakeTraceDriver whose collector is behind a
+// tunnel.
+type fakeTunnelTraceDriver struct {
+	fakeTraceDriver
+	await func(context.Context) error
+}
+
+func (d *fakeTunnelTraceDriver) AwaitTraceTunnel(ctx context.Context) error { return d.await(ctx) }
+
 func (d *fakeTraceDriver) TracesContaining(time.Time, ...string) (int, error) {
 	d.calls++
 	if d.err != nil {
@@ -374,6 +384,28 @@ func TestGivenVaultTraceCollectorHeaders(t *testing.T) {
 	w.Driver = &fakeTraceDriver{running: true, headers: "Authorization=Bearer%20tok-123456789012345678"}
 	require.NoError(t, givenVaultTraceCollectorHeaders(ctx, w))
 	assert.Equal(t, "Authorization=Bearer%20tok-123456789012345678", w.VaultSecrets[vaultTracesHeadersName].Value)
+
+	tunnel := func(await func(context.Context) error) *world.World {
+		w := vaultWorld(srv, &fakeVaultSCM{})
+		w.Driver = &fakeTunnelTraceDriver{
+			fakeTraceDriver: fakeTraceDriver{running: true, headers: "Authorization=Bearer%20tok-123456789012345678"},
+			await:           await,
+		}
+		return w
+	}
+	w = tunnel(func(context.Context) error { return nil })
+	require.NoError(t, givenVaultTraceCollectorHeaders(ctx, w), "the tunnel resolves")
+	assert.Contains(t, w.VaultSecrets, vaultTracesHeadersName)
+
+	w = tunnel(func(context.Context) error { return errors.New("no such host") })
+	require.ErrorIs(t, givenVaultTraceCollectorHeaders(ctx, w), godog.ErrSkip, "the tunnel never resolves")
+	assert.NotContains(t, w.VaultSecrets, vaultTracesHeadersName)
+
+	cctx, cancel := context.WithCancel(ctx)
+	w = tunnel(func(ctx context.Context) error { cancel(); return ctx.Err() })
+	err := givenVaultTraceCollectorHeaders(cctx, w)
+	require.ErrorIs(t, err, context.Canceled, "a cancelled scenario is not a skip")
+	require.NotErrorIs(t, err, godog.ErrSkip)
 }
 
 func TestThenTraceCollectorReceived(t *testing.T) {

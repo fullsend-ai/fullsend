@@ -11,7 +11,6 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -774,7 +773,16 @@ func (r *flakyResolver) calls() []string {
 	return append([]string(nil), r.hosts...)
 }
 
-func TestTraceCollector_StartWaitsForTunnelHostToResolve(t *testing.T) {
+// quickTunnelHostUnresolved reports whether err is a tunnel hostname
+// that did not resolve in time.
+func quickTunnelHostUnresolved(err error) bool {
+	var infra *behaviourfail.InfraError
+	return errors.As(err, &infra) && infra.Reason == quickTunnelUnresolvedReason
+}
+
+// Start must not hold up the suite until the tunnel's hostname resolves:
+// only AwaitTraceTunnel waits for that.
+func TestTraceCollector_OnlyAwaitTraceTunnelWaitsForTunnelHost(t *testing.T) {
 	f := newFakeCollectorEnv(t)
 	tc := newTestTraceCollector(t, f, forge.NewFakeClient(), t.TempDir())
 	r := &flakyResolver{failures: 3}
@@ -782,67 +790,29 @@ func TestTraceCollector_StartWaitsForTunnelHostToResolve(t *testing.T) {
 
 	require.NoError(t, tc.Start(context.Background()))
 	assert.Equal(t, "https://abc-def.trycloudflare.com/v1/traces", tc.endpoint)
-	assert.Equal(t, []string{"abc-def.trycloudflare.com", "abc-def.trycloudflare.com",
-		"abc-def.trycloudflare.com", "abc-def.trycloudflare.com"}, r.calls(),
-		"the endpoint is set only once the tunnel host resolves")
+	assert.Empty(t, r.calls(), "Start does not look up the tunnel host")
+
+	d := &composedDriver{traces: tc}
+	assert.True(t, d.TraceCollectorRunning())
+	require.NoError(t, d.AwaitTraceTunnel(context.Background()))
+	host := "abc-def.trycloudflare.com"
+	assert.Equal(t, []string{host, host, host, host}, r.calls(), "it waits until the tunnel host resolves")
 	require.NoError(t, tc.Stop(context.Background()))
 }
 
-func TestTraceCollector_StartFailsWhenTunnelHostNeverResolves(t *testing.T) {
+func TestTraceCollector_AwaitTraceTunnelFailsWhenHostNeverResolves(t *testing.T) {
 	f := newFakeCollectorEnv(t)
 	tc := newTestTraceCollector(t, f, forge.NewFakeClient(), t.TempDir())
-	r := &flakyResolver{failures: 1 << 30}
-	tc.lookupHost = r.lookup
-	tc.readyTimeout = 100 * time.Millisecond
+	tc.lookupHost = (&flakyResolver{failures: 1 << 30}).lookup
 
-	err := tc.Start(context.Background())
+	require.NoError(t, tc.Start(context.Background()), "an unresolved tunnel host does not fail the start")
+	tc.readyTimeout = 100 * time.Millisecond
+	err := (&composedDriver{traces: tc}).AwaitTraceTunnel(context.Background())
 	require.Error(t, err)
-	assert.Empty(t, tc.endpoint, "no repository is pointed at an unresolved tunnel")
-	var infra *behaviourfail.InfraError
-	require.ErrorAs(t, err, &infra, "an unresolved tunnel host is an infrastructure failure")
-	assert.Equal(t, quickTunnelUnresolvedReason, infra.Reason)
+	assert.True(t, quickTunnelHostUnresolved(err), "an unresolved tunnel host is an infrastructure failure")
 	assert.Contains(t, err.Error(), `cloudflared quick tunnel host "abc-def.trycloudflare.com" to resolve`)
 	assert.Contains(t, err.Error(), "last lookup:")
 	assert.Contains(t, err.Error(), "no such host")
-	assert.NotEmpty(t, r.calls())
-
-	tunnelRuns, tunnelRemovals := 0, 0
-	for _, c := range f.commands() {
-		if len(c) >= 2 && c[1] == "run" && slices.Contains(c, cloudflaredImage) {
-			tunnelRuns++
-		}
-		if len(c) == 4 && c[1] == "rm" && c[3] == tc.tunnelName {
-			tunnelRemovals++
-		}
-	}
-	assert.Equal(t, quickTunnelHostAttempts, tunnelRuns, "the tunnel is replaced once before giving up")
-	assert.Equal(t, quickTunnelHostAttempts, tunnelRemovals, "one removal between the attempts and one in Start's cleanup")
-}
-
-func TestTraceCollector_StartReplacesTunnelWhoseHostDoesNotResolve(t *testing.T) {
-	f := newFakeCollectorEnv(t)
-	tc := newTestTraceCollector(t, f, forge.NewFakeClient(), t.TempDir())
-	tunnelRuns := func() int {
-		n := 0
-		for _, c := range f.commands() {
-			if len(c) >= 2 && c[1] == "run" && slices.Contains(c, cloudflaredImage) {
-				n++
-			}
-		}
-		return n
-	}
-	// Only the second tunnel's hostname resolves.
-	tc.lookupHost = func(_ context.Context, host string) ([]string, error) {
-		if tunnelRuns() < 2 {
-			return nil, &net.DNSError{Err: "no such host", Name: host, IsNotFound: true}
-		}
-		return []string{"192.0.2.1"}, nil
-	}
-	tc.readyTimeout = 100 * time.Millisecond
-
-	require.NoError(t, tc.Start(context.Background()))
-	assert.Equal(t, "https://abc-def.trycloudflare.com/v1/traces", tc.endpoint)
-	assert.Equal(t, 2, tunnelRuns())
 	require.NoError(t, tc.Stop(context.Background()))
 }
 

@@ -1,6 +1,7 @@
 package install
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
@@ -16,6 +17,7 @@ func TestComposedDriver_TraceInspector(t *testing.T) {
 	assert.Empty(t, none.TraceCollectorHeaders())
 	_, err := none.TracesContaining(time.Time{}, "x")
 	require.ErrorContains(t, err, "no trace collector")
+	require.ErrorContains(t, none.AwaitTraceTunnel(context.Background()), "no trace collector")
 
 	work := t.TempDir()
 	traces := filepath.Join(work, "traces")

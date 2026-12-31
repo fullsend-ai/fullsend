@@ -366,7 +366,8 @@ func traceInspector(w *world.World) install.TraceInspector {
 
 // givenVaultTraceCollectorHeaders stores the trace collector's bearer
 // headers on the server as OTEL_EXPORTER_OTLP_TRACES_HEADERS. The
-// scenario is skipped when no collector runs.
+// scenario is skipped when no collector runs, or when the hostname of its
+// tunnel still does not resolve, since no trace could arrive then.
 func givenVaultTraceCollectorHeaders(ctx context.Context, w *world.World) error {
 	if err := requireVault(w); err != nil {
 		return err
@@ -375,6 +376,15 @@ func givenVaultTraceCollectorHeaders(ctx context.Context, w *world.World) error 
 	if ti == nil {
 		worldLogf(w, "[vault] skipping %q: no trace collector is running (BEHAVIOUR_TRACE_COLLECTOR)", w.ScenarioName)
 		return godog.ErrSkip
+	}
+	if tw, ok := ti.(install.TraceTunnelWaiter); ok {
+		if err := tw.AwaitTraceTunnel(ctx); err != nil {
+			if ctx.Err() != nil {
+				return fmt.Errorf("waiting for the trace collector's tunnel: %w", err)
+			}
+			worldLogf(w, "[vault] skipping %q: the trace collector cannot be reached: %v", w.ScenarioName, err)
+			return godog.ErrSkip
+		}
 	}
 	headers := ti.TraceCollectorHeaders()
 	p, err := putVaultSecret(ctx, w, "trusted", vaultTracesHeadersName, headers)

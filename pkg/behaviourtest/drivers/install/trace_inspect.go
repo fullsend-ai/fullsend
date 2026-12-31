@@ -2,6 +2,7 @@ package install
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -28,7 +29,20 @@ type TraceInspector interface {
 	TracesContaining(since time.Time, needles ...string) (int, error)
 }
 
-var _ TraceInspector = (*composedDriver)(nil)
+// TraceTunnelWaiter is an optional extension of TraceInspector for a
+// collector behind a tunnel whose public hostname can start to resolve
+// only after the suite has started.
+type TraceTunnelWaiter interface {
+	// AwaitTraceTunnel waits until the tested workflows can resolve the
+	// collector's hostname, and returns an error naming the hostname
+	// when it does not resolve in time.
+	AwaitTraceTunnel(ctx context.Context) error
+}
+
+var (
+	_ TraceInspector    = (*composedDriver)(nil)
+	_ TraceTunnelWaiter = (*composedDriver)(nil)
+)
 
 func (d *composedDriver) collector() *traceCollector {
 	tc, _ := d.traces.(*traceCollector)
@@ -47,6 +61,15 @@ func (d *composedDriver) TraceCollectorHeaders() string {
 		return ""
 	}
 	return d.collector().collectorHeaders()
+}
+
+// AwaitTraceTunnel implements TraceTunnelWaiter.
+func (d *composedDriver) AwaitTraceTunnel(ctx context.Context) error {
+	tc := d.collector()
+	if tc == nil {
+		return errors.New("no trace collector is running")
+	}
+	return tc.awaitHostResolves(ctx, tc.tunnelHost)
 }
 
 // TracesContaining implements TraceInspector.
