@@ -69,31 +69,43 @@ visible.
 | `candidate:` | Poller | The repository polls the project and can be chosen; removed once it has nothing left to do |
 | `lead:` | Poller | The repository is running the current step; a lock |
 | `retry:` | Poller | Shows how many turns failed; for display only |
-| `fs:<agent>:needs-human` | fullsend | The step stopped and waits for a person |
+| `fs:<agent>:needs-human` | fullsend or a person | The step stopped and waits for a person |
 | `target:` | `fullsend repo-finder apply`, from the `repo-finder` post-script | The repository chosen for the code; can be several |
 | `force-target:` | A person | The repository a person chose; overrides every `target:` |
 
-1. **Labels have fixed writers.** Only deterministic host code writes the first
-   five, and an agent's output can never add or remove any of the six. The
-   poller counts them only when Jira's changelog shows that the shared fullsend
-   account added them, and counts failed turns from the changelog, not from
-   `retry:`. `force-target:` counts only when a person added it.
-   With the setting on, `fullsend issues add-label` and `remove-label`
-   refuse the five prefixed labels.
+1. **Labels have fixed writers.** Only deterministic host code writes
+   `candidate:`, `lead:`, `retry:` and `target:`, and an agent's output can
+   never add or remove any of the six. The poller counts those four only when
+   Jira's changelog shows that the shared fullsend account added them, and
+   counts failed turns from the changelog, not from `retry:`. `force-target:`
+   counts only when a person added it. A person may also add
+   `fs:<agent>:needs-human` to stop a step, because stopping is the safe
+   direction. With the setting on, `fullsend issues add-label` and
+   `remove-label` refuse the five prefixed labels, and the agents' label guard
+   drops them from agent output; with it off, both treat them as ordinary
+   labels.
 2. **One lead per step.** Triage and `repo-finder`, a new built-in agent, run
    only in the lead repository. The earliest valid `lead:` label added while
    no other lead is live wins, and the lead dispatches its run on a later
    cycle. A run starts only if the rest of the lease covers its budget plus a
-   setup margin. Before the post-script writes, the run's host code confirms
-   that it still leads, and writes nothing if it does not. Once the
-   post-script succeeds, the run removes its own `lead:` label, which ends the
-   step; a lead turn whose lease runs out without that removal has failed.
-   While another repository leads, a repository dispatches nothing for that
-   issue.
+   setup margin. A lead turn is identified by its step, its request's
+   changelog entry and the time its `lead:` label was added. The poller sends
+   that identity with the dispatch; a run whose dispatch does not carry it
+   takes the turn that was live when it was dispatched, such as when its
+   GitLab pipeline was created. The run's host code checks that the
+   same turn is still live before it reads candidates, before the post-script
+   writes, and before it releases; a late run of an older turn writes nothing
+   and leaves a newer turn alone. Once the post-script succeeds, the run
+   removes its own `lead:` label, which ends the step; a lead turn whose lease
+   runs out without that removal has failed. While another repository leads,
+   a repository dispatches nothing for that issue.
    One step is open on an issue at a time, because a `lead:` label does not
-   name its step. A waiting step starts when the open one ends, at a time
-   every candidate reads the same way from the changelog, with its own
-   registration window.
+   name its step. Every poller derives the open step from the changelog
+   alone: requests are served in the order they were added, ties broken by
+   changelog entry, and a step starts at its request or when the previous
+   step ended, whichever is later, with its own registration window. So a
+   poller that catches up late, or joins after a release, reads each `lead:`
+   label and each release as the same step as every other poller.
    Unfinished steps do not depend on Jira changes or on the backfill window.
    Each cycle, every poller also searches for issues that carry its own
    `candidate:` label, with no `updated` restriction, so it finds every open
@@ -114,13 +126,19 @@ visible.
    new request registers candidates again.
 3. **Lead failures are bounded.** The next elected lead retries a temporary
    failure. A fatal failure, or five failed turns, stops the step with
-   `needs-human` and a comment. A new request starts fresh. If no eligible
+   `needs-human` and a comment. A failure is fatal when retrying cannot fix
+   it: the harness or configuration cannot be resolved, Jira or the forge
+   refuses the run's credentials, or `repo-finder`'s output still fails host
+   validation after the harness's validation iterations. The run's host code
+   stops the step itself, under its confirmed lease. A new request starts fresh. If no eligible
    repository has taken the lead one lease after registration closes, or after
    the last lease expired, any candidate's poller stops the step the same way,
    with a comment that no eligible lead is available; every poller also logs
-   a warning. The comment is posted only while the label is absent, with the
-   same best effort as the lock. A `needs-human` label left from an earlier
-   stop is removed and added again, so the changelog records the new stop.
+   a warning. The stop comment is posted before the label and carries the
+   step's identity in a comment property, so a failed label write does not
+   lose the explanation and a retried stop does not repeat it. A
+   `needs-human` label left from an earlier stop is removed and added again,
+   so the changelog records the new stop.
 4. **Code needs a target.** The code agent runs only in target repositories:
    those in `force-target:`, else the repository in the ADR 0176 field, else
    those in `target:`. The poller reads the ADR 0176 field only when the
@@ -148,9 +166,21 @@ visible.
    [ADR 0172](0172-let-bot-added-labels-start-agents-on-jira.md) needs no
    exception. On an issue without a target, the code request opens the
    `repo-finder` step, and the lead dispatches `repo-finder` from that
-   request, leaving its label on the issue. That step ends when targets are
-   set, when the ADR 0176 field is invalid, or when the request is no longer
-   held.
+   request, leaving its label on the issue. Target selection is complete only
+   when that step is done: its lead released the lease after
+   `fullsend repo-finder apply` made the `target:` labels exactly its choice,
+   removing any others. While a `repo-finder` step is open, no poller decides
+   from `target:` labels whether it is a target, and every candidate keeps
+   the request, so a poll between two label writes, or a lead that crashes
+   halfway, loses no target. The step also ends when the ADR 0176 field is
+   invalid, or when the request is no longer held. `force-target:` and the
+   ADR 0176 field take effect at once. Targets stay on the issue across
+   requests until a person removes them, so a later code request reuses them.
+   Registration is separate from delivery: with `shared_jira`, a poll query
+   must find issues without requiring the request label, because a target
+   that starts at once removes it before a slower poller has registered. A
+   code request set when the issue is created has no label addition to hold,
+   so it cannot wait for a target; a person adds the label again.
 6. **Targets come from candidates.** `repo-finder` compares the issue with the
    current code of every live candidate and sets targets only when the code
    supports them; otherwise it asks a person. Repository content is untrusted
@@ -161,8 +191,10 @@ visible.
    host checks when it writes `target:`. Before writing, the host also checks
    the targets against the live issue and the candidates' visibility.
    `repo-finder` names a candidate it cannot read and never makes it a target.
-7. **Private repositories stay private.** A visibility that the forge does
-   not report counts as private. Any candidate may lead triage, which needs
+7. **Private repositories stay private.** A repository counts as public only
+   when that is verified: by the forge client of its own instance, or by an
+   anonymous read on its host, which succeeds only for a public repository.
+   Any other visibility counts as private. Any candidate may lead triage, which needs
    only the issue. If any candidate is private, only private
    repositories may lead `repo-finder`, because it reads every candidate's
    code. Otherwise a public repository may lead it, because no private name is
@@ -172,7 +204,9 @@ visible.
    for a repository not known to be private, removes the names of
    repositories not known to be public from comments and other agent
    context. `repo-finder` names only public repositories in its issue
-   comment. Dispatch inputs of a public repository never name a private one,
+   comment. The privacy rules a snapshot was taken under hold for its
+   comment, even if a private candidate leaves the step before the targets
+   are written; later checks can only make them stricter. Dispatch inputs of a public repository never name a private one,
    and its runs never read a private one's code. The triage agent still reads
    the issue live from Jira, with all its labels, so a public lead's triage
    run can see `candidate:` labels that name private repositories.
@@ -186,6 +220,12 @@ That does not fit the `fs:` naming limits of
 [ADR 0103](0103-default-agent-label-naming-convention.md), so they stay outside
 that namespace. Because item 8 keeps them from starting any agent, they do not
 count toward ADR 0172's limit on bot-added labels.
+
+Every repository that shares a project uses the same Jira account, the same
+request labels and the same `repository_url_field`, and polls at least every
+10 minutes. Registration lasts 15 minutes, and a lead must dispatch
+`repo-finder` within 25 minutes of taking the lead, because the 75-minute lease
+covers its 40-minute budget plus a 10-minute setup margin.
 
 ### Reading candidates
 
@@ -248,17 +288,24 @@ the Jira integration guide describes:
 
 1. **Upgrade first, enable second.** Move every repository on the project to a
    supporting version, which also pins an agents version with `repo-finder`
-   and the label refusal. An older version rejects the unknown setting, so its
-   poll fails visibly with a config error instead of triaging every issue.
+   and the label refusal: fullsend reads its agents at the agents tag of its
+   own version, so that tag must carry both. An older version rejects the
+   unknown setting, so its poll fails visibly with a config error instead of
+   triaging every issue.
 2. **Check the prerequisites** in each repository: the same Jira account and
-   credentials everywhere, the same request labels, a backfill window of at
-   least 24 hours, and `FULLSEND_FOREIGN_TRIAGE_REPOS` grants between private
-   GitHub candidates. The default window is 24
+   credentials everywhere, the same request labels and
+   `repository_url_field`, polling at least every 10 minutes, a backfill
+   window of at least 24 hours, and `FULLSEND_FOREIGN_TRIAGE_REPOS` grants
+   between private GitHub candidates. The default window is 24
    hours, so only repositories that lowered it are affected; validation
    rejects less and points to the guide.
 3. **Enable on all repositories in one change window, keeping today's
-   per-component queries.** A repository registers as a candidate only for
-   issues its query sees, so routing stays as it is today. One thing changes:
+   per-component queries without their request-label clause.** Item 5 needs
+   queries that find an issue after its request label is gone, so a query
+   such as `component = "Frontend" AND labels in (...)` becomes
+   `component = "Frontend"`; the poller warns about a shared query that
+   mentions labels. A repository registers as a candidate only for issues its
+   query sees, so routing stays as it is today. One thing changes:
    code now needs a target, so `repo-finder` or a person's `force-target:` runs
    before code starts.
 4. **Widen the queries one repository at a time** to the shared default. Each
@@ -277,10 +324,13 @@ Issues in flight at the switch:
   and comments; nothing is cleaned up retroactively.
 
 To roll back, turn the setting off in every repository of the project
-together. Requests a repository still holds in its issue property are dropped,
-not replayed, so the guide says to wait until no repository has open work, or
-to add the request labels again afterwards. The coordination labels then
-become ordinary labels, which custom triggers can match.
+together; `repository_url_field` may stay set, and is then ignored with a
+warning. A poller with the setting off still reads each repository's held
+requests with the issue, and clears them instead of serving them, so once a
+cycle with the setting off has read an issue, turning the setting on again
+replays none of its earlier requests. The guide therefore says to wait until no repository has open work, or to add
+the request labels again afterwards. The coordination labels then become
+ordinary labels, which custom triggers can match.
 
 ## Consequences
 
@@ -306,10 +356,11 @@ become ordinary labels, which custom triggers can match.
   rather than falling back to a public repository, and the person can set
   `force-target:` instead.
 - Repositories that poll less often than every 10 minutes, such as on GitLab.com
-  Free, can miss the initial 15-minute registration wait and are supported only
-  with a longer wait.
+  Free, can miss the 15-minute registration wait or the 25 minutes a lead has
+  to dispatch `repo-finder`, so they are not supported.
 - All repositories on a project must run a supporting version, share one Jira
-  account and use the same request labels, and sharing a project means
+  account, and use the same request labels and repository field, and sharing
+  a project means
   trusting its editors: they can
   redirect work with `force-target:`, although starting an agent still needs
   the existing authorization.
