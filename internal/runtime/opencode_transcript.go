@@ -49,7 +49,7 @@ func (r OpenCodeRuntime) ExtractTranscripts(sandboxName, agentLabel, outputDir, 
 	localName := fmt.Sprintf("%s-%s", agentLabel, openCodeOutputFile)
 	f, createErr := root.Create(localName)
 	if createErr != nil {
-		rep.skip("Skipping (path rejected): %s: %v", QuoteForLog(localName), logSafeError{createErr})
+		rep.skip("Skipping (path rejected): %s: %v", pathForLog(localName), logSafeError{createErr})
 		return nil
 	}
 	f.Close()
@@ -63,7 +63,7 @@ func (r OpenCodeRuntime) ExtractTranscripts(sandboxName, agentLabel, outputDir, 
 		rep.skip("Failed to copy transcript: %v", logSafeError{dlErr})
 		return nil
 	}
-	rep.saved("Saved transcript: %s", QuoteForLog(localName))
+	rep.saved("Saved transcript: %s", pathForLog(localName))
 	return nil
 }
 

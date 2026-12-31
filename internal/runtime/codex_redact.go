@@ -352,34 +352,6 @@ func downloadRedactedDebugLogWith(download downloadFunc, sandboxName, remotePath
 	})
 }
 
-// downloadRedactedTranscript downloads a JSONL transcript to localPath and
-// redacts it (codexRedactFile) before it gets there, as downloadRedactedDebugLog
-// does for debug logs. Transcripts carry raw tool output and are uploaded as
-// run artifacts whether or not the post-agent output scan runs. A transcript
-// that cannot be redacted is not kept.
-func downloadRedactedTranscript(sandboxName, remotePath, localPath string) error {
-	return downloadRedactedTranscriptWith(sandbox.DownloadFile, sandboxName, remotePath, localPath)
-}
-
-// downloadRedactedTranscriptWith is downloadRedactedTranscript with the
-// download step passed in, so a test can stand in for the sandbox. The
-// returned error is plain: it names files the agent chose, so a caller that
-// prints it wraps it in logSafeError, once.
-func downloadRedactedTranscriptWith(download downloadFunc, sandboxName, remotePath, localPath string) error {
-	return downloadSingleRegularFile(download, sandboxName, remotePath, localPath, func(path string) error {
-		if err := codexRedactFile(path); err != nil {
-			return fmt.Errorf("redacting %s: %w", filepath.Base(remotePath), err)
-		}
-		return nil
-	})
-}
-
-// downloadPathForLog renders a remote path, or its base name, that came from
-// the sandbox for a download error message: sanitizeOutput strips control
-// characters and the workflow-command "::" form, QuoteForLog breaks up the
-// legacy "##[" form the runner matches anywhere in a line.
-func downloadPathForLog(s string) string { return QuoteForLog(sanitizeOutput(s)) }
-
 // downloadFunc has sandbox.DownloadFile's shape: the directory of localPath is
 // the destination the sandbox CLI extracts into, and the file named after the
 // remote basename there is renamed to localPath.
@@ -412,21 +384,21 @@ func downloadSingleRegularFile(download downloadFunc, sandboxName, remotePath, l
 
 	got := filepath.Join(tmp, base)
 	if err := download(sandboxName, remotePath, got); err != nil {
-		return fmt.Errorf("downloading %s: %w", downloadPathForLog(remotePath), err)
+		return fmt.Errorf("downloading %s: %w", pathForLog(remotePath), err)
 	}
 	entries, err := os.ReadDir(tmp)
 	if err != nil {
 		return err
 	}
 	if len(entries) != 1 || entries[0].Name() != base {
-		return fmt.Errorf("%s did not arrive as a single file (%d entries)", downloadPathForLog(base), len(entries))
+		return fmt.Errorf("%s did not arrive as a single file (%d entries)", pathForLog(base), len(entries))
 	}
 	info, err := os.Lstat(got)
 	if err != nil {
 		return err
 	}
 	if !info.Mode().IsRegular() {
-		return fmt.Errorf("%s is not a regular file (mode %s)", downloadPathForLog(base), info.Mode().Type())
+		return fmt.Errorf("%s is not a regular file (mode %s)", pathForLog(base), info.Mode().Type())
 	}
 	if prepare != nil {
 		if err := prepare(got); err != nil {

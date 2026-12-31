@@ -65,11 +65,17 @@ func QuoteForLog(s string) string {
 	return strings.ReplaceAll(fmt.Sprintf("%q", s), "##[", `#\#[`)
 }
 
-// logSafeError is an error whose text is printed through QuoteForLog, for
-// an error that names a path from the sandbox's file tree. errors.Is and
-// errors.As still see the wrapped error.
+// pathForLog renders a path or file name that came from the sandbox, or is
+// built from one, for a log line: sanitizeOutput strips control characters
+// and breaks up the workflow-command "::" form, and QuoteForLog breaks up the
+// legacy "##[" form the runner matches anywhere in a line. Neither does both.
+func pathForLog(s string) string { return QuoteForLog(sanitizeOutput(s)) }
+
+// logSafeError is an error whose text is printed as pathForLog prints a
+// path, for an error that names a path from the sandbox's file tree.
+// errors.Is and errors.As still see the wrapped error.
 type logSafeError struct{ err error }
 
-func (e logSafeError) Error() string { return QuoteForLog(e.err.Error()) }
+func (e logSafeError) Error() string { return pathForLog(e.err.Error()) }
 
 func (e logSafeError) Unwrap() error { return e.err }

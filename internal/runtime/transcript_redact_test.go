@@ -458,6 +458,62 @@ func TestExtractTranscripts_ReportLinesBreakWorkflowCommands(t *testing.T) {
 	assert.Contains(t, claudeLog.String(), "Saved transcript", "the saved line still prints")
 }
 
+// A report line never carries the "::" workflow command form either: a
+// transcript named "::warning file=x::evil" passes the path check, and its
+// name reaches the rejection line, the secret-name skip line, the copy
+// error and the saved line.
+func TestExtractTranscripts_ReportLinesBreakColonWorkflowCommands(t *testing.T) {
+	const marker = "::warning file=x::evil"
+	bodies := map[string]string{
+		marker + "-saved.jsonl":               transcriptTestBody,
+		marker + "-copy.jsonl":                transcriptOversize,
+		marker + codexTestSecret + "-s.jsonl": transcriptTestBody,
+	}
+	listing := func(dir string) string {
+		out := "/etc/" + marker + "-rejected.jsonl\x00"
+		for base := range bodies {
+			out += dir + "/" + base + "\x00"
+		}
+		return out
+	}
+	for name, tc := range map[string]struct {
+		tx  TranscriptHandler
+		dir string
+	}{
+		"claude": {ClaudeRuntime{}, ClaudeRuntime{}.ConfigDir() + "/projects/w"},
+		"pi":     {PiRuntime{}, PiRuntime{}.piSessionsDir() + "/w"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fakeOpenshellTranscriptBodies(t,
+				[]transcriptFakeExec{{pattern: `"find "*"-print0"*`, output: listing(tc.dir)}}, bodies)
+			logBuf := captureTranscriptLog(t)
+			require.NoError(t, tc.tx.ExtractTranscripts("sb", "triage", filepath.Join(t.TempDir(), "out"), ""))
+
+			log := logBuf.String()
+			assert.NotContains(t, log, "::", "the marker is broken up on every line")
+			assert.NotContains(t, log, codexTestSecret)
+			for _, line := range []string{
+				"Skipping transcript (path rejected)",
+				"the name carries a secret",
+				"Failed to copy transcript",
+				"Saved transcript: " + pathForLog("triage-"+marker+"-saved.jsonl"),
+			} {
+				assert.Contains(t, log, line)
+			}
+		})
+	}
+
+	// OpenCode's saved name is built from the label alone, and goes through
+	// the same rendering.
+	fakeOpenshellTranscriptBodies(t,
+		[]transcriptFakeExec{{pattern: `*"echo found"*`, output: "found\n"}},
+		map[string]string{filepath.Base(openCodeSandboxTranscriptPath()): transcriptTestBody},
+	)
+	logBuf := captureTranscriptLog(t)
+	require.NoError(t, OpenCodeRuntime{}.ExtractTranscripts("sb", marker, filepath.Join(t.TempDir(), "out"), ""))
+	assert.Contains(t, logBuf.String(), "Saved transcript: "+pathForLog(marker+"-"+openCodeOutputFile))
+}
+
 // No session listed, or only whitespace after the NULs, is "none found",
 // not a skipped transcript.
 func TestPiExtractTranscripts_NoSessionsListed(t *testing.T) {
