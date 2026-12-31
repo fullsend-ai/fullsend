@@ -63,6 +63,10 @@ func (p *Poller) toNormalizedEvent(ctx context.Context, event RoutableEvent) (di
 	var authorID int
 	var actorLogin string
 	var isBot bool
+	// flagBot is the authoritative bot flag alone. Unlike isBot it excludes
+	// the project-access-token username heuristic, which a human with a
+	// matching username would satisfy, so trigger modes do not trust it.
+	flagBot := event.IsBot
 
 	switch event.Type {
 	case "issue_note", "mr_note":
@@ -89,6 +93,7 @@ func (p *Poller) toNormalizedEvent(ctx context.Context, event RoutableEvent) (di
 				}
 				authorID = la.ID
 				actorLogin = la.Username
+				flagBot = la.IsBot
 				isBot = la.IsBot || (p.botUserID != 0 && la.ID == p.botUserID) || isProjectAccessTokenBot(la.Username)
 			}
 		}
@@ -146,6 +151,11 @@ func (p *Poller) toNormalizedEvent(ctx context.Context, event RoutableEvent) (di
 		Kind: actorKind,
 		Role: role,
 	}
+	modeKind, err := p.resolveModeActorKind(ctx, authorID, flagBot)
+	if err != nil {
+		return dispatch.NormalizedEvent{}, 0, err
+	}
+	ne.Actor.ModeKind = modeKind
 
 	// Best-effort: determine if the actor authored, or is assigned to, the
 	// entity.
@@ -179,6 +189,43 @@ func (p *Poller) toNormalizedEvent(ctx context.Context, event RoutableEvent) (di
 	}
 
 	return ne, authorID, nil
+}
+
+// actorKindConsumer is implemented by a router that reads the resolved actor
+// classification (ne.Actor.ModeKind).
+type actorKindConsumer interface {
+	NeedsActorKind() bool
+}
+
+// resolveModeActorKind classifies the actor for trigger modes. The normalized
+// Kind defaults to human whenever GitLab omits a nested bot flag, so a human
+// result is only trusted after the authoritative user record confirms it. A
+// registered identity (the poller itself, the Coder, or the Analyst) or an
+// authoritative bot flag (flagBot) is a bot; the username heuristic is not
+// authoritative and is never passed in. A failed user lookup (rate limit, 5xx,
+// network error) is returned, not downgraded to unknown: the caller fails the
+// event so it is retried next cycle, mirroring resolveActorRole and
+// enrichIssueOpenBot. Otherwise a transient failure would make the router skip
+// the event (when only one of the human and bot modes is on) and the poller
+// would consume it with no retry. It returns "" (no override) when no router
+// consults the classification.
+func (p *Poller) resolveModeActorKind(ctx context.Context, authorID int, flagBot bool) (string, error) {
+	c, ok := p.router.(actorKindConsumer)
+	if !ok || !c.NeedsActorKind() {
+		return "", nil
+	}
+	if flagBot || (p.botUserID != 0 && authorID == p.botUserID) || p.isAnalystAuthor(authorID) ||
+		(p.opts.CoderUserID != 0 && authorID == p.opts.CoderUserID) {
+		return "bot", nil
+	}
+	isBot, err := p.client.GetUserBot(ctx, authorID)
+	if err != nil {
+		return "", fmt.Errorf("classify actor %d for trigger modes: %w", authorID, err)
+	}
+	if isBot {
+		return "bot", nil
+	}
+	return "human", nil
 }
 
 // translateEventType maps a RoutableEvent to a NormalizedEvent

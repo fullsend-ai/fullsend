@@ -649,9 +649,9 @@ GitHub, the dispatch workflow routes the built-in agents by stage, and harness
 triggers start the other registered agents. A `trigger:` on the `agents:`
 entry for review, retro, triage or prioritize decides whether that agent's
 built-in job starts. `trigger_modes` on an agent entry turns commands, human
-events, and bot events off without a CEL expression; GitHub dispatch enforces
-it. Jira polling also evaluates harness triggers, but not for
-a comment, which starts no agent on Jira
+events, and bot events off without a CEL expression; GitHub dispatch and
+GitLab polling and webhook dispatch enforce it. Jira polling also evaluates
+harness triggers, but not for a comment, which starts no agent on Jira
 ([ADR 0096](ADRs/0096-request-agents-on-jira-by-label-only.md)). GitLab uses
 its own built-in router and does not evaluate `trigger` expressions. In
 discussions the term sometimes means the raw forge event instead.

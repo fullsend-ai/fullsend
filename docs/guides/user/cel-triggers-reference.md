@@ -63,7 +63,7 @@ agents only; CEL dispatch of custom agents and the Jira poller use the harness
 
 A harness with no `trigger` field (or an empty trigger) is manual-only — it runs via `fullsend run` but is never selected by dispatch.
 
-`agents[].trigger_modes` turns existing routes on or off without a CEL expression. On GitHub that covers built-in jobs, including Code and Fix, and custom harness dispatch. `agents[].trigger` still only routes review, retro, triage, and prioritize. A `trigger` on a code or fix entry is not evaluated. See [Turning routes on or off](customizing-agents.md#turning-routes-on-or-off).
+`agents[].trigger_modes` turns existing routes on or off without a CEL expression. On GitHub that covers built-in jobs, including Code and Fix, and custom harness dispatch. On GitLab it covers every stage the poller and webhook router select. `agents[].trigger` still only routes review, retro, triage, and prioritize. A `trigger` on a code or fix entry is not evaluated. See [Turning routes on or off](customizing-agents.md#turning-routes-on-or-off).
 
 ### NormalizedEvent fields
 

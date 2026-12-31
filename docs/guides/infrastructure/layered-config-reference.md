@@ -200,7 +200,7 @@ booleans: `manual`, `human` and `bot`. Each boolean inherits on its own. An
 overlay that sets `bot: false` replaces only the parent's `bot` value, and it
 keeps the parent's `manual` and `human` values. An omitted or `null` switch
 inherits the parent's value and defaults to on if no layer sets it. An empty
-block or one containing only `null` values leaves GitHub routing unchanged.
+block or one containing only `null` values leaves GitHub and GitLab routing unchanged.
 Both the repository file and
 the `repos.yaml` managed `config:` block reject unknown keys such as `humans`
 and repeated keys, even if one value is null. A valid `trigger_modes:` block

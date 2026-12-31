@@ -51,7 +51,7 @@ agents:                              # Registered agent sources and per-agent tu
       default: sonnet                # Fallback model for personas without an explicit entry
       code-reviewer: opus            # Model for a specific persona
     # trigger: <CEL expression>      # Routes review, retro, triage, and prioritize only
-    # trigger_modes:                 # Turns existing GitHub routes on or off
+    # trigger_modes:                 # Turns existing GitHub and GitLab routes on or off
     #   manual: true                 # Commands such as /fs-review. Default true
     #   human: true                  # Events from a human account. Default true
     #   bot: true                    # Events from a bot account. Default true
@@ -343,8 +343,9 @@ effort, sub-agent models, the trigger, harness settings and entity bindings.
   `manual`, `human` and `bot` each inherit independently. Each switch defaults
   to on when no layer sets it. Unknown and duplicate keys are errors.
   On GitHub, dispatch
-  checks the modes for built-in jobs and for custom harnesses. GitLab,
-  Forgejo and Jira keep their existing routers. A command that asks that
+  checks the modes for built-in jobs and for custom harnesses. GitLab
+  polling and webhook dispatch check them for every route of the GitLab
+  router. Forgejo and Jira keep their existing routers. A command that asks that
   agent to run counts only as `manual`. `/fs-fix-stop`, a direct
   `fullsend run`, and a scheduled evaluation with no event stay outside
   these switches. A block that sets at least one switch makes a valid

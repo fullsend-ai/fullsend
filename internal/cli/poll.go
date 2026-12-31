@@ -601,16 +601,18 @@ func buildJiraClient(settings jiraPollSettings, getenv func(string) string, opts
 
 // buildRouter constructs a HarnessRouter from config-registered agents
 // and the known first-party agents available via agents-repo fallback.
-// Used by the GitLab poll path which still uses hardcoded routing.
-func buildRouter(fullsendDir string) (*dispatch.HarnessRouter, error) {
+// Used by the GitLab poll and webhook paths, which still use hardcoded
+// routing. The router honors each agent's trigger_modes (ADR 0110).
+func buildRouter(fullsendDir string) (dispatch.EventRouter, error) {
 	cfg, err := config.LoadConfig(fullsendDir, config.LoadOpts{MissingOK: true})
 	if err != nil {
 		return nil, fmt.Errorf("load config: %w", err)
 	}
 
-	names := config.RoutedAgentNames(cfg.AgentEntries())
+	entries := cfg.AgentEntries()
+	names := config.RoutedAgentNames(entries)
 
-	return dispatch.NewHarnessRouter(names), nil
+	return poll.NewTriggerModeRouter(dispatch.NewHarnessRouter(names), entries), nil
 }
 
 // gitlabFixBotIterationCap returns the poll.Options.FixBotIterationCap the

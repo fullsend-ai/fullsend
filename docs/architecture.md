@@ -592,8 +592,9 @@ The existing design principle is that [the repo is the coordinator](problems/age
   [ADR 0098](ADRs/0098-entity-first-harness-evaluation.md)).
 - Per-agent trigger modes let a repository control commands, human events
   and bot events independently for built-in and custom agents. GitHub
-  dispatch checks the mode alongside the agent's existing routing rules.
-  GitLab, Forgejo and Jira still use their existing routers
+  dispatch, and GitLab polling and webhook dispatch, check the mode
+  alongside the agent's existing routing rules. Forgejo and Jira still use
+  their existing routers
   ([ADR 0110](ADRs/0110-per-agent-trigger-modes.md)).
 - Automatic runs are serialized per harness, repository, and canonical entity. Later events do
   not cancel an active run. Each event still passes through authorization and
