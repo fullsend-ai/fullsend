@@ -146,6 +146,7 @@ func (p *Poller) toNormalizedEvent(ctx context.Context, event RoutableEvent) (di
 		Kind: actorKind,
 		Role: role,
 	}
+	ne.Actor.ModeKind = p.resolveModeActorKind(ctx, authorID, isBot)
 
 	// Best-effort: determine if the actor authored, or is assigned to, the
 	// entity.
@@ -179,6 +180,38 @@ func (p *Poller) toNormalizedEvent(ctx context.Context, event RoutableEvent) (di
 	}
 
 	return ne, authorID, nil
+}
+
+// actorKindConsumer is implemented by a router that reads the resolved actor
+// classification (ne.Actor.ModeKind).
+type actorKindConsumer interface {
+	NeedsActorKind() bool
+}
+
+// resolveModeActorKind classifies the actor for trigger modes. The normalized
+// Kind defaults to human whenever GitLab omits a nested bot flag, so a human
+// result is only trusted after the authoritative user record confirms it. A
+// registered identity (the poller itself or the Analyst) is a bot. When the
+// lookup cannot establish the answer, the actor stays unknown and the router
+// skips the event if only one of the human and bot modes is on. It returns ""
+// (no override) when no router consults the classification.
+func (p *Poller) resolveModeActorKind(ctx context.Context, authorID int, bot bool) string {
+	c, ok := p.router.(actorKindConsumer)
+	if !ok || !c.NeedsActorKind() {
+		return ""
+	}
+	if bot || (p.botUserID != 0 && authorID == p.botUserID) || p.isAnalystAuthor(authorID) {
+		return "bot"
+	}
+	isBot, err := p.client.GetUserBot(ctx, authorID)
+	if err != nil {
+		log.Printf("WARNING: actor %d is unclassified for trigger modes: %v", authorID, err)
+		return dispatch.ModeKindUnknown
+	}
+	if isBot {
+		return "bot"
+	}
+	return "human"
 }
 
 // translateEventType maps a RoutableEvent to a NormalizedEvent

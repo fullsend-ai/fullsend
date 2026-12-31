@@ -37,6 +37,19 @@ func NewTriggerModeRouter(inner dispatch.EventRouter, entries []config.AgentEntr
 	return inner
 }
 
+// NeedsActorKind reports whether any agent enables only one of the human and
+// bot modes, so that an automatic event's actor classification decides the
+// outcome. The poller resolves the authoritative classification only then.
+func (r *TriggerModeRouter) NeedsActorKind() bool {
+	for i := range r.entries {
+		m := triggermode.FromEntry(&r.entries[i])
+		if m.Human != m.Bot {
+			return true
+		}
+	}
+	return false
+}
+
 // Route implements dispatch.EventRouter.
 func (r *TriggerModeRouter) Route(event *dispatch.NormalizedEvent) ([]string, error) {
 	stages, _, err := r.RouteWithReason(event)
@@ -105,12 +118,20 @@ func (r *TriggerModeRouter) modesFor(stage string) triggermode.Modes {
 // left unclassified: the event is skipped when only one of human and bot is
 // on.
 func triggerModeEvent(ne *dispatch.NormalizedEvent) *normevent.Event {
+	kind := ne.Actor.Kind
+	switch ne.Actor.ModeKind {
+	case "":
+	case dispatch.ModeKindUnknown:
+		kind = ""
+	default:
+		kind = ne.Actor.ModeKind
+	}
 	ev := &normevent.Event{
 		Source:     normevent.Source{System: normevent.SystemGitLab},
 		Transition: normevent.Transition{Kind: normevent.TransitionKind(ne.Transition.Kind)},
 		Actor: normevent.Actor{
 			ID:   ne.Actor.ID,
-			Kind: normevent.ActorKind(ne.Actor.Kind),
+			Kind: normevent.ActorKind(kind),
 		},
 	}
 	if c := ne.Transition.Comment; c != nil {

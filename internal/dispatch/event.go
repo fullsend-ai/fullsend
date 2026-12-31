@@ -63,7 +63,16 @@ type Actor struct {
 	Role             string `json:"role"`
 	IsEntityAuthor   bool   `json:"is_entity_author"`
 	IsEntityAssignee bool   `json:"is_entity_assignee"`
+
+	// ModeKind is the actor classification trigger modes consult. It is local
+	// to routing and never serialized. Empty means "use Kind"; ModeKindUnknown
+	// means the poller could not establish whether the actor is human or bot.
+	ModeKind string `json:"-"`
 }
+
+// ModeKindUnknown marks an Actor whose human/bot classification could not be
+// established from registered identities or authoritative user metadata.
+const ModeKindUnknown = "unknown"
 
 // RoleLevel returns the numeric level for a normalized role string.
 // The hierarchy is: none(0) < read(1) < triage(2) < write(3) < maintain(4) < admin(5).

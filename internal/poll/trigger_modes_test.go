@@ -341,3 +341,149 @@ func TestBuildWebhookEvents_TriggerModes(t *testing.T) {
 		})
 	}
 }
+
+// TestTriggerModeRouter_ModeKindOverridesNormalizedKind covers the resolved
+// actor classification: it replaces the normalized Kind (which defaults to
+// human), and an unknown classification is skipped when only one automatic
+// mode is on.
+func TestTriggerModeRouter_ModeKindOverridesNormalizedKind(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		modeKind string
+		human    bool
+		bot      bool
+		want     bool
+	}{
+		{"resolved bot, bot only", "bot", false, true, true},
+		{"resolved bot, human only", "bot", true, false, false},
+		{"resolved human, human only", "human", true, false, true},
+		{"unknown, human only", dispatch.ModeKindUnknown, true, false, false},
+		{"unknown, bot only", dispatch.ModeKindUnknown, false, true, false},
+		{"unknown, both on", dispatch.ModeKindUnknown, true, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ev := dispatch.NormalizedEvent{
+				Entity:     dispatch.Entity{Kind: "work_item", ID: 1},
+				Transition: dispatch.Transition{Kind: "label_changed", Label: &dispatch.TransitionLabel{Name: "fs:code:ready", Action: "added"}},
+				Actor:      dispatch.Actor{ID: "alice", Kind: "human", Role: "write", ModeKind: tc.modeKind},
+			}
+			router := NewTriggerModeRouter(allAgentsRouter(), modeEntries(true, tc.human, tc.bot, "code"))
+			stages, _, err := routeWithReason(router, &ev)
+			if err != nil {
+				t.Fatalf("route: %v", err)
+			}
+			if got := len(stages) == 1; got != tc.want {
+				t.Fatalf("stages = %v, want routed=%v", stages, tc.want)
+			}
+		})
+	}
+}
+
+func TestTriggerModeRouter_NeedsActorKind(t *testing.T) {
+	for _, tc := range []struct {
+		human, bot, want bool
+	}{{true, true, false}, {false, false, false}, {true, false, true}, {false, true, true}} {
+		r := NewTriggerModeRouter(allAgentsRouter(), modeEntries(true, tc.human, tc.bot, "review"))
+		c, ok := r.(actorKindConsumer)
+		if !ok {
+			t.Fatalf("router %T does not consume actor kind", r)
+		}
+		if got := c.NeedsActorKind(); got != tc.want {
+			t.Errorf("human=%v bot=%v: NeedsActorKind() = %v, want %v", tc.human, tc.bot, got, tc.want)
+		}
+	}
+}
+
+// TestBuildWebhookEvents_TriggerModesResolveActorKind covers actors whose
+// nested user object omits the bot flag: the authoritative user record, or a
+// registered identity, decides, and a failed lookup is unclassified.
+func TestBuildWebhookEvents_TriggerModesResolveActorKind(t *testing.T) {
+	custom := UserRef{ID: 77, Username: "release-automation"} // bot flag omitted
+	analyst := UserRef{ID: 55, Username: "analyst"}           // bot flag omitted
+
+	newPoller := func(mc *mockClient, human, bot bool) *Poller {
+		p := newWebhookPoller(mc)
+		p.analystUserID = analyst.ID
+		p.router = NewTriggerModeRouter(p.router, modeEntries(true, human, bot, "review", "code"))
+		return p
+	}
+	mrOpenedBy := func(mc *mockClient, u UserRef) {
+		mr := sameProjectMR(3, "opened")
+		mr.Author = u
+		mc.mr[3] = mr
+		mc.projectPaths[7] = "group/project"
+		mc.memberLevel[u.ID] = 30
+	}
+
+	t.Run("merge request opened by a bot with omitted flag", func(t *testing.T) {
+		for _, tc := range []struct {
+			human, bot bool
+			want       []string
+		}{{true, false, nil}, {false, true, []string{"review"}}} {
+			mc := newMockClient()
+			mrOpenedBy(mc, custom)
+			mc.userBot[custom.ID] = true
+			got, err := newPoller(mc, tc.human, tc.bot).BuildWebhookEvents(context.Background(), mrPayload(t, "open", custom.ID, 3, nil))
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if len(got) != 1 || !slices.Equal(got[0].Stages, tc.want) {
+				t.Fatalf("human=%v bot=%v: got %+v, want stages %v", tc.human, tc.bot, got, tc.want)
+			}
+		}
+	})
+	t.Run("merge request opened by a confirmed human", func(t *testing.T) {
+		for _, tc := range []struct {
+			human, bot bool
+			want       []string
+		}{{true, false, []string{"review"}}, {false, true, nil}} {
+			mc := newMockClient()
+			mrOpenedBy(mc, alice)
+			got, err := newPoller(mc, tc.human, tc.bot).BuildWebhookEvents(context.Background(), mrPayload(t, "open", alice.ID, 3, nil))
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if len(got) != 1 || !slices.Equal(got[0].Stages, tc.want) {
+				t.Fatalf("human=%v bot=%v: got %+v, want stages %v", tc.human, tc.bot, got, tc.want)
+			}
+		}
+	})
+	t.Run("failed lookup is unclassified", func(t *testing.T) {
+		for _, tc := range []struct {
+			human, bot bool
+			want       []string
+		}{{true, false, nil}, {false, true, nil}, {true, true, []string{"review"}}} {
+			mc := newMockClient()
+			mrOpenedBy(mc, custom)
+			mc.userBotErr[custom.ID] = errors.New("temporary user API failure")
+			got, err := newPoller(mc, tc.human, tc.bot).BuildWebhookEvents(context.Background(), mrPayload(t, "open", custom.ID, 3, nil))
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if len(got) != 1 || !slices.Equal(got[0].Stages, tc.want) {
+				t.Fatalf("human=%v bot=%v: got %+v, want stages %v", tc.human, tc.bot, got, tc.want)
+			}
+		}
+	})
+	t.Run("analyst label handoff with omitted flag", func(t *testing.T) {
+		for _, tc := range []struct {
+			human, bot bool
+			want       []string
+		}{{true, false, nil}, {false, true, []string{"code"}}} {
+			mc := newMockClient()
+			mc.memberLevel[analyst.ID] = 30
+			mc.issue[5] = &Issue{IID: 5, State: "opened", Labels: []string{"ready-to-code"}, Author: bob, UpdatedAt: recent}
+			mc.labelEvents[5] = []ResourceLabelEvent{labelEvent(2, "add", "ready-to-code", analyst, recent)}
+			// A lookup must not be needed: the registered identity decides.
+			mc.userBotErr[analyst.ID] = errors.New("lookup must not be needed")
+			got, err := newPoller(mc, tc.human, tc.bot).BuildWebhookEvents(context.Background(),
+				issuePayload(t, "update", analyst.ID, 5, labelChange(nil, []string{"ready-to-code"})))
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if len(got) != 1 || !slices.Equal(got[0].Stages, tc.want) {
+				t.Fatalf("human=%v bot=%v: got %+v, want stages %v", tc.human, tc.bot, got, tc.want)
+			}
+		}
+	})
+}
