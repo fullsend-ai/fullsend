@@ -74,6 +74,8 @@ type Poller struct {
 	unmatched           []unmatchedEvent                // validated events this cycle that matched no agent
 	selfRepoID          string                          // with SharedJira: this repository's identity in coordination labels (ADR 0186)
 	candidateKeys       map[string]bool                 // with SharedJira: issues the cycle found by this repository's candidate: label, read even without new activity
+	visibility          map[string]Visibility           // with SharedJira: repository visibilities read this cycle
+	selfIsPrivate       bool                            // with SharedJira: this repository is known to be private, so it may name others (ADR 0186 item 7)
 
 	// withTimeout derives the cycle's and each issue's read contexts
 	// (context.WithTimeout). Tests override it with a fake clock, so a time
@@ -167,6 +169,7 @@ func (p *Poller) Run(ctx context.Context) error {
 	// labels; without a valid one it cannot take part, so the cycle stops
 	// before reading anything.
 	p.candidateKeys = nil
+	p.visibility = nil
 	if p.opts.SharedJira {
 		// A request is held at most one backfill window, which must
 		// outlast a step's registration and every lead turn it may take.
@@ -178,6 +181,7 @@ func (p *Poller) Run(ctx context.Context) error {
 			return fmt.Errorf("shared_jira: %w", err)
 		}
 		p.selfRepoID = id
+		p.selfIsPrivate = p.visibilityOf(readCtx, id) == VisibilityPrivate
 	}
 
 	// Step 1: Search for the issues that changed within the backfill
@@ -1134,7 +1138,9 @@ func (p *Poller) processIssue(ctx context.Context, issue jira.Issue) (pendingChe
 		result.events = slices.DeleteFunc(result.events, func(e JiraEvent) bool {
 			return replayed(e) && (e.Type == "comment_added" || !pc.holds.heldAt(e.UpdatedAt))
 		})
-		result.events = dropReservedLabelEvents(result.events)
+		result.events = p.dropReservedLabelEvents(result.events)
+		names := p.privateNames(ctx, append(slices.Clone(issue.Fields.Labels), changelogLabels(result.changelog)...))
+		result.events = withoutPrivateNames(issue.Key, result.events, names)
 	}
 
 	// A later change by a bot or by fullsend itself supersedes a refused

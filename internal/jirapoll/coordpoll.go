@@ -78,10 +78,10 @@ func (p *Poller) coordStateOf(issue jira.Issue, changelog []jira.ChangelogEntry,
 			continue
 		}
 		if ig.kind == coordForceTarget {
-			log.Printf("WARNING: %s: label %q was not added by a person, so it is ignored; only a person may set force-target: (ADR 0186)", issue.Key, ig.label)
+			log.Printf("WARNING: %s: label %q was not added by a person, so it is ignored; only a person may set force-target: (ADR 0186)", issue.Key, p.showLabel(ig.label))
 			continue
 		}
-		log.Printf("WARNING: %s: label %q was not added by this poller's Jira account, so it is ignored; repositories that share a Jira project must use one Jira account (ADR 0186)", issue.Key, ig.label)
+		log.Printf("WARNING: %s: label %q was not added by this poller's Jira account, so it is ignored; repositories that share a Jira project must use one Jira account (ADR 0186)", issue.Key, p.showLabel(ig.label))
 	}
 	return st
 }
@@ -312,7 +312,13 @@ func (p *Poller) resolveTargets(ctx context.Context, issueKey string, st *coordS
 	id, ok, err := p.repositoryFieldTarget(ctx, issueKey)
 	switch {
 	case errors.Is(err, errInvalidRepoField):
-		log.Printf("WARNING: %v; code waits until a person corrects it or adds force-target: (ADR 0186)", err)
+		// The value may name a private repository (ADR 0186 item 7).
+		shown := err.Error()
+		var rfe *repoFieldError
+		if !p.selfIsPrivate && errors.As(err, &rfe) {
+			shown = strings.Replace(shown, rfe.Error(), rfe.withheld(), 1)
+		}
+		log.Printf("WARNING: %s; code waits until a person corrects it or adds force-target: (ADR 0186)", shown)
 		return targetSet{invalid: true}, nil
 	case err != nil:
 		return targetSet{}, err

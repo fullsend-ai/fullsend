@@ -148,6 +148,14 @@ type Options struct {
 	// With SharedJira, a repository named there is the code target when no
 	// person set force-target: (ADR 0186 item 4). Empty means no field.
 	RepositoryURLField string
+
+	// RepoVisibility reports the visibility of a repository by its
+	// coordination identity. With SharedJira, a repository not known to be
+	// private withholds the names of repositories not known to be public
+	// from its logs and dispatches, and only a repository known to be
+	// private may lead a step that reads private code (ADR 0186 item 7).
+	// Nil means every visibility is unknown.
+	RepoVisibility VisibilityFunc
 }
 
 // Values of Authorization.Labels. They match the config package's

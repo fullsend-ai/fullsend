@@ -180,7 +180,7 @@ func TestWithoutReservedLabels(t *testing.T) {
 
 func TestDropReservedLabelEvents_WarnsOnInvalidCoordinationLabel(t *testing.T) {
 	logs := captureLog(t)
-	dropReservedLabelEvents([]JiraEvent{
+	(&Poller{selfIsPrivate: true}).dropReservedLabelEvents([]JiraEvent{
 		{IssueKey: "PROJ-1", Type: "label_changed", ChangedLabel: "target:prod", LabelAction: "added"},
 		{IssueKey: "PROJ-1", Type: "label_changed", ChangedLabel: "lead:old", LabelAction: "removed"},
 		{IssueKey: "PROJ-1", Type: "label_changed", ChangedLabel: "target:github.com/a/b", LabelAction: "added"},
@@ -202,7 +202,7 @@ func TestDropReservedLabelEvents(t *testing.T) {
 		{Type: "edited"},
 		{Type: "comment_added", CommentBody: "target:github.com/a/b"},
 	}
-	got := dropReservedLabelEvents(events)
+	got := (&Poller{}).dropReservedLabelEvents(events)
 	var kinds []string
 	for _, e := range got {
 		kinds = append(kinds, e.Type+":"+e.ChangedLabel)
