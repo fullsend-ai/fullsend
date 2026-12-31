@@ -2545,7 +2545,7 @@ func (d *Driver) emptyMatrixPollOnce(ctx context.Context, remaining time.Duratio
 		return nil, false, err
 	}
 	var settled *forge.WorkflowRun
-	pending := 0
+	var pending []string
 	for i := range runs {
 		r := runs[i]
 		// A skipped or approval-held run ran no job, e.g. the shim's run
@@ -2554,7 +2554,7 @@ func (d *Driver) emptyMatrixPollOnce(ctx context.Context, remaining time.Duratio
 			continue
 		}
 		if r.Status != "completed" {
-			pending++
+			pending = append(pending, fmt.Sprintf("run %d status=%s", r.ID, r.Status))
 			continue
 		}
 		jobs, err := d.Client.ListWorkflowRunJobs(ctx, owner, repo, r.ID)
@@ -2577,18 +2577,18 @@ func (d *Driver) emptyMatrixPollOnce(ctx context.Context, remaining time.Duratio
 		case dispatch == nil:
 			// A completed run's jobs are final, but the job listing
 			// can lag; keep polling until the dispatch job shows up.
-			pending++
-		case dispatch.Status != "completed":
-			pending++
+			pending = append(pending, fmt.Sprintf("run %d has no %q job listed yet", r.ID, harnessDispatchJobSuffix))
+		case !jobFinishedInRun(r.Status, dispatch):
+			pending = append(pending, describePendingJob(r.ID, dispatch))
 		case dispatch.Conclusion != "success":
 			return nil, true, fmt.Errorf("expected the %q job to succeed with an empty matrix, but it concluded %s in workflow run %d; see the run logs", dispatch.Name, dispatch.Conclusion, r.ID)
 		case placeholder == nil:
 			// The unexpanded matrix job is the evidence of an empty
 			// matrix; without it nothing was demonstrated. The job
 			// listing can lag, so keep polling.
-			pending++
-		case placeholder.Status != "completed":
-			pending++
+			pending = append(pending, fmt.Sprintf("run %d has no %q job listed yet", r.ID, harnessJobPlaceholder))
+		case !jobFinishedInRun(r.Status, placeholder):
+			pending = append(pending, describePendingJob(r.ID, placeholder))
 		case placeholder.Conclusion != "skipped":
 			// A cancelled, failed, or timed-out matrix job that never
 			// expanded is not an empty-matrix decision.
@@ -2598,14 +2598,43 @@ func (d *Driver) emptyMatrixPollOnce(ctx context.Context, remaining time.Duratio
 		}
 	}
 	switch {
-	case pending > 0:
-		*state = fmt.Sprintf("%d harness run(s) still in progress", pending)
+	case len(pending) > 0:
+		*state = fmt.Sprintf("%d harness run(s) still in progress: %s", len(pending), summarizePending(pending))
 		return nil, false, nil
 	case settled == nil:
 		*state = "no harness run created after the trigger time"
 		return nil, false, nil
 	}
 	return settled, true, nil
+}
+
+// jobFinishedInRun reports whether job has finished in a run whose status
+// is runStatus. GitHub can keep listing a finished job as in_progress
+// after the job has a conclusion and its run has completed (#10786), so
+// once the run is completed a job with a conclusion counts as finished
+// whatever its status says. A job without a conclusion is still pending.
+func jobFinishedInRun(runStatus string, job *forge.WorkflowJob) bool {
+	return job.Status == "completed" || (runStatus == "completed" && job.Conclusion != "")
+}
+
+// describePendingJob names a job the empty-matrix wait is still waiting
+// for, with its status and conclusion, so a timeout can be diagnosed
+// without the run's saved artifacts.
+func describePendingJob(runID int, job *forge.WorkflowJob) string {
+	return fmt.Sprintf("run %d job %q status=%s conclusion=%s", runID, job.Name, job.Status, job.Conclusion)
+}
+
+// maxPendingDetails caps how many pending runs a wait state names, so a
+// long run listing does not flood the timeout message.
+const maxPendingDetails = 5
+
+// summarizePending joins pending-run descriptions for a wait state,
+// naming at most maxPendingDetails of them.
+func summarizePending(pending []string) string {
+	if len(pending) <= maxPendingDetails {
+		return strings.Join(pending, "; ")
+	}
+	return fmt.Sprintf("%s; and %d more", strings.Join(pending[:maxPendingDetails], "; "), len(pending)-maxPendingDetails)
 }
 
 // isConcurrencySuperseded reports whether a job conclusion indicates
