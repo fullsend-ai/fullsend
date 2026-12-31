@@ -169,14 +169,21 @@ const codexWithheldLine = `{"fullsend_withheld":"oversize line held back: it car
 // To keep the guarantee the decode path gives, the line is first scanned
 // with json.Decoder.Token, which streams one token at a time so memory stays
 // bounded by the longest token rather than the element count. A decoded
-// string that carries a secret is compared against its own source bytes,
-// the span the decoder consumed for that token: a secret missing from them
-// is spelled with an escape there, so the text pass cannot mask it and the
-// line is held back whole. A secret spelled literally in its own span is
-// left to the text pass, which masks it in place and keeps the rest of the
-// line. The span has to be the token's own, not the whole line: one copy of
-// a secret spelled literally would otherwise vouch for another copy of it
+// string that carries a secret is checked against its own source bytes, the
+// span the decoder consumed for that token (codexTextPassMissesSecret): when
+// the text pass, run over those bytes, would leave a secret a decode still
+// shows, the secret is spelled with an escape there and the line is held
+// back whole. Otherwise the text pass masks it in place and keeps the rest of
+// the line. The span has to be the token's own, not the whole line: one copy
+// of a secret spelled literally would otherwise vouch for another copy of it
 // spelled with an escape, and the text pass would mask only the first.
+//
+// The scan also tracks which strings are object keys, so a string value
+// under a key that names a credential (sensitiveTranscriptKey) is masked as
+// the decode path masks it. That value is replaced in place by its source
+// offsets, not left to the text pass: the pass's json_field pattern sees the
+// pair only when key and value are spelled literally, and even then an
+// escaped quote earlier on the line can shift where it matches.
 //
 // The line is held back rather than the run failed. Only the live output
 // tee reaches this: codexRedactFile refuses an oversized line and drops the
@@ -186,7 +193,16 @@ const codexWithheldLine = `{"fullsend_withheld":"oversize line held back: it car
 func codexRedactOversizeLine(line []byte) []byte {
 	dec := json.NewDecoder(bytes.NewReader(line))
 	dec.UseNumber()
-	var start int64
+	var (
+		start int64
+		// objects holds one entry per open container, true for an object.
+		objects []bool
+		// wantKey reports whether the next token in the innermost object is
+		// a key; sensitive, whether the last key read names a credential.
+		wantKey, sensitive bool
+		// masked holds the source spans of values to replace with "***".
+		masked [][2]int64
+	)
 	for {
 		tok, err := dec.Token()
 		if err != nil {
@@ -196,13 +212,78 @@ func codexRedactOversizeLine(line []byte) []byte {
 		// InputOffset is the end of the token just read, so the span since
 		// the previous one holds this token's own source bytes.
 		end := dec.InputOffset()
-		s, ok := tok.(string)
-		if ok && redactSummary(s) != s && !bytes.Contains(line[start:end], []byte(s)) {
-			return []byte(codexWithheldLine)
+		span := line[start:end]
+		inObject := len(objects) > 0 && objects[len(objects)-1]
+		switch t := tok.(type) {
+		case json.Delim:
+			if t == '{' || t == '[' {
+				objects = append(objects, t == '{')
+				wantKey = t == '{'
+			} else if len(objects) > 0 {
+				objects = objects[:len(objects)-1]
+				// A closed container is a complete value: in an object, a key
+				// comes next.
+				wantKey = len(objects) > 0 && objects[len(objects)-1]
+			}
+		case string:
+			isKey := inObject && wantKey
+			redacted := redactSummary(t)
+			switch {
+			case inObject && !isKey && sensitive && len(redacted) >= sensitiveTranscriptValueLen:
+				// The string token starts at the first quote in its span:
+				// what precedes it is whitespace and a comma or colon.
+				masked = append(masked, [2]int64{start + int64(bytes.IndexByte(span, '"')), end})
+			case redacted != t && codexTextPassMissesSecret(span):
+				return []byte(codexWithheldLine)
+			}
+			if isKey {
+				sensitive = sensitiveTranscriptKey(t)
+			}
+			if inObject {
+				wantKey = !isKey
+			}
+		default:
+			// json.Number, bool, nil: always a value.
+			if inObject {
+				wantKey = true
+			}
 		}
 		start = end
 	}
+	if len(masked) > 0 {
+		var b bytes.Buffer
+		b.Grow(len(line))
+		var prev int64
+		for _, m := range masked {
+			b.Write(line[prev:m[0]])
+			b.WriteString(`"***"`)
+			prev = m[1]
+		}
+		b.Write(line[prev:])
+		line = b.Bytes()
+	}
 	return []byte(redactSummary(string(line)))
+}
+
+// codexTextPassMissesSecret reports whether the text pass would leave a
+// secret in a string token that a decode of the result still shows.
+// span is the token's own source bytes, ending with its closing quote. The
+// pass is run over the token's source alone and the result decoded and
+// scanned again, so each secret is judged by its own spelling: a literal
+// secret beside an unrelated escape in the same string is masked in place,
+// while one spelled with an escape, or a pattern match whose context only
+// an escape supplies, keeps the line held back. A result that no longer
+// decodes counts as a miss.
+func codexTextPassMissesSecret(span []byte) bool {
+	q := bytes.IndexByte(span, '"')
+	if q < 0 {
+		return true
+	}
+	var after string
+	if err := json.Unmarshal([]byte(redactSummary(string(span[q:]))), &after); err != nil {
+		return true
+	}
+	return redactSummary(after) != after
 }
 
 // codexRedactJSONValues redacts each JSON value on a line on its own and
