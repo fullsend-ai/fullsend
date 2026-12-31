@@ -168,6 +168,62 @@ behavior.
 
 ## Configuration and extension
 
+### Repository review skills
+
+From the agents release that follows v0.60.0, the review agent can use
+review skills that your repository ships under
+`.agents/skills/<name>/SKILL.md` or `.claude/skills/<name>/SKILL.md`, even
+when the review harness does not list them. Earlier releases offer these
+skills in the session's skill catalog, but the `pr-review` procedure never
+tells the agent to use them, so the review usually ignores them.
+
+For each PR, the `pr-review` orchestrator reads the `description` of every
+such skill and picks the ones that review what the PR changes, up to three.
+It decides from each skill's name and description alone. Mentioning a skill
+in `AGENTS.md` does not make the review use it. Each picked skill goes to the
+review persona that owns its area: `security` for a security checklist,
+`correctness` when no persona fits. If the review would otherwise skip that
+persona, for example on a re-review that changed only documentation, it runs
+the persona so the skill still takes effect. Other skills, such as
+release-note or deploy skills, stay unused. Findings from a skill start with
+`Repository skill <name>:`. The review body ends with a
+`Repository review skills (base <sha>): ...` line that names the skills the
+review used.
+
+Write a description that says what the skill reviews and which files it
+covers, so the agent can tell when it applies.
+
+The review loads skills only from the base branch commit it runs against.
+It checks out the repository's default branch, so a PR that targets any
+other branch uses no repository skills. A PR that adds or edits a skill
+cannot change the review's instructions: the review treats its version as
+code to review.
+
+These rules decide which skills the review can load:
+
+- `.agents/skills` and `.claude/skills` must be covered by the active
+  `REVIEW_PROTECTED_PATHS`. The default list covers `.agents/` and
+  `.claude/`. A skills directory outside a custom list is ignored.
+- Either skills directory can be a tracked symlink to a directory inside the
+  repository, such as `.claude/skills -> ../.agents/skills`. The review
+  follows the link only when both the link and its target are covered by
+  `REVIEW_PROTECTED_PATHS`, so a change to the link or under the target
+  needs human approval. It ignores a link to an unprotected directory, a
+  link that is itself unprotected, and a link that points outside the
+  repository.
+- When the protected-path list is missing, unreadable, malformed or
+  disabled, the review loads no repository skills.
+- A skill with the same name as a skill the review harness stages beside
+  `pr-review` (for example `code-review`, `docs-review`,
+  `pr-risk-assessment` or `finding-ids`) is never listed. Those names are
+  reserved, so pick a different name for your own checklist.
+- Symlinked skills inside a skills directory, nested skills, and skills
+  with no `description` are skipped.
+
+The upstream
+[review agent docs](https://github.com/fullsend-ai/agents/blob/main/docs/review.md#repository-review-skills)
+describe the same behavior.
+
 ### Skill: `issue-labels`
 
 The review agent includes the `issue-labels` skill to discover your repo's
