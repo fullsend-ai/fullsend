@@ -142,6 +142,10 @@ const (
 	// The ADR sets no upper limit; this is the longest window a
 	// time.Duration holds, about 292 years.
 	MaxJiraPollBackfillWindowHours = int(math.MaxInt64 / time.Hour)
+	// MinSharedJiraBackfillWindowHours is the shortest backfill window
+	// poll.shared_jira accepts: a step a request opened that is not done
+	// within one window stops for a person (ADR 0186).
+	MinSharedJiraBackfillWindowHours = 24
 )
 
 // JiraTrackingConfig holds Jira issue-tracking settings: the Jira site and
@@ -180,6 +184,17 @@ type JiraPollConfig struct {
 	// BackfillWindowHours is the length of the poller's backfill window in
 	// hours; nil means DefaultJiraPollBackfillWindowHours.
 	BackfillWindowHours *int `yaml:"backfill_window_hours,omitempty"`
+	// SharedJira turns on coordination, through labels, with the other
+	// repositories that poll the same Jira projects (ADR 0186): one lead
+	// repository triages an issue and code runs only in its targets. It
+	// applies to every project this poller reads, and needs a backfill
+	// window of at least MinSharedJiraBackfillWindowHours.
+	SharedJira bool `yaml:"shared_jira,omitempty"`
+	// RepositoryURLField is the ID of the Jira custom field that holds an
+	// issue's repository URL (ADR 0176), such as customfield_10100. With
+	// shared_jira, a repository named there is the issue's code target
+	// unless a person set force-target:. Empty means none is read.
+	RepositoryURLField string `yaml:"repository_url_field,omitempty"`
 }
 
 // jiraTrackingKeys, jiraPollKeys, and jiraAllowedTargetsKeys are the keys
@@ -187,7 +202,7 @@ type JiraPollConfig struct {
 // tracker.jira.allowed_targets.
 var (
 	jiraTrackingKeys       = map[string]bool{"base_url": true, "api_url": true, "run_label": true, "project": true, "allowed_targets": true, "poll": true}
-	jiraPollKeys           = map[string]bool{"enabled": true, "query": true, "max_dispatches_per_cycle": true, "backfill_window_hours": true}
+	jiraPollKeys           = map[string]bool{"enabled": true, "query": true, "max_dispatches_per_cycle": true, "backfill_window_hours": true, "shared_jira": true, "repository_url_field": true}
 	jiraAllowedTargetsKeys = map[string]bool{"projects": true}
 )
 
@@ -262,6 +277,27 @@ func validateJiraPollLimits(field string, limit, hours int) error {
 	}
 	if hours < MinJiraPollBackfillWindowHours || hours > MaxJiraPollBackfillWindowHours {
 		return fmt.Errorf("%s.backfill_window_hours must be a whole number of hours from %d to %d (got %d)", field, MinJiraPollBackfillWindowHours, MaxJiraPollBackfillWindowHours, hours)
+	}
+	return nil
+}
+
+// jiraFieldIDRe matches the ID of a Jira custom field.
+var jiraFieldIDRe = regexp.MustCompile(`^customfield_[0-9]+$`)
+
+// validateJiraSharedPoll checks the poller's shared_jira and
+// repository_url_field against the backfill window in hours (ADR 0186).
+// field names the poll mapping in the error.
+func validateJiraSharedPoll(field string, shared bool, hours int, repositoryURLField string) error {
+	if repositoryURLField != "" {
+		if !shared {
+			return fmt.Errorf("%s.repository_url_field is read only with shared_jira: true", field)
+		}
+		if !jiraFieldIDRe.MatchString(repositoryURLField) {
+			return fmt.Errorf("%s.repository_url_field must be a Jira custom field ID such as customfield_10100 (got %q)", field, repositoryURLField)
+		}
+	}
+	if shared && hours < MinSharedJiraBackfillWindowHours {
+		return fmt.Errorf("%s.shared_jira needs backfill_window_hours of at least %d (got %d): a shared step not done within one backfill window stops for a person", field, MinSharedJiraBackfillWindowHours, hours)
 	}
 	return nil
 }
@@ -558,6 +594,7 @@ func cloneTracking(src *TrackingConfig) *TrackingConfig {
 				hours := *p.BackfillWindowHours
 				poll.BackfillWindowHours = &hours
 			}
+			poll.SharedJira, poll.RepositoryURLField = p.SharedJira, p.RepositoryURLField
 			out.Jira.Poll = poll
 		}
 	}
@@ -675,7 +712,13 @@ func (j *JiraTrackingConfig) ValidateConnection() error {
 	if j.Poll != nil && !JQLParensBalanced(j.Poll.Query) {
 		return fmt.Errorf("tracker.jira: poll.query has unbalanced parentheses: the query is wrapped in parentheses to scope it to the project")
 	}
-	return validateJiraPollLimits("tracker.jira: poll", j.PollMaxDispatchesPerCycle(), j.PollBackfillWindowHours())
+	if err := validateJiraPollLimits("tracker.jira: poll", j.PollMaxDispatchesPerCycle(), j.PollBackfillWindowHours()); err != nil {
+		return err
+	}
+	if j.Poll == nil {
+		return nil
+	}
+	return validateJiraSharedPoll("tracker.jira: poll", j.Poll.SharedJira, j.PollBackfillWindowHours(), j.Poll.RepositoryURLField)
 }
 
 // JQLParensBalanced reports whether the parentheses of query, ignoring

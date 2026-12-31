@@ -16,7 +16,6 @@ import (
 
 	"github.com/fullsend-ai/fullsend/internal/config"
 	"github.com/fullsend-ai/fullsend/internal/forge"
-	gl "github.com/fullsend-ai/fullsend/internal/forge/gitlab"
 	"github.com/fullsend-ai/fullsend/internal/gitfetch"
 	"github.com/fullsend-ai/fullsend/internal/jirapoll"
 	"github.com/fullsend-ai/fullsend/internal/mintclient"
@@ -240,10 +239,7 @@ func runRepoFinderEnv(getenv func(string) string) repoFinderEnv {
 		e.forge = repos.ForgeGitHub
 	}
 	if e.forge == repos.ForgeGitLab {
-		e.gitlabURL = firstEnv(getenv, gl.URLEnvVars...)
-		if e.gitlabURL == "" {
-			e.gitlabURL = gitLabDefaultURL
-		}
+		e.gitlabURL = jiraGitLabInstanceURL(getenv)
 	}
 	return e
 }
@@ -364,43 +360,21 @@ func splitRepoID(id, instance, forgeName string) (owner, repo string, ok bool) {
 // read, is public only when an anonymous read on its own host says so, and
 // otherwise unknown.
 func repoFinderForge(env repoFinderEnv, target jirapoll.RunTarget) (string, string, func(context.Context, string) jirapoll.Visibility, error) {
-	self, err := jirapoll.RepositoryIdentity(target)
+	self, instance, err := repoIdentityInstance(target)
 	if err != nil {
 		return "", "", nil, err
 	}
-	instance := strings.TrimSuffix(self, "/"+strings.ToLower(strings.Trim(target.Repo, "/")))
 	fc, err := repoFinderForgeClient(env.forge)
 	if err != nil {
 		return "", "", nil, fmt.Errorf("a %s client to read repository visibility: %w", env.forge, err)
 	}
+	read := forgeVisibility(fc, instance, env.forge)
+	lookup := func(ctx context.Context, id string) jirapoll.Visibility {
+		v, _ := read(ctx, id)
+		return v
+	}
 	var mu sync.Mutex
 	seen := map[string]jirapoll.Visibility{}
-	own := func(ctx context.Context, id string) jirapoll.Visibility {
-		owner, repo, ok := splitRepoID(id, instance, env.forge)
-		if !ok {
-			return jirapoll.VisibilityUnknown
-		}
-		r, err := fc.GetRepo(ctx, owner, repo)
-		if err != nil || r == nil {
-			return jirapoll.VisibilityUnknown
-		}
-		switch strings.ToLower(r.Visibility) {
-		case "public":
-			return jirapoll.VisibilityPublic
-		case "private":
-			return jirapoll.VisibilityPrivate
-		}
-		return jirapoll.VisibilityUnknown
-	}
-	// A repository this forge cannot answer for, such as one on another
-	// forge, is public only when an anonymous read on its own host says so
-	// (ADR 0186 item 7).
-	lookup := func(ctx context.Context, id string) jirapoll.Visibility {
-		if v := own(ctx, id); v != jirapoll.VisibilityUnknown {
-			return v
-		}
-		return repoFinderAnonymousVisibility(ctx, id)
-	}
 	visibility := func(ctx context.Context, id string) jirapoll.Visibility {
 		mu.Lock()
 		defer mu.Unlock()
@@ -412,6 +386,61 @@ func repoFinderForge(env repoFinderEnv, target jirapoll.RunTarget) (string, stri
 		return v
 	}
 	return self, instance, visibility, nil
+}
+
+// repoIdentityInstance returns target's coordination identity and the
+// instance part that every identity on its forge shares, as the poller
+// derives them.
+func repoIdentityInstance(target jirapoll.RunTarget) (self, instance string, err error) {
+	self, err = jirapoll.RepositoryIdentity(target)
+	if err != nil {
+		return "", "", err
+	}
+	return self, strings.TrimSuffix(self, "/"+strings.ToLower(strings.Trim(target.Repo, "/"))), nil
+}
+
+// forgeVisibility returns a lookup of a repository's visibility, by its
+// coordination identity, on forge fc of instance. A repository on another
+// instance or a failed read is unknown with the reason, and a visibility
+// other than public or private is unknown; unknown counts as private (ADR
+// 0186 item 7).
+func forgeVisibility(fc forge.Client, instance, forgeName string) func(context.Context, string) (jirapoll.Visibility, error) {
+	own := ownForgeVisibility(fc, instance, forgeName)
+	// A repository this forge cannot answer for, such as one on another
+	// forge, is public only when an anonymous read on its own host says so
+	// (ADR 0186 item 7); otherwise the forge's answer stands.
+	return func(ctx context.Context, id string) (jirapoll.Visibility, error) {
+		v, err := own(ctx, id)
+		if v == jirapoll.VisibilityUnknown && repoFinderAnonymousVisibility(ctx, id) == jirapoll.VisibilityPublic {
+			return jirapoll.VisibilityPublic, nil
+		}
+		return v, err
+	}
+}
+
+// ownForgeVisibility reads a repository's visibility with fc, for
+// repositories on instance only.
+func ownForgeVisibility(fc forge.Client, instance, forgeName string) func(context.Context, string) (jirapoll.Visibility, error) {
+	return func(ctx context.Context, id string) (jirapoll.Visibility, error) {
+		owner, repo, ok := splitRepoID(id, instance, forgeName)
+		if !ok {
+			return jirapoll.VisibilityUnknown, fmt.Errorf("not a repository on %s", instance)
+		}
+		r, err := fc.GetRepo(ctx, owner, repo)
+		if err != nil {
+			return jirapoll.VisibilityUnknown, err
+		}
+		if r == nil {
+			return jirapoll.VisibilityUnknown, errors.New("no repository returned")
+		}
+		switch strings.ToLower(r.Visibility) {
+		case "public":
+			return jirapoll.VisibilityPublic, nil
+		case "private":
+			return jirapoll.VisibilityPrivate, nil
+		}
+		return jirapoll.VisibilityUnknown, nil
+	}
 }
 
 // checkoutTree reads the files git tracks in the checkout at dir.

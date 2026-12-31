@@ -10,6 +10,7 @@ import (
 	"github.com/fullsend-ai/fullsend/internal/forge/jira"
 	"github.com/fullsend-ai/fullsend/internal/jiradispatch"
 	"github.com/fullsend-ai/fullsend/internal/jirapoll"
+	"github.com/fullsend-ai/fullsend/internal/repos"
 )
 
 // githubDispatchWindow is how long after the CLI starts a jira-poll cycle
@@ -53,13 +54,27 @@ func parseWorkflowRef(raw string) (workflowRef, error) {
 type jiraPollClients struct {
 	jira     func(jiraPollSettings) (jirapoll.JiraClient, error)
 	dispatch func() (jiradispatch.WorkflowDispatcher, error) // the GitHub client --dispatch-workflow sends with
+	forge    func() (forge.Client, error)                    // with shared_jira: the GitHub client repository visibility is read with
 }
 
 func defaultJiraPollClients() jiraPollClients {
 	return jiraPollClients{
 		jira:     func(s jiraPollSettings) (jirapoll.JiraClient, error) { return buildJiraClient(s, os.Getenv) },
 		dispatch: newDispatchClient,
+		forge:    func() (forge.Client, error) { return newForgeClient(repos.ForgeGitHub, "", "") },
 	}
+}
+
+// jiraPollVisibility is the poller's RepoVisibility with shared_jira (ADR
+// 0186 item 7): it reads, with fc, the visibility of a repository on
+// target's own forge instance; any other is unknown, and the poller logs
+// why a visibility could not be read.
+func jiraPollVisibility(target jirapoll.RunTarget, forgeName string, fc forge.Client) (jirapoll.VisibilityFunc, error) {
+	_, instance, err := repoIdentityInstance(target)
+	if err != nil {
+		return nil, fmt.Errorf("shared_jira: %w", err)
+	}
+	return forgeVisibility(fc, instance, forgeName), nil
 }
 
 // newDispatchClient is the GitHub client --dispatch-workflow sends with:

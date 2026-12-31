@@ -24,6 +24,7 @@ import (
 	"github.com/fullsend-ai/fullsend/internal/jirapoll"
 	"github.com/fullsend-ai/fullsend/internal/normevent"
 	"github.com/fullsend-ai/fullsend/internal/poll"
+	"github.com/fullsend-ai/fullsend/internal/repos"
 	"github.com/fullsend-ai/fullsend/internal/ui"
 )
 
@@ -232,7 +233,18 @@ func runJiraPoll(cmd *cobra.Command, jiraURL, jiraProject, jqlOverride, targetRe
 		return fmt.Errorf("build CEL matcher: %w", err)
 	}
 
-	poller := jirapoll.New(jiraClient, matcher, jiraPollGitHubOptions(args, matcher, dispatcher, os.Getenv))
+	opts := jiraPollGitHubOptions(args, matcher, dispatcher, os.Getenv)
+	if opts.SharedJira {
+		// Without a GitHub client every visibility is unknown, which
+		// fails safe: names stay withheld and repo-finder is led only
+		// where every candidate is known to be public.
+		if fc, err := clients.forge(); err != nil {
+			log.Printf("WARNING: shared_jira cannot read repository visibility from GitHub (%v); every repository's visibility counts as unknown (ADR 0186)", redactFeedback(err.Error(), nil))
+		} else if opts.RepoVisibility, err = jiraPollVisibility(jirapoll.RunTarget{Forge: jirapoll.TargetForgeGitHub, Repo: args.targetRepo}, repos.ForgeGitHub, fc); err != nil {
+			return err
+		}
+	}
+	poller := jirapoll.New(jiraClient, matcher, opts)
 	return poller.Run(cmd.Context())
 }
 
@@ -419,6 +431,10 @@ type jiraPollSettings struct {
 	// backfillWindow is the Jira connection's poll.backfill_window_hours, or
 	// its default, as a duration. It is a setting of the poller too.
 	backfillWindow time.Duration
+	// sharedJira and repositoryURLField are the Jira connection's
+	// poll.shared_jira and poll.repository_url_field (ADR 0186).
+	sharedJira         bool
+	repositoryURLField string
 }
 
 // loadJiraPollSettings resolves the Jira site, API gateway, project set, and
@@ -471,6 +487,7 @@ func loadJiraPollSettings(fullsendDir, jiraURL, jiraProject, jql string) (jiraPo
 	// connection, and JiraDiscoveryScope above returns the error of a
 	// tracker.jira block with out-of-range values.
 	maxDispatches, backfillHours := scope.Connection.JiraPollLimits()
+	shared, repositoryURLField := scope.Connection.JiraSharedPoll()
 	return jiraPollSettings{
 		baseURL:  scope.Connection.BaseURL,
 		apiURL:   scope.Connection.EffectiveAPIURL(),
@@ -481,6 +498,9 @@ func loadJiraPollSettings(fullsendDir, jiraURL, jiraProject, jql string) (jiraPo
 
 		maxDispatches:  maxDispatches,
 		backfillWindow: time.Duration(backfillHours) * time.Hour,
+
+		sharedJira:         shared,
+		repositoryURLField: repositoryURLField,
 	}, nil
 }
 
@@ -817,6 +837,9 @@ func jiraPollOptions(args jiraPollArgs, matcher *celMatcher, getenv func(string)
 
 		MaxDispatchesPerCycle:   args.jira.maxDispatches,
 		FirstPollBackfillWindow: args.jira.backfillWindow,
+
+		SharedJira:         args.jira.sharedJira,
+		RepositoryURLField: args.jira.repositoryURLField,
 
 		Authorization: jiraPollAuthorization(matcher.jiraAuth, getenv),
 	}

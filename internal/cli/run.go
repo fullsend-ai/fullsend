@@ -2894,6 +2894,12 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 				jiraLease.finish(ctx, runErr == nil && gate.agentExitCode == 0, printer)
 			}
 		}()
+	} else {
+		// A lead agent with no post-script finishes a shared Jira step
+		// when it succeeds (ADR 0186).
+		defer func() {
+			releaseJiraLeaseWithoutPostScript(ctx, runJiraConn, agentName, sOpts, forgePlatform, dispatchRunTurn(absFullsendDir, agentName, forgePlatform), runErr, printer)
+		}()
 	}
 	defer func() {
 		// The gateway refreshers re-seed this sandbox; stop them before it

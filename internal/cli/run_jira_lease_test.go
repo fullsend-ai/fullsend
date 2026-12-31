@@ -172,7 +172,7 @@ func TestConfirmJiraLease_NotShared(t *testing.T) {
 
 	lease, refusal := confirmJiraLease(context.Background(), leaseConn(), "triage", leaseRunOpts, repos.ForgeGitHub, leaseTurn(now), now)
 	assert.Nil(t, lease)
-	assert.Empty(t, refusal, "shared_jira is off until it is wired")
+	assert.Empty(t, refusal, "a connection without poll.shared_jira is not shared")
 
 	oldShared := sharedJiraEnabled
 	sharedJiraEnabled = func(jiraConn) bool { return true }

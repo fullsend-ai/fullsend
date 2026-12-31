@@ -9,10 +9,12 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/fullsend-ai/fullsend/internal/forge"
 	"github.com/fullsend-ai/fullsend/internal/forge/gitlab"
 	"github.com/fullsend-ai/fullsend/internal/jiradispatch"
 	"github.com/fullsend-ai/fullsend/internal/jirapoll"
 	"github.com/fullsend-ai/fullsend/internal/poll"
+	"github.com/fullsend-ai/fullsend/internal/repos"
 	"github.com/fullsend-ai/fullsend/internal/ui"
 	"github.com/fullsend-ai/fullsend/internal/urlutil"
 )
@@ -156,10 +158,28 @@ func runJiraPollGitLab(cmd *cobra.Command, f jiraPollGitLabFlags) error {
 		ChildDispatchJobToken: childJobToken,
 	})
 
-	opts := jiraPollOptions(args, matcher, os.Getenv)
-	opts.TargetForge = jirapoll.TargetForgeGitLab
-	opts.GitLabURL = gitlabURL
-	opts.Dispatcher = jiradispatch.GitLabDispatcher{Poller: glPoller}
+	opts, err := jiraPollGitLabOptions(args, matcher, gitlabURL, jiradispatch.GitLabDispatcher{Poller: glPoller}, glClient, os.Getenv)
+	if err != nil {
+		return err
+	}
 	poller := jirapoll.New(jiraClient, matcher, opts)
 	return wrapGitLabAuthFailure(sel, poller.Run(cmd.Context()))
+}
+
+// jiraPollGitLabOptions is jiraPollOptions for a GitLab target on the
+// instance at gitlabURL, whose records dispatcher sends. With shared_jira,
+// fc reads repository visibility on that instance (ADR 0186 item 7).
+func jiraPollGitLabOptions(args jiraPollArgs, matcher *celMatcher, gitlabURL string, dispatcher jirapoll.RecordDispatcher, fc forge.Client, getenv func(string) string) (jirapoll.Options, error) {
+	opts := jiraPollOptions(args, matcher, getenv)
+	opts.TargetForge = jirapoll.TargetForgeGitLab
+	opts.GitLabURL = gitlabURL
+	opts.Dispatcher = dispatcher
+	if opts.SharedJira {
+		target := jirapoll.RunTarget{Forge: jirapoll.TargetForgeGitLab, Repo: args.targetRepo, GitLabURL: gitlabURL}
+		var err error
+		if opts.RepoVisibility, err = jiraPollVisibility(target, repos.ForgeGitLab, fc); err != nil {
+			return jirapoll.Options{}, err
+		}
+	}
+	return opts, nil
 }

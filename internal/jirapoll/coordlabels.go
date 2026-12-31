@@ -218,6 +218,25 @@ func (p *Poller) dropReservedLabelEvents(events []JiraEvent) []JiraEvent {
 	return kept
 }
 
+// warnMixedMode logs a WARNING, once per issue, when this poller runs
+// without shared_jira and a coordination label was added: another
+// repository polls the project with shared_jira on, or a person expects it
+// to, and every repository sharing a project must turn it on (ADR 0186,
+// "Migration"). Dispatch is unchanged: without the setting such a label is
+// an ordinary label. Only the label's kind is logged, since its value may
+// name a private repository.
+func (p *Poller) warnMixedMode(events []JiraEvent) {
+	for _, e := range events {
+		if e.Type != "label_changed" || e.LabelAction != "added" {
+			continue
+		}
+		if kind, _, ok := parseCoordLabel(e.ChangedLabel); ok {
+			log.Printf("WARNING: %s: a %s: label was added, so a repository polls project %s with shared_jira (ADR 0186); turn shared_jira on in every repository that shares the project, or this repository still triages every issue and treats the label as an ordinary one", e.IssueKey, kind, issueProjectKey(e.IssueKey))
+			return
+		}
+	}
+}
+
 // withoutReservedLabels returns labels without coordination labels. It
 // returns labels itself when none are reserved, and a new slice otherwise,
 // so the caller's slice is never changed.

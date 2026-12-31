@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/fullsend-ai/fullsend/internal/config"
 	"github.com/fullsend-ai/fullsend/internal/forge/jira"
 )
 
@@ -24,7 +25,7 @@ const (
 	maxFailedTurns = 5
 	// MinSharedBackfillWindow is the shortest backfill window shared_jira
 	// works with: a held request expires after one window (ADR 0186).
-	MinSharedBackfillWindow = 24 * time.Hour
+	MinSharedBackfillWindow = config.MinSharedJiraBackfillWindowHours * time.Hour
 )
 
 // stepState is where a step of a shared issue stands for one repository.

@@ -1151,6 +1151,8 @@ func (p *Poller) processIssue(ctx context.Context, issue jira.Issue) (pendingChe
 		result.events = p.dropReservedLabelEvents(result.events)
 		names := p.privateNames(ctx, append(slices.Clone(issue.Fields.Labels), changelogLabels(result.changelog)...))
 		result.events = withoutPrivateNames(issue.Key, result.events, names)
+	} else {
+		p.warnMixedMode(result.events)
 	}
 
 	// A later change by a bot or by fullsend itself supersedes a refused
