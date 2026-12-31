@@ -434,7 +434,7 @@
     },
     {
       "customType": "regex",
-      "description": "Track version-pinned uvx (PyPI) tool fetches in pre-commit hook entries and Makefile targets, e.g. `uvx ty@0.0.99`, `uvx ruff@0.15.7` (#9226). Unpinned fetches pick up each new release the moment it ships.",
+      "description": "Track version-pinned uvx (PyPI) tool fetches in pre-commit hook entries, Makefile targets and hack/script-test.mk, e.g. `uvx ty@0.0.99`, `uvx ruff@0.15.7` (#9226). Unpinned fetches pick up each new release the moment it ships.",
       "managerFilePatterns": ["/^\\.pre-commit-config\\.yaml$/", "/^Makefile$/", "/^hack/script-test\\.mk$/"],
       "matchStrings": [
         "\\buvx\\s+(?<depName>[A-Za-z0-9][A-Za-z0-9._-]*)@(?<currentValue>[^\\s'\"]+)"
@@ -444,7 +444,7 @@
     },
     {
       "customType": "regex",
-      "description": "Track version-pinned npx (npm) tool fetches in pre-commit hook entries and Makefile targets, e.g. `npx lint-staged@16.4.0`; scoped package names are allowed (#9226).",
+      "description": "Track version-pinned npx (npm) tool fetches in pre-commit hook entries, Makefile targets and hack/script-test.mk, e.g. `npx lint-staged@16.4.0`; scoped package names are allowed (#9226).",
       "managerFilePatterns": ["/^\\.pre-commit-config\\.yaml$/", "/^Makefile$/", "/^hack/script-test\\.mk$/"],
       "matchStrings": [
         "\\bnpx\\s+(?<depName>(?:@[a-z0-9][a-z0-9._-]*/)?[a-z0-9][a-z0-9._-]*)@(?<currentValue>[^\\s'\"]+)"

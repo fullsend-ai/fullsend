@@ -186,6 +186,7 @@ lint-md-links:
 	lychee --offline --no-progress --include-fragments --exclude-path node_modules --exclude-path experiments --exclude-path docs/archived-roadmaps/2026-07.md '**/*.md'
 
 # The suites are listed in hack/script-test.mk. Do not include that file here.
+run-timed = $(error Add script-test suites to hack/script-test.mk)
 script-test:
 	@$(MAKE) --no-print-directory -f hack/script-test.mk script-test
 
