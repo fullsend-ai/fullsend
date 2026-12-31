@@ -448,20 +448,18 @@ func TestBuildWebhookEvents_TriggerModesResolveActorKind(t *testing.T) {
 			}
 		}
 	})
-	t.Run("failed lookup is unclassified", func(t *testing.T) {
-		for _, tc := range []struct {
-			human, bot bool
-			want       []string
-		}{{true, false, nil}, {false, true, nil}, {true, true, []string{"review"}}} {
+	t.Run("failed lookup fails the event for retry", func(t *testing.T) {
+		// A transient lookup failure must not be consumed as an unclassified
+		// actor: it surfaces as an error. With both modes on no lookup is
+		// needed, so only the single-mode combinations are exercised.
+		for _, tc := range []struct{ human, bot bool }{{true, false}, {false, true}} {
 			mc := newMockClient()
 			mrOpenedBy(mc, custom)
-			mc.userBotErr[custom.ID] = errors.New("temporary user API failure")
+			lookupErr := errors.New("temporary user API failure")
+			mc.userBotErr[custom.ID] = lookupErr
 			got, err := newPoller(mc, tc.human, tc.bot).BuildWebhookEvents(context.Background(), mrPayload(t, "open", custom.ID, 3, nil))
-			if err != nil {
-				t.Fatalf("unexpected error: %v", err)
-			}
-			if len(got) != 1 || !slices.Equal(got[0].Stages, tc.want) {
-				t.Fatalf("human=%v bot=%v: got %+v, want stages %v", tc.human, tc.bot, got, tc.want)
+			if !errors.Is(err, lookupErr) {
+				t.Fatalf("human=%v bot=%v: err = %v (events %+v), want the lookup error", tc.human, tc.bot, err, got)
 			}
 		}
 	})
@@ -496,7 +494,6 @@ func TestBuildWebhookEvents_TriggerModesResolveActorKind(t *testing.T) {
 		}{
 			{"confirmed human, human only", nil, true, false, []string{"review"}},
 			{"confirmed human, bot only", nil, false, true, nil},
-			{"failed lookup, bot only", errors.New("temporary user API failure"), false, true, nil},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				mc := newMockClient()

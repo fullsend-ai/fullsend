@@ -151,7 +151,11 @@ func (p *Poller) toNormalizedEvent(ctx context.Context, event RoutableEvent) (di
 		Kind: actorKind,
 		Role: role,
 	}
-	ne.Actor.ModeKind = p.resolveModeActorKind(ctx, authorID, flagBot)
+	modeKind, err := p.resolveModeActorKind(ctx, authorID, flagBot)
+	if err != nil {
+		return dispatch.NormalizedEvent{}, 0, err
+	}
+	ne.Actor.ModeKind = modeKind
 
 	// Best-effort: determine if the actor authored, or is assigned to, the
 	// entity.
@@ -198,28 +202,30 @@ type actorKindConsumer interface {
 // result is only trusted after the authoritative user record confirms it. A
 // registered identity (the poller itself, the Coder, or the Analyst) or an
 // authoritative bot flag (flagBot) is a bot; the username heuristic is not
-// authoritative and is never passed in. When the lookup cannot establish the
-// answer, the actor stays unknown and the router skips the event if only one
-// of the human and bot modes is on. It returns "" (no override) when no
-// router consults the classification.
-func (p *Poller) resolveModeActorKind(ctx context.Context, authorID int, flagBot bool) string {
+// authoritative and is never passed in. A failed user lookup (rate limit, 5xx,
+// network error) is returned, not downgraded to unknown: the caller fails the
+// event so it is retried next cycle, mirroring resolveActorRole and
+// enrichIssueOpenBot. Otherwise a transient failure would make the router skip
+// the event (when only one of the human and bot modes is on) and the poller
+// would consume it with no retry. It returns "" (no override) when no router
+// consults the classification.
+func (p *Poller) resolveModeActorKind(ctx context.Context, authorID int, flagBot bool) (string, error) {
 	c, ok := p.router.(actorKindConsumer)
 	if !ok || !c.NeedsActorKind() {
-		return ""
+		return "", nil
 	}
 	if flagBot || (p.botUserID != 0 && authorID == p.botUserID) || p.isAnalystAuthor(authorID) ||
 		(p.opts.CoderUserID != 0 && authorID == p.opts.CoderUserID) {
-		return "bot"
+		return "bot", nil
 	}
 	isBot, err := p.client.GetUserBot(ctx, authorID)
 	if err != nil {
-		log.Printf("WARNING: actor %d is unclassified for trigger modes: %v", authorID, err)
-		return dispatch.ModeKindUnknown
+		return "", fmt.Errorf("classify actor %d for trigger modes: %w", authorID, err)
 	}
 	if isBot {
-		return "bot"
+		return "bot", nil
 	}
-	return "human"
+	return "human", nil
 }
 
 // translateEventType maps a RoutableEvent to a NormalizedEvent
