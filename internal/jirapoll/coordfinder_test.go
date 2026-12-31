@@ -367,3 +367,39 @@ func TestRunSharedJira_ExpiredRepoFinderStartsTriageAtExpiry(t *testing.T) {
 		t.Errorf("holds %v, added %v; want triage held and its lead taken", holds, r.mc.addedLabels)
 	}
 }
+
+// Turning shared_jira on keeps a repository's checkpoint: a request it
+// already handled before the switch is not replayed, and it registers for
+// nothing; a request after the checkpoint is handled under the shared
+// rules (ADR 0186, "Migration").
+func TestRunSharedJira_EnablingKeepsTheCheckpoint(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	handled := now.Add(-50 * time.Minute)
+	r := newTargetRun(t, false, []string{triageRequest}, labelAdd("100", coordPerson, handled, triageRequest))
+	setLastCheck(r.mc, "PROJ-1", "acme", "platform", now.Add(-time.Hour))
+	r.run(t)
+	if got := dispatchedAgents(r.p); !slices.Equal(got, []string{"triage"}) {
+		t.Fatalf("before the switch: dispatched %v, want triage", got)
+	}
+	checkpoint := storedLastCheckAt(t, r.mc, "PROJ-1")
+
+	r.p.opts.SharedJira = true
+	r.run(t)
+	if len(r.p.dispatches) != 0 || len(r.mc.addedLabels) != 0 {
+		t.Errorf("after the switch: dispatched %v, added %v; want the handled request left alone", dispatchedAgents(r.p), r.mc.addedLabels)
+	}
+	if got := storedLastCheckAt(t, r.mc, "PROJ-1"); got.Before(checkpoint) {
+		t.Errorf("lastCheck = %v, want it kept at or after %v", got, checkpoint)
+	}
+
+	// Twenty minutes pass, and a person asks for triage again.
+	shiftEntries(r.mc, "PROJ-1", -20*time.Minute)
+	setLastCheck(r.mc, "PROJ-1", "acme", "platform", storedLastCheckAt(t, r.mc, "PROJ-1").Add(-20*time.Minute))
+	r.mc.changelog["PROJ-1"] = append(r.mc.changelog["PROJ-1"],
+		labelRemove("101", coordPerson, now.Add(-3*time.Minute), triageRequest),
+		labelAdd("102", coordPerson, now.Add(-2*time.Minute), triageRequest))
+	r.run(t)
+	if len(r.p.dispatches) != 0 || !slices.Equal(r.mc.addedLabels, []string{"PROJ-1 " + ownCandidate}) {
+		t.Errorf("a new request: dispatched %v, added %v; want it registered, not triaged", dispatchedAgents(r.p), r.mc.addedLabels)
+	}
+}
