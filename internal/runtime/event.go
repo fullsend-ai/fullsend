@@ -185,6 +185,15 @@ type PluginErrorEvent struct {
 
 func (PluginErrorEvent) agentEvent() {}
 
+// UnreportedSegmentEvent reports that a stream ended with model work after
+// its last result: a segment cut off before its own result, such as a
+// Claude session resumed by a background task and then cancelled. No
+// result covers that work's cost or tokens, so the last result's totals
+// leave it out. Only the Claude parser emits it, once, at stream end.
+type UnreportedSegmentEvent struct{}
+
+func (UnreportedSegmentEvent) agentEvent() {}
+
 // TaskState describes task/agent progress, not validated business completion.
 type TaskState string
 

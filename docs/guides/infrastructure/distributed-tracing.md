@@ -659,7 +659,11 @@ with no price next to a priced one, a pi parent on a model with no price
 and a priced sub-agent, or a pi or OpenCode fallback between a priced model
 and one with no price. A Claude iteration whose crash result has a cost of
 `0` after a result with a cost is `partial` too: it keeps that result's
-totals, so the crashed segment's cost is missing. pi and OpenCode check each message or
+totals, so the crashed segment's cost is missing. So is a Claude iteration
+whose stream ends with model work after a result with a cost, such as a
+session resumed by a background task and cancelled before its next result:
+it keeps that result's totals, so the cancelled segment's cost and tokens
+are missing. pi and OpenCode check each message or
 step for this. A pi sub-agent's record is one sum from its own process, so
 a fallback inside a sub-agent is not seen.
 A record that used no tokens, such as a sub-agent whose first request
