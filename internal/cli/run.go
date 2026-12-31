@@ -2777,6 +2777,17 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 				return
 			}
 			defer remintCleanup()
+			// In a shared Jira project only the step's lead writes: the
+			// lease is confirmed just before the post-script and released
+			// once it succeeds (ADR 0186).
+			jiraLease, leaseRefusal := confirmJiraLease(ctx, runJiraConn, agentName, sOpts, forgePlatform, time.Now())
+			if leaseRefusal != "" {
+				printer.StepFail(fmt.Sprintf("Skipping post-script %s: the Jira lead lease is not held: %s", h.PostScript, leaseRefusal))
+				if runErr == nil {
+					runErr = fmt.Errorf("post-script %s skipped: the Jira lead lease is not held: %s", h.PostScript, leaseRefusal)
+				}
+				return
+			}
 			postCmd := exec.Command(h.PostScript)
 			postCmd.Dir = runDir
 			postEnv := append(postScriptEnv(h, traceparent), botRoleEnv.exports()...)
@@ -2850,6 +2861,7 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 				}
 			} else {
 				printer.StepDone(fmt.Sprintf("Post-script completed (%.1fs)", time.Since(postStart).Seconds()))
+				jiraLease.finish(ctx, runErr == nil && gate.agentExitCode == 0, printer)
 			}
 		}()
 	}
