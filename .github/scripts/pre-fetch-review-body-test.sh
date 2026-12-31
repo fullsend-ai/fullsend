@@ -224,11 +224,11 @@ reset_pages
 review 1 "${CUSTOM_BOT}" "CHANGES_REQUESTED" "custom" | write_page 1
 run_test "custom identity ignored without app set" 0 "human-user" "" "" ""
 
-# No change request: bot-triggered runs fail, human-triggered runs proceed.
+# No change request: bot-triggered runs skip, human-triggered runs proceed.
 reset_pages
 filler 30 1 | write_page 1
 filler 15 31 | write_page 2
-run_test "no match fails bot-triggered run" 0 "${ORG_BOT}" "" \
+run_test "no match skips bot-triggered run" 0 "${ORG_BOT}" "" \
   "Bot-triggered run but review body is empty" "custom-prefix" "true"
 run_test "no match proceeds for human trigger" 0 "human-user" "" \
   "Pre-fetched review body: 1 bytes"
