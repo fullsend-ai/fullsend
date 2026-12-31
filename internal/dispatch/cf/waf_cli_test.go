@@ -392,13 +392,26 @@ func TestReconcileMintWAF_NoWAFFailsOnNonAPINotFound(t *testing.T) {
 }
 
 func TestCFCLIRulesetsClient_JSONStatus404MeansNoEntrypoint(t *testing.T) {
-	f := &fakeCFCLI{installed: true, respond: func([]string) (string, string, error) {
-		return "", `{"status":404,"message":"ruleset not found"}`, errExit1
-	}}
-	withFakeCFCLI(t, f)
-	rs, err := NewCFCLIRulesetsClient().GetCustomRulesEntrypoint(context.Background(), "z")
-	require.NoError(t, err)
-	assert.Nil(t, rs)
+	cases := []struct {
+		name   string
+		stderr string
+	}{
+		{name: "top-level status", stderr: `{"status":404,"message":"ruleset not found"}`},
+		{name: "top-level status with string error", stderr: `{"status":404,"error":"ruleset not found"}`},
+		{name: "top-level status with array error", stderr: `{"status":404,"error":["ruleset not found"]}`},
+		{name: "nested error status", stderr: `{"error":{"kind":"api","message":"could not find entrypoint ruleset in the http_request_firewall_custom phase","status":404,"errors":[{"code":10003,"message":"could not find entrypoint ruleset in the http_request_firewall_custom phase"}],"messages":[]}}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &fakeCFCLI{installed: true, respond: func([]string) (string, string, error) {
+				return "", tc.stderr, errExit1
+			}}
+			withFakeCFCLI(t, f)
+			rs, err := NewCFCLIRulesetsClient().GetCustomRulesEntrypoint(context.Background(), "z")
+			require.NoError(t, err)
+			assert.Nil(t, rs)
+		})
+	}
 }
 
 func TestCFCLIRulesetsClient_Errors(t *testing.T) {
@@ -481,7 +494,7 @@ func TestRedactCredentials_RedactsEnvToken(t *testing.T) {
 func TestReconcileMintWAF_ThroughCFCLIClient(t *testing.T) {
 	f := &fakeCFCLI{installed: true, respond: func(args []string) (string, string, error) {
 		if args[2] == "get" {
-			return "", "404 not found", errExit1
+			return "", `{"error":{"kind":"api","message":"could not find entrypoint ruleset in the http_request_firewall_custom phase","status":404,"errors":[{"code":10003,"message":"could not find entrypoint ruleset in the http_request_firewall_custom phase"}],"messages":[]}}`, errExit1
 		}
 		return "{}", "", nil
 	}}
