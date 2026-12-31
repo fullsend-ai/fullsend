@@ -56,6 +56,10 @@ var apiUser = jira.User{
 // jiraTimeLayout is the timestamp format Jira Cloud serves.
 const jiraTimeLayout = "2006-01-02T15:04:05.000-0700"
 
+// coordLabelPredicateRe matches the label predicate of the search for a
+// coordination label (ADR 0186) and captures the label.
+var coordLabelPredicateRe = regexp.MustCompile(`labels = "((?i:candidate|lead|retry|target|force-target):[^"]*)"`)
+
 // updatedOrderRe matches an ORDER BY clause whose first key is updated,
 // unquoted and not its updatedDate alias, and captures its direction.
 var updatedOrderRe = regexp.MustCompile(`(?i)^order\s+by\s+updated(?:\s+(asc|desc))?\s*(?:,|$)`)
@@ -248,8 +252,8 @@ func (s *State) RemoveLabelChangeAt(issueKey, label string, at time.Time) {
 	s.recordLabels(issue, withoutLabel(issue.Fields.Labels, label), testChanger, at)
 }
 
-// SetEditClock replaces time.Now as the time source for label edits sent to
-// the API, for tests that place their activity in the past. now is called
+// SetEditClock replaces time.Now as the time source for label edits and
+// comments sent to the API, for tests that place their activity in the past. now is called
 // once per edit that changes the issue, on the goroutine that serves the
 // request and before the client gets the answer. The state is locked during
 // the call, so calls never overlap and now must not call State methods.
@@ -257,6 +261,13 @@ func (s *State) SetEditClock(now func() time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.editClock = now
+}
+
+// Comments returns a copy of the issue's comments, oldest first.
+func (s *State) Comments(issueKey string) []jira.Comment {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.comments[issueKey])
 }
 
 // recordLabels replaces the issue's labels and appends the changelog entry
@@ -355,9 +366,21 @@ func handleSearch(w http.ResponseWriter, r *http.Request, s *State) {
 	}
 	_ = json.NewDecoder(r.Body).Decode(&req)
 
+	// The mock applies one JQL predicate: the search for a coordination
+	// label of a shared Jira project (ADR 0186), which keeps only the
+	// issues that carry that label, compared without regard to case. Every
+	// other query gets every issue.
+	labelOnly := ""
+	if m := coordLabelPredicateRe.FindStringSubmatch(req.JQL); m != nil {
+		labelOnly = m[1]
+	}
+
 	s.mu.Lock()
 	issues := make([]jira.Issue, 0, len(s.issues))
 	for _, issue := range s.issues {
+		if labelOnly != "" && !slices.ContainsFunc(issue.Fields.Labels, func(l string) bool { return strings.EqualFold(l, labelOnly) }) {
+			continue
+		}
 		row := *issue
 		for _, key := range req.Properties {
 			if v, ok := s.properties[row.Key][key]; ok {
@@ -543,7 +566,11 @@ func handleIssueRoute(w http.ResponseWriter, r *http.Request, s *State, parts []
 
 	switch parts[2] {
 	case "comment":
-		handleComments(w, s, issueKey)
+		if r.Method == http.MethodPost {
+			handleCreateComment(w, r, s, issueKey)
+			return
+		}
+		handleComments(w, r, s, issueKey)
 	case "changelog":
 		handleChangelog(w, s, issueKey)
 	case "properties":
@@ -629,13 +656,52 @@ func writeIssueNotFound(w http.ResponseWriter) {
 	})
 }
 
-func handleComments(w http.ResponseWriter, s *State, issueKey string) {
+// handleCreateComment stores a comment posted to the API, authored by the
+// API account, with its body (ADF, as sent) and entity properties, the way
+// CreateCommentWithProperties writes and then finds it.
+func handleCreateComment(w http.ResponseWriter, r *http.Request, s *State, issueKey string) {
+	var req struct {
+		Body       any                    `json:"body"`
+		Properties []jira.CommentProperty `json:"properties"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil || req.Body == nil {
+		http.Error(w, "jiramock needs a comment body", http.StatusBadRequest)
+		return
+	}
+
 	s.mu.Lock()
-	comments := s.comments[issueKey]
+	defer s.mu.Unlock()
+	issue, ok := s.issues[issueKey]
+	if !ok {
+		writeIssueNotFound(w)
+		return
+	}
+	at := s.editClock()
+	touch(issue, at)
+	comment := jira.Comment{
+		ID:         strconv.Itoa(len(s.comments[issueKey]) + 1),
+		Body:       req.Body,
+		Author:     apiUser,
+		Created:    at.Format(jiraTimeLayout),
+		Updated:    at.Format(jiraTimeLayout),
+		Properties: req.Properties,
+	}
+	s.comments[issueKey] = append(s.comments[issueKey], comment)
+	writeJSON(w, http.StatusCreated, comment)
+}
+
+// handleComments serves an issue's comments oldest first, or newest first
+// for orderBy=-created, as ListNewestComments asks.
+func handleComments(w http.ResponseWriter, r *http.Request, s *State, issueKey string) {
+	s.mu.Lock()
+	comments := slices.Clone(s.comments[issueKey])
 	s.mu.Unlock()
 
 	if comments == nil {
 		comments = []jira.Comment{}
+	}
+	if r.URL.Query().Get("orderBy") == "-created" {
+		slices.Reverse(comments)
 	}
 
 	writeJSON(w, http.StatusOK, jira.CommentPage{

@@ -38,6 +38,15 @@ type JiraClient interface {
 	// refused label request (ADR 0096). It sends no update when the issue
 	// does not have the label.
 	RemoveIssueLabel(ctx context.Context, issueIDOrKey, label string) error
+	// AddIssueLabel adds a label to the issue, for the coordination
+	// labels of shared Jira projects (ADR 0186). It sends no update when
+	// the issue already has the label.
+	AddIssueLabel(ctx context.Context, issueIDOrKey, label string) error
+	// CreateCommentWithProperties posts a markdown comment with entity
+	// properties, confirming the write so that a retry does not post it
+	// twice. Shared Jira projects use it for the comment that goes with
+	// fs:<agent>:needs-human (ADR 0186).
+	CreateCommentWithProperties(ctx context.Context, issueIDOrKey, body string, properties []jira.CommentProperty) (*jira.Comment, error)
 	GetMyself(ctx context.Context) (*jira.User, error)
 	// GetProjectRoleActors returns direct users and group assignments per
 	// role without enumerating group members (no pagination cap).

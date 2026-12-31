@@ -11,6 +11,8 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -37,6 +39,7 @@ type mockClient struct {
 	lastLimit    int
 
 	lastSearchProperties []string
+	queries              []string // every SearchIssues JQL, in order
 
 	issues   map[string]*jira.Issue
 	issueErr map[string]error
@@ -75,6 +78,22 @@ type mockClient struct {
 	listCommentsCalls  map[string]int // issueKey -> ListComments calls
 	listChangelogCalls map[string]int // issueKey -> ListChangelog calls
 	propertySetCalls   map[string]int // issueKey -> SetEntityProperty calls
+
+	addedLabels  []string // one "KEY label" per AddIssueLabel call
+	addLabelErr  error    // returned by every AddIssueLabel call
+	addLabelHook func(ctx context.Context, key, label string) error
+
+	postedComments   []postedComment // one per CreateCommentWithProperties call
+	createCommentErr error           // returned by every CreateCommentWithProperties call
+
+	// applyLabelWrites makes AddIssueLabel and RemoveIssueLabel change the
+	// issue's labels in searchResult and append a changelog entry by the
+	// /myself account at clock(), the way Jira records them, so a test can
+	// run several cycles against the labels a cycle wrote. Off, the label
+	// writes are only recorded.
+	applyLabelWrites bool
+	clock            func() time.Time // defaults to time.Now
+	writeSeq         int              // numbers the changelog entries applyLabelWrites adds
 
 	removedLabels  []string // one "KEY label" per RemoveIssueLabel call
 	removeLabelErr error    // returned by every RemoveIssueLabel call
@@ -117,10 +136,15 @@ func newMockClient() *mockClient {
 	}
 }
 
+// coordLabelPredicateRe matches the label predicate of the search for a
+// coordination label (ADR 0186), the only JQL predicate mockClient applies.
+var coordLabelPredicateRe = regexp.MustCompile(`labels = "((?i:candidate|lead|retry|target|force-target):[^"]*)"`)
+
 func (m *mockClient) SearchIssues(_ context.Context, jql string, limit int, properties ...string) ([]jira.Issue, error) {
 	m.lastQuery = jql
 	m.lastLimit = limit
 	m.lastSearchProperties = properties
+	m.queries = append(m.queries, jql)
 	if m.searchErr != nil {
 		return nil, m.searchErr
 	}
@@ -133,6 +157,14 @@ func (m *mockClient) SearchIssues(_ context.Context, jql string, limit int, prop
 		}
 	}
 	rows := m.searchResult
+	if sub := coordLabelPredicateRe.FindStringSubmatch(jql); sub != nil {
+		rows = nil
+		for _, issue := range m.searchResult {
+			if slices.ContainsFunc(issue.Fields.Labels, func(l string) bool { return strings.EqualFold(l, sub[1]) }) {
+				rows = append(rows, issue)
+			}
+		}
+	}
 	if limit > 0 && len(rows) > limit {
 		rows = rows[:limit]
 	}
@@ -298,10 +330,83 @@ func (m *mockClient) ListChangelogWithCompleteness(ctx context.Context, key stri
 
 func (m *mockClient) RemoveIssueLabel(ctx context.Context, issueIDOrKey, label string) error {
 	m.removedLabels = append(m.removedLabels, issueIDOrKey+" "+label)
+	var err error
 	if m.removeLabelHook != nil {
-		return m.removeLabelHook(ctx)
+		err = m.removeLabelHook(ctx)
+	} else {
+		err = m.removeLabelErr
 	}
-	return m.removeLabelErr
+	if err == nil && m.applyLabelWrites {
+		m.writeLabels(issueIDOrKey, func(labels []string) []string {
+			return slices.DeleteFunc(slices.Clone(labels), func(l string) bool { return l == label })
+		})
+	}
+	return err
+}
+
+func (m *mockClient) AddIssueLabel(ctx context.Context, issueIDOrKey, label string) error {
+	m.addedLabels = append(m.addedLabels, issueIDOrKey+" "+label)
+	var err error
+	if m.addLabelHook != nil {
+		err = m.addLabelHook(ctx, issueIDOrKey, label)
+	} else {
+		err = m.addLabelErr
+	}
+	if err == nil && m.applyLabelWrites {
+		m.writeLabels(issueIDOrKey, func(labels []string) []string {
+			if slices.Contains(labels, label) {
+				return labels
+			}
+			return append(slices.Clone(labels), label)
+		})
+	}
+	return err
+}
+
+// writeLabels applies edit to the labels of key in searchResult and, when
+// they change, records the change in its changelog as the /myself account.
+func (m *mockClient) writeLabels(key string, edit func([]string) []string) {
+	now := time.Now
+	if m.clock != nil {
+		now = m.clock
+	}
+	for i := range m.searchResult {
+		issue := &m.searchResult[i]
+		if issue.Key != key {
+			continue
+		}
+		before := issue.Fields.Labels
+		after := edit(before)
+		if slices.Equal(before, after) {
+			return
+		}
+		m.writeSeq++
+		at := now()
+		m.changelog[key] = append(m.changelog[key], jira.ChangelogEntry{
+			ID:      fmt.Sprintf("w%d", m.writeSeq),
+			Created: at.Format(jiraTimeLayout),
+			Author:  *m.myselfUser,
+			Items:   []jira.ChangeItem{{Field: "labels", FromString: strings.Join(before, " "), ToString: strings.Join(after, " ")}},
+		})
+		issue.Fields.Labels = after
+		issue.Fields.Updated = at.Format(jiraTimeLayout)
+		return
+	}
+}
+
+// postedComment is one CreateCommentWithProperties call.
+type postedComment struct {
+	key        string
+	body       string
+	properties []jira.CommentProperty
+}
+
+func (m *mockClient) CreateCommentWithProperties(_ context.Context, issueIDOrKey, body string, properties []jira.CommentProperty) (*jira.Comment, error) {
+	m.postedComments = append(m.postedComments, postedComment{key: issueIDOrKey, body: body, properties: properties})
+	if m.createCommentErr != nil {
+		return nil, m.createCommentErr
+	}
+	return &jira.Comment{ID: fmt.Sprintf("c%d", len(m.postedComments)), Body: body, Author: *m.myselfUser, Properties: properties}, nil
 }
 
 // labelAdd returns changelog entry id in which author adds label at t, the
