@@ -47,6 +47,11 @@ func (p *Poller) admittedBotAdds(entry jira.ChangelogEntry, at time.Time) []time
 			continue
 		}
 		for _, event := range diffLabels(item.FromString, item.ToString, JiraEvent{ChangeAuthor: entry.Author}) {
+			// With SharedJira, coordination labels cannot start an agent
+			// (ADR 0186 item 8), so they do not count toward the limit.
+			if p.opts.SharedJira && isReservedLabel(event.ChangedLabel) {
+				continue
+			}
 			if p.actorKind(event) == "bot" && p.admitsBotEvent(event) {
 				adds = append(adds, at)
 			}

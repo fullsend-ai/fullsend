@@ -23,6 +23,12 @@ func (p *Poller) toNormalizedEvent(event JiraEvent) normevent.Event {
 	if labels == nil {
 		labels = []string{}
 	}
+	// With SharedJira, coordination labels stay out of dispatched state, of
+	// trigger matching and of the GitLab transport bound (ADR 0186 items 7
+	// and 8).
+	if p.opts.SharedJira {
+		labels = withoutReservedLabels(labels)
+	}
 	ne := normevent.Event{
 		Repo: p.opts.TargetRepo,
 		Source: normevent.Source{

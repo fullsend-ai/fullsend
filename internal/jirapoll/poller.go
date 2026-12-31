@@ -976,6 +976,15 @@ func (p *Poller) processIssue(ctx context.Context, issue jira.Issue) (pendingChe
 		return pc, nil
 	}
 
+	// With SharedJira, coordination labels never start an agent and are
+	// never refused (ADR 0186 item 8): drop their events before refusal
+	// tracking, the bot filters and matching. The checkpoint already covers
+	// them through maxSeen, and admittedBotAdds leaves them out of the ADR
+	// 0172 count on its own.
+	if p.opts.SharedJira {
+		result.events = dropReservedLabelEvents(result.events)
+	}
+
 	// A later change by a bot or by fullsend itself supersedes a refused
 	// request, so record each label's last change before filtering events.
 	lastChange := lastLabelChangeIDs(result.events)
