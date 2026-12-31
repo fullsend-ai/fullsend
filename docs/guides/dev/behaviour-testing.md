@@ -318,7 +318,29 @@ Every scenario runs the stage under the dummy runtime selected at install time (
   metrics. It is gated on `runtime-claude-gateway`, which is **not** declared by
   default, skips when `E2E_INFERENCE_GATEWAY_URL` is unset, and should run
   against a sandbox image built from main.
-- **Per-agent (every run):** `Given the repository agents are configured with:` with a YAML docstring (`triage:\n  runtime: dummy`) sets runtime/model/effort/trigger on the leased repo's `agents:` entries (a name-only entry for a built-in, the sourced entry for a custom agent; only the settings given change) — validated the way `fullsend run` validates them — and CleanupScenario restores the pre-scenario `agents:` list. Pair it with `the repository runtime is "<real runtime>"` and pin every agent the scenario can dispatch (triage hands off to `code` via `fs:code:ready`) back to `dummy`, then assert `the run selected the "dummy" runtime from "agents.triage"`, which also checks `runtime_source` in `metrics.json` ends with that entry — proof the per-agent entry decided, at dummy cost. The gated second scenario in the same file leaves the repo on `dummy` and puts one custom agent on pi with `model: haiku` from its entry (the harness says `opus`); `the run requested model "haiku" from "agents.<name>" and the provider reported a "haiku" model` checks `requested_model`, `override_source`, the reported `model` and `num_turns` in `metrics.json`. See `features/runtime/agent-settings.feature`.
+- For **per-agent settings** on any run, use
+  `Given the repository agents are configured with:` with a YAML docstring
+  (`triage:\n  runtime: dummy`). The step accepts `runtime`, `model`, `effort`,
+  `subagents`, `trigger` and `trigger_modes`. It updates only the settings
+  you supply, including individual switches under `trigger_modes`. See
+  `features/dispatch/trigger-modes.feature` for examples.
+  For a built-in, the step can add an `agents:` entry with just the name and
+  settings. For a custom agent, it updates the existing entry with a source.
+  The step validates the entries as `fullsend run` does. `CleanupScenario`
+  restores the original list.
+  To test a runtime override, pair the step with
+  `the repository runtime is "<real runtime>"` and pin every agent the
+  scenario can dispatch to `dummy` (triage hands off to `code` via
+  `fs:code:ready`). Then assert
+  `the run selected the "dummy" runtime from "agents.triage"`. This also
+  checks that `runtime_source` in `metrics.json` ends with `agents.triage`.
+  The gated second scenario in
+  `features/runtime/agent-settings.feature` leaves the repo on `dummy` and puts
+  one custom agent on pi with `model: haiku` from its entry (the harness says
+  `opus`). The step
+  `the run requested model "haiku" from "agents.<name>" and the provider reported a "haiku" model`
+  checks `requested_model`, `override_source`, the reported `model` and
+  `num_turns` in `metrics.json`.
 
 Do not add runtime coverage behind new `fullsend admin` flags. Use the repository config steps above.
 
