@@ -60,7 +60,9 @@ var runnerSecretRefusedPrefixes = []string{
 // refused: fullsend run sets JIRA_USER_EMAIL from FULLSEND_JIRA_EMAIL on
 // Jira-sourced runs, and JIRA_TOKEN is the jira-ro provider's credential
 // key and the name the built-in harnesses map FULLSEND_JIRA_TOKEN to, so
-// neither may be shadowed by a runner secret.
+// neither may be shadowed by a runner secret. CODE_ALLOWED_TARGET_BRANCHES is
+// owned by the code harness's env.runner, where a harness: block overrides
+// it (ADR 0162), and stays refused so that remains its single source.
 var workflowSetEnvNames = []string{
 	"AGENT", "CODE_ALLOWED_TARGET_BRANCHES", "COMMENT_BODY", "FIX_ITERATION",
 	"HUMAN_INSTRUCTION", "ISSUE_NUMBER", "JIRA_BASE_URL", "JIRA_TOKEN",

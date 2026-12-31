@@ -46,7 +46,7 @@ func TestGitLabChunkSchemasAndLiteralVariableBridges(t *testing.T) {
 			job := body["fullsend $[[ inputs.stage | expand_vars ]] agent"].(map[string]any)
 			variables := job["variables"].(map[string]any)
 			for key, value := range variables {
-				if key == "FULLSEND_FORGE" || key == "CODE_ALLOWED_TARGET_BRANCHES" {
+				if key == "FULLSEND_FORGE" {
 					continue
 				}
 				bridge, ok := value.(map[string]any)

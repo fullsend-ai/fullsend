@@ -425,9 +425,6 @@ func TestGitLabAgentTemplateContent(t *testing.T) {
 	// Back-link from dispatched pipelines to poll job
 	assert.Contains(t, s, "FULLSEND_POLL_JOB_URL")
 	assert.Contains(t, s, "Dispatched by:")
-	// Harness passthrough variables must be declared so os.Expand doesn't
-	// reject unset variables during harness env validation (#6273).
-	assert.Contains(t, s, "CODE_ALLOWED_TARGET_BRANCHES")
 	// RUNNER_TEMP must be exported with /tmp fallback so harness host_files
 	// paths that reference ${RUNNER_TEMP} resolve on GitLab CI (#6460).
 	assert.Contains(t, s, `export RUNNER_TEMP="${RUNNER_TEMP:-/tmp}"`)
@@ -690,7 +687,6 @@ func TestGitLabAgentTemplateFixChecksOutMRSourceBeforeSandbox(t *testing.T) {
 	assert.Contains(t, agentJob, gitlabCheckoutMRSourceScriptPath)
 	assert.Contains(t, agentJob, `--target-repo "${_FS_TARGET_REPO}"`)
 	assert.Contains(t, agentJob, `export TARGET_BRANCH`)
-	assert.Contains(t, s, "CODE_ALLOWED_TARGET_BRANCHES")
 	assert.Contains(t, agentJob, `export PRE_AGENT_HEAD`)
 	assert.Contains(t, agentJob, `--fullsend-dir .fullsend`)
 	assert.Contains(t, agentJob, `FIX_TARGET_REPO`)
@@ -1430,29 +1426,17 @@ func TestGitLabAgentTemplateRunnerTempBeforeRun(t *testing.T) {
 		"RUNNER_TEMP must be exported before fullsend run is invoked")
 }
 
-// TestGitLabAgentTemplateHarnessPassthroughVars validates that harness
-// passthrough variables declared in the GitHub reusable workflows are also
-// present in the GitLab agent template's variables: section. When a harness
-// YAML uses ${VAR} passthrough syntax, the harness engine's os.Expand rejects
-// unset variables. GitHub workflows set these to " in their env: blocks; the
-// GitLab template must do the same or the agent aborts at env validation (#6273).
-func TestGitLabAgentTemplateHarnessPassthroughVars(t *testing.T) {
-	// Variables that GitHub reusable workflows set for harness passthrough.
-	// When adding a new ${VAR} passthrough to a multi-forge harness, add it
-	// here so the test catches a missing GitLab declaration.
-	passthroughVars := []string{
-		"CODE_ALLOWED_TARGET_BRANCHES",
-	}
-
+// TestGitLabAgentTemplateOmitsHarnessOwnedVars guards against job variables
+// for knobs the agent harness owns. harness/code.yaml declares
+// CODE_ALLOWED_TARGET_BRANCHES in env.runner as a literal, and env.runner is
+// layered over the job environment, so a job variable would look configurable
+// without taking effect. Per-repo values go in the code agent's harness: block
+// (ADR 0162) instead (#10632).
+func TestGitLabAgentTemplateOmitsHarnessOwnedVars(t *testing.T) {
 	content, err := GitLabPerRepoFile(".gitlab/ci/fullsend-agent.yml")
 	require.NoError(t, err)
-	s := string(content)
-
-	for _, v := range passthroughVars {
-		assert.Contains(t, s, v,
-			"GitLab agent template must declare %s in variables: section — "+
-				"harness env.runner uses ${%s} passthrough which fails on unset vars (#6273)", v, v)
-	}
+	assert.NotContains(t, string(content), "CODE_ALLOWED_TARGET_BRANCHES",
+		"the code harness owns CODE_ALLOWED_TARGET_BRANCHES; a GitLab job variable for it is inert")
 }
 
 func TestGitLabTemplatesSourceRoleTokenHelper(t *testing.T) {

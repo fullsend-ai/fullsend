@@ -122,7 +122,6 @@ stages:
       aud: "https://fullsend.sh/vault"
   variables:
     FULLSEND_FORGE: "gitlab"
-    CODE_ALLOWED_TARGET_BRANCHES: ''
     STAGE:
       value: $[[ inputs.stage ]]
       expand: false

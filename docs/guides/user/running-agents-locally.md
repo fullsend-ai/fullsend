@@ -352,7 +352,6 @@ GITHUB_ISSUE_URL=https://github.com/{org}/{repo}/issues/{issue_num}
 FULLSEND_WORK_ITEM_URL=https://github.com/{org}/{repo}/issues/{issue_num}
 REPO_FULL_NAME={org}/{repo}
 ISSUE_NUMBER={issue_num}
-CODE_ALLOWED_TARGET_BRANCHES=main
 REPO_DIR=/tmp/repo-dir
 GITHUB_WORKSPACE=/tmp/
 # Author and committer email for the agent's commits.
@@ -367,6 +366,25 @@ fullsend run code \
   --env-file fullsend-gcp.env \
   --env-file fullsend-code.env \
   --forge github
+```
+
+By default the code agent can only target the repository's default branch.
+Do not set `CODE_ALLOWED_TARGET_BRANCHES` in an env file: the code harness
+declares it in `env.runner`, so the harness value replaces any value from
+the environment. To allow other branches, set it in the code agent's
+`harness:` block in the `config.yaml` at the root of `--fullsend-dir`, or in
+`env.runner` of a derived harness that uses `base:`. Use a comma-separated
+list of branch names, or `*` for any branch. See
+[`agents[].harness`](../../reference/config-reference.md#agents).
+
+```yaml
+# config.yaml
+agents:
+  - name: code
+    harness:
+      env:
+        runner:
+          CODE_ALLOWED_TARGET_BRANCHES: "main,release-1.0"
 ```
 
 ### Choosing the runtime
