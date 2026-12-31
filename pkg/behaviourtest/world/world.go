@@ -251,6 +251,10 @@ type World struct {
 	AgentsOverridden bool
 	AgentsOriginal   []config.AgentEntry
 
+	// UseCommittedFiles allows built-in config steps to reuse scenario writes.
+	// Keep it off when external steps may write directly to the forge.
+	UseCommittedFiles bool
+
 	// committedFiles holds what this scenario last committed to each file.
 	// See RememberCommittedFile.
 	committedFiles map[string][]byte
@@ -655,12 +659,10 @@ type VaultSecret struct {
 }
 
 // RememberCommittedFile records what the scenario just committed to a file on
-// the default branch of owner/repo. The built-in steps that change
-// .fullsend/config.yaml or .fullsend/config.base.yaml build on that version
-// instead of reading the repository again, because the forge can serve an
-// older one right after a commit. A step outside this module that commits one
-// of these two files itself must call it, or the next built-in step undoes
-// the change.
+// the default branch of owner/repo. When UseCommittedFiles is enabled,
+// built-in config steps build on that version, since a forge can serve
+// an older one right after a commit. Custom suites can opt in when every
+// writer records its successful commits.
 func (w *World) RememberCommittedFile(owner, repo, file string, content []byte) {
 	if w.committedFiles == nil {
 		w.committedFiles = map[string][]byte{}

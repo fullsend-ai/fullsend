@@ -54,6 +54,9 @@ func newTemplateWorld(
 		failRun(t, nil, suiteName, fmt.Errorf("creating SCM and CI drivers: %w", err))
 	}
 	return &world.World{
+		// Both runners register only built-in steps, which record every write.
+		UseCommittedFiles: true,
+
 		Config:       cfg,
 		CLIBinary:    binary,
 		SCM:          scmDriver,

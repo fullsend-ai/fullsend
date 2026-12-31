@@ -54,7 +54,32 @@ func newLaggingWorld(lag int) (*laggingSCM, *world.World) {
 	l := &laggingSCM{lag: lag, versions: map[string][][]byte{
 		testConfigPath: {[]byte("version: \"1\"\nruntime: dummy\nagents: []\n")},
 	}}
-	return l, &world.World{Org: "org", RepoName: "repo", SCM: l}
+	return l, &world.World{Org: "org", RepoName: "repo", SCM: l, UseCommittedFiles: true}
+}
+
+// A custom suite may mix built-in steps with direct SCM writes. The next
+// built-in step must preserve the outside edit, even after its own write.
+func TestConfigSteps_KeepExternalEdit(t *testing.T) {
+	for name, optIn := range map[string]bool{"default": false, "recorded writes": true} {
+		t.Run(name, func(t *testing.T) {
+			l, _ := newLaggingWorld(0)
+			w := &world.World{Org: "org", RepoName: "repo", SCM: l, UseCommittedFiles: optIn}
+			require.NoError(t, givenReactionsEnabled(w))
+			data := []byte(strings.Replace(string(l.latest(testConfigPath)), "runtime: dummy", "runtime: claude", 1))
+			require.Contains(t, string(data), "runtime: claude")
+			require.NoError(t, w.SCM.CommitFile(context.Background(), w.Org, w.RepoName, testConfigPath, "external edit", data))
+			if optIn {
+				w.RememberCommittedFile(w.Org, w.RepoName, testConfigPath, data)
+				l.lag = 1
+			}
+			require.NoError(t, givenKillSwitchActive(w))
+			cfg, err := config.ParsePerRepoConfigWriter(l.latest(testConfigPath))
+			require.NoError(t, err)
+			assert.Equal(t, "claude", cfg.(config.PerRepoConfigWriter).ConfigRuntime())
+			assert.True(t, cfg.IsKillSwitchActive())
+			assert.NotNil(t, cfg.StatusNotifications())
+		})
+	}
 }
 
 // Steps that change config.yaml run back to back, so each must keep what the

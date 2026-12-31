@@ -56,6 +56,7 @@ func TestNewTemplateWorld(t *testing.T) {
 	assert.Equal(t, "/bin/fullsend", w.CLIBinary)
 	assert.Equal(t, "e2e/behaviour", w.FixturesRoot)
 	assert.Same(t, driver, w.Driver)
+	assert.True(t, w.Clone().UseCommittedFiles)
 	assert.NotNil(t, w.Failures)
 	assert.IsType(t, &scmgh.Driver{}, w.SCM)
 	require.NotNil(t, w.CI)

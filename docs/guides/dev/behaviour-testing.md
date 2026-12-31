@@ -2288,7 +2288,14 @@ suiteRunner := godog.TestSuite{
 
 **`scm.FilesCommitter` optional interface and `scm.CommitFiles`:** `CommitFiles(ctx, owner, repo, message string, files []forge.TreeFile) error` commits several files to the default branch in one commit. The custom harness steps call it through `scm.CommitFiles`. It is a separate interface, not an `scm.Driver` method, so external `scm.Driver` implementations keep compiling. Without it, `scm.CommitFiles` makes one commit per file. When a path is listed twice, the last file wins on every driver. The GitHub and GitLab reference drivers implement it.
 
-**`world.World.RememberCommittedFile` addition:** `RememberCommittedFile(owner, repo, file string, content []byte)` records what the scenario just committed to a file. `CommittedFile` returns it, and `ForgetCommittedFiles` drops every record. Built-in steps that change `.fullsend/config.yaml` or `.fullsend/config.base.yaml` build on the recorded version instead of reading the file again. An external step that commits one of these files itself keeps compiling, but it must call `RememberCommittedFile`. Otherwise the next built-in step undoes its change.
+**Config reads in custom suites.** The default World reads from the forge
+so a direct write by a custom step stays visible. The built-in runners set
+`world.World.UseCommittedFiles` to reuse each scenario's latest committed
+config while the forge catches up. A custom suite can opt in if every writer
+of `.fullsend/config.yaml` and `.fullsend/config.base.yaml` calls
+`RememberCommittedFile(owner, repo, file, content)` after each successful
+commit. `CommittedFile` returns the stored content and `ForgetCommittedFiles`
+clears it between scenarios.
 
 **`world.World.MintProbe` addition:** The new `MintProbe *world.MintProbe` field (with the `world.MintProbe` and `world.MintProbeResult` types) holds the state of the [GitHub mint scope scenarios](#github-mint-scope-scenarios). It is a non-breaking addition. The mint probe steps need a CI driver that implements the optional `ci.RunLister` interface, as the GitHub Actions driver does.
 

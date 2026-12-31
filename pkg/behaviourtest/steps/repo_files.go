@@ -17,8 +17,12 @@ import (
 // it can still serve an older one, and a change built on that would drop what
 // an earlier step added.
 func readRepoFile(ctx context.Context, w *world.World, path string) ([]byte, error) {
-	if data, ok := w.CommittedFile(w.Org, w.RepoName, path); ok {
-		return data, nil
+	// Custom suites can register steps that write through SCM directly.
+	// Their next read must still see those writes.
+	if w.UseCommittedFiles {
+		if data, ok := w.CommittedFile(w.Org, w.RepoName, path); ok {
+			return data, nil
+		}
 	}
 	return w.SCM.GetFileContent(ctx, w.Org, w.RepoName, path)
 }
