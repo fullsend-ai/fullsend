@@ -690,6 +690,16 @@ type pendingCheckpoint struct {
 	// With SharedJira: comments to post on the issue after the commit, such
 	// as why a step stopped for a person.
 	coordComments []coordComment
+
+	// With SharedJira: the steps that ended this cycle, by agent, at the
+	// changelog time every candidate reads alike; a step of the other kind
+	// that waited starts then.
+	stepEnded map[string]time.Time
+
+	// With SharedJira: the steps that stop for a person this cycle. Their
+	// holds stay until the stop is in the changelog, but they no longer
+	// need this repository registered.
+	stopping map[string]bool
 }
 
 // maxRolePriority is the highest value jira.RolePriority can return
@@ -1289,6 +1299,10 @@ func (p *Poller) processIssue(ctx context.Context, issue jira.Issue) (pendingChe
 func (p *Poller) coordinate(ctx context.Context, pc pendingCheckpoint, issue jira.Issue, coord *coordState, records []issueRecord, expiredHolds requestHolds) (pendingCheckpoint, error) {
 	var code codeOutcome
 	if coord != nil {
+		now := time.Now()
+		// The code requests a repo-finder step serves, read before code
+		// gating removes them.
+		asked := labelAddedCode(records)
 		if t, ok := expiredHolds[agentCode]; ok {
 			log.Printf("WARNING: %s: a code request held since %s waited for a target longer than the %s backfill window, so it is dropped; add the request label again once a target is set (ADR 0186)", issue.Key, t.UTC().Format(time.RFC3339), p.opts.FirstPollBackfillWindow)
 		}
@@ -1299,12 +1313,22 @@ func (p *Poller) coordinate(ctx context.Context, pc pendingCheckpoint, issue jir
 			return pendingCheckpoint{}, fmt.Errorf("reading its code targets: %w", err)
 		}
 		switch {
-		case code == codeWaiting && !requestAt.IsZero() && (pc.holds[agentCode].IsZero() || requestAt.Before(pc.holds[agentCode])):
+		case (code == codeWaiting || code == codeUntargeted) && !requestAt.IsZero() && (pc.holds[agentCode].IsZero() || requestAt.Before(pc.holds[agentCode])):
 			pc.holds[agentCode] = requestAt
 		case code == codeHere, code == codeElsewhere:
 			delete(pc.holds, agentCode)
 		}
-		records = p.gateTriage(&pc, issue, coord, records, expiredHolds, time.Now())
+		// A step whose hold expired stops this cycle, and this cycle's
+		// requests of its kind belong to it: they open no new step.
+		p.expireSteps(&pc, issue, coord, expiredHolds, now)
+		if _, expired := expiredHolds[agentTriage]; expired {
+			records = withoutAgent(records, agentTriage)
+		} else {
+			records = p.gateTriage(ctx, &pc, issue, coord, records, now)
+		}
+		if _, expired := expiredHolds[agentRepoFinder]; !expired {
+			records = p.gateRepoFinder(ctx, &pc, issue, coord, records, code, asked, now)
+		}
 	}
 
 	// One poll cycle starts at most one run per agent for an issue: a new
@@ -1326,12 +1350,14 @@ func (p *Poller) coordinate(ctx context.Context, pc pendingCheckpoint, issue jir
 			}
 			code = codeWaiting
 		}
-		// A lead turn whose triage run the cap dropped was not dispatched:
-		// its run is not recorded, so the next cycle dispatches it.
-		key := runKey(agentTriage)
-		if ran, ok := pc.holds[key]; ok && !ran.Equal(pc.holdsWas[key]) &&
-			!slices.ContainsFunc(pc.records, func(r DispatchRecord) bool { return r.Agent == agentTriage }) {
-			delete(pc.holds, key) // an older run is of an earlier turn and counts for nothing
+		// A lead turn whose run the cap dropped was not dispatched: its run
+		// is not recorded, so the next cycle dispatches it.
+		for _, agent := range []string{agentTriage, agentRepoFinder} {
+			key := runKey(agent)
+			if ran, ok := pc.holds[key]; ok && !ran.Equal(pc.holdsWas[key]) &&
+				!slices.ContainsFunc(pc.records, func(r DispatchRecord) bool { return r.Agent == agent }) {
+				delete(pc.holds, key) // an older run is of an earlier turn and counts for nothing
+			}
 		}
 		p.planCandidate(&pc, coord, code)
 	}

@@ -25,13 +25,13 @@ type coordInput struct {
 // labels are on it with a valid author, every turn a repository held the
 // lead, and the labels that are on it but carry no meaning.
 type coordState struct {
-	candidates   map[string]time.Time // repository identity → when its present candidate: label was last added by the shared account
-	targets      map[string]time.Time // repository identity → when its present target: label was last added by the shared account
-	forceTargets map[string]time.Time // repository identity → when its present force-target: label was last added by a person
-	leads        []leadTurn           // every lead: addition by the shared account, oldest first
-	retries      map[string]time.Time // value → when its present retry: label was last added by the shared account
-	needsHuman   map[string]time.Time // agent → the last addition of fs:<agent>:needs-human, by anyone, whether or not it is still on
-	ignored      []ignoredLabel       // present coordination labels whose last addition had the wrong author
+	candidates   map[string]time.Time   // repository identity → when its present candidate: label was last added by the shared account
+	targets      map[string]time.Time   // repository identity → when its present target: label was last added by the shared account
+	forceTargets map[string]time.Time   // repository identity → when its present force-target: label was last added by a person
+	leads        []leadTurn             // every lead: addition by the shared account, oldest first
+	retries      map[string]time.Time   // value → when its present retry: label was last added by the shared account
+	needsHuman   map[string][]time.Time // agent → every addition of fs:<agent>:needs-human, by anyone, oldest first, whether or not it is still on
+	ignored      []ignoredLabel         // present coordination labels whose last addition had the wrong author
 }
 
 // leadTurn is one addition of a lead: label by the shared account and what
@@ -80,7 +80,7 @@ func deriveCoordState(in coordInput) coordState {
 		targets:      map[string]time.Time{},
 		forceTargets: map[string]time.Time{},
 		retries:      map[string]time.Time{},
-		needsHuman:   map[string]time.Time{},
+		needsHuman:   map[string][]time.Time{},
 	}
 
 	type timed struct {
@@ -119,7 +119,7 @@ func deriveCoordState(in coordInput) coordState {
 	var changes []labelChange
 	for _, label := range createdWith {
 		if agent, ok := parseNeedsHumanLabel(label); ok && !in.created.IsZero() {
-			st.needsHuman[agent] = in.created // a stop asked for at creation, by anyone
+			st.needsHuman[agent] = append(st.needsHuman[agent], in.created) // a stop asked for at creation, by anyone
 		}
 		if kind, repo, ok := parseCoordLabel(label); ok {
 			changes = append(changes, labelChange{kind: kind, repo: repo, label: label, added: true, at: in.created, by: in.creator, creation: true})
@@ -132,7 +132,7 @@ func deriveCoordState(in coordInput) coordState {
 			}
 			for _, ev := range diffLabels(item.FromString, item.ToString, JiraEvent{}) {
 				if agent, ok := parseNeedsHumanLabel(ev.ChangedLabel); ok && ev.LabelAction == "added" {
-					st.needsHuman[agent] = t.at
+					st.needsHuman[agent] = append(st.needsHuman[agent], t.at)
 				}
 				kind, repo, ok := parseCoordLabel(ev.ChangedLabel)
 				if !ok {
@@ -228,4 +228,16 @@ func (st *coordState) candidateAt(repo string) (time.Time, bool) {
 	}
 	t, ok := st.candidates[repo]
 	return t, ok
+}
+
+// stoppedSince returns the first addition of fs:<agent>:needs-human at or
+// after t: the moment a step of agent that started at t stopped, the same
+// for every candidate however often the label was added again later.
+func (st *coordState) stoppedSince(agent string, t time.Time) (time.Time, bool) {
+	for _, at := range st.needsHuman[agent] {
+		if !at.Before(t) {
+			return at, true
+		}
+	}
+	return time.Time{}, false
 }

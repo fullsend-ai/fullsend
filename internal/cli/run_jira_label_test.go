@@ -108,7 +108,7 @@ func TestRemoveJiraRequestLabel(t *testing.T) {
 	botAdded["actor"] = map[string]any{"kind": "bot"}
 	comment := map[string]any{"source": map[string]any{"system": "jira"}, "transition": map[string]any{"kind": "comment_added"}}
 	for _, tc := range []struct {
-		name, runLabel, want                string
+		name, runLabel, want, agent         string
 		event                               map[string]any
 		onIssue, fail                       bool
 		missingIdentity, missingCredentials bool
@@ -132,6 +132,8 @@ func TestRemoveJiraRequestLabel(t *testing.T) {
 		{name: "label on another transition", event: labelEvent("jira", "comment_added", "added", "ready-to-code"), noRequests: true},
 		{name: "github label", event: labelEvent("github", "label_changed", "added", "ready-to-code"), noRequests: true},
 		{name: "no event", noRequests: true},
+		{name: "repo-finder keeps the code request", agent: "repo-finder", event: added, onIssue: true, noRequests: true,
+			want: `Jira request label "ready-to-code" stays on the issue: repo-finder chooses where code runs`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			requests, writes := 0, 0
@@ -189,7 +191,7 @@ func TestRemoveJiraRequestLabel(t *testing.T) {
 				opts.trackerProject = ""
 			}
 			var out bytes.Buffer
-			removeJiraRequestLabel(context.Background(), tracking, opts, tc.event, ui.New(&out))
+			removeJiraRequestLabel(context.Background(), tracking, tc.agent, opts, tc.event, ui.New(&out))
 			if tc.want == "" {
 				require.Empty(t, out.String())
 			} else {

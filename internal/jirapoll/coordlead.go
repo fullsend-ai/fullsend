@@ -1,6 +1,7 @@
 package jirapoll
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -67,18 +68,18 @@ func released(t leadTurn) bool {
 	return t.removedBySelf && !t.removedAt.IsZero() && t.removedAt.Before(t.addedAt.Add(leaseDuration))
 }
 
-// evalStep reads the step of agent that a request made at request opened,
-// at now, from the issue's coordination state (ADR 0186 items 2 and 3).
+// evalStep reads the step of agent that started at request, at now, from
+// the issue's coordination state (ADR 0186 items 2 and 3).
 // Candidates register for registrationWindow; after that, the earliest
 // lead: label the shared account added leads for leaseDuration. A lead:
 // added while another lease is live never leads. A lease removed by the
 // shared account before it ends is a release, and the step is done; any
 // other end is a failed turn. The step stops for a person once
-// fs:<agent>:needs-human is added after the request, and must stop after
+// fs:<agent>:needs-human is first added after the request, and must stop after
 // maxFailedTurns failed turns. Lead turns from before registration closed
 // belong to earlier requests and count for nothing.
 func evalStep(st *coordState, agent string, request, now time.Time, self string) stepView {
-	if t, ok := st.needsHuman[agent]; ok && !t.Before(request) {
+	if t, ok := st.stoppedSince(agent, request); ok {
 		return stepView{state: stepStopped, ended: t}
 	}
 	regClose := request.Add(registrationWindow)
@@ -135,27 +136,29 @@ func evalStep(st *coordState, agent string, request, now time.Time, self string)
 // its own budget, that a lead's lease must still cover.
 const runSetupMargin = 10 * time.Minute
 
-// gateTriage applies the triage step of a shared issue to the cycle's
-// records (ADR 0186 items 2 and 3). Triage runs only in the lead, in two
-// cycles: after registration closes, a registered candidate that finds no
-// live lease adds its lead: label after the commit; a later cycle that
-// finds that label the earliest live lease dispatches triage once for the
-// turn, if the rest of the lease covers the run, and records the turn in
-// the holds with the commit, so a turn whose dispatch did not happen
-// dispatches again and a repository that lost the race never does. The
-// triage request stays held while the step is open, so a later lead can run
-// it again; it is released when the step is done or stops. A new triage
-// request after a finished step opens a new step; requests during an open
-// step join it. A step that cannot finish stops with fs:triage:needs-human
-// and a comment.
-func (p *Poller) gateTriage(pc *pendingCheckpoint, issue jira.Issue, st *coordState, records []issueRecord, expiredHolds requestHolds, now time.Time) []issueRecord {
-	kept := withoutAgent(records, agentTriage)
-	if t, ok := expiredHolds[agentTriage]; ok {
-		// The step's requests, including any of this cycle, end with it;
-		// the comment asks for a new request.
-		p.stopTriage(pc, issue, st, t, fmt.Sprintf("the step opened at %s was not done within the %s backfill window", t.UTC().Format(time.RFC3339), p.opts.FirstPollBackfillWindow), now)
-		return kept
+// stepStart returns when the step of agent started: its request, or, for
+// a step that waited for the other step, when that step ended
+// (startKey). repo-finder's hold is its start.
+func stepStart(h requestHolds, agent string) time.Time {
+	start := h[agent]
+	if s, ok := h[startKey(agent)]; ok && s.After(start) {
+		start = s
 	}
+	return start
+}
+
+// gateTriage applies the triage step of a shared issue to the cycle's
+// records (ADR 0186 items 2 and 3). Triage runs only in the lead (see
+// driveStep). The triage request stays held while the step is open, so a
+// later lead can run it again; it is released when the step is done or
+// stops. A new triage request after a finished step opens a new step;
+// requests during an open step join it. One step is open per issue,
+// because a lead: label names no step: a triage request that comes while
+// the repo-finder step is open waits, and its step starts when that step
+// ends.
+func (p *Poller) gateTriage(ctx context.Context, pc *pendingCheckpoint, issue jira.Issue, st *coordState, records []issueRecord, now time.Time) []issueRecord {
+	kept := withoutAgent(records, agentTriage)
+	_, finderOpen := pc.holds[agentRepoFinder]
 	request, held := pc.holds[agentTriage]
 	var asked []time.Time // the times of this cycle's triage records
 	for _, r := range records {
@@ -166,93 +169,122 @@ func (p *Poller) gateTriage(pc *pendingCheckpoint, issue jira.Issue, st *coordSt
 	slices.SortFunc(asked, time.Time.Compare)
 	if !held {
 		if len(asked) == 0 {
-			p.cleanOwnLead(pc, st, nil, now)
+			if !finderOpen { // an open repo-finder step cleans up its own lead
+				p.cleanOwnLead(pc, st, false, now)
+			}
 			return records
 		}
 		request = asked[0]
 		delete(pc.holds, runKey(agentTriage)) // a new step has had no run
+		delete(pc.holds, startKey(agentTriage))
+	}
+	if finderOpen {
+		pc.holds[agentTriage] = request
+		log.Printf("%s: a triage request waits for the open repo-finder step; one step runs at a time (ADR 0186)", issue.Key)
+		return kept
 	}
 
-	v := evalStep(st, agentTriage, request, now, p.selfRepoID)
+	start := stepStart(pc.holds, agentTriage)
+	if start.Before(request) {
+		start = request
+	}
+	v := evalStep(st, agentTriage, start, now, p.selfRepoID)
 	if v.state == stepDone || v.state == stepStopped {
 		// A request after the step ended opens a new step.
 		if i := slices.IndexFunc(asked, func(t time.Time) bool { return t.After(v.ended) }); i >= 0 {
-			request = asked[i]
+			request, start = asked[i], asked[i]
 			delete(pc.holds, runKey(agentTriage)) // a new step has had no run
-			v = evalStep(st, agentTriage, request, now, p.selfRepoID)
+			delete(pc.holds, startKey(agentTriage))
+			v = evalStep(st, agentTriage, start, now, p.selfRepoID)
 		}
 	}
+	if v.state != stepDone && v.state != stepStopped {
+		pc.holds[agentTriage] = request
+	}
+	run := slices.DeleteFunc(slices.Clone(records), func(r issueRecord) bool { return r.record.Agent != agentTriage || r.at.Before(request) })
+	return append(kept, p.driveStep(ctx, pc, issue, st, agentTriage, start, v, run, now)...)
+}
 
+// driveStep applies the open step of agent that started at start, read as
+// v, to the cycle, and returns the records its lead dispatches (ADR 0186
+// items 2, 3 and 7). The lead runs in two cycles: after registration
+// closes, a registered candidate that may lead and finds no live lease
+// adds its lead: label after the commit; a later cycle that finds that
+// label the earliest live lease dispatches run once for the turn, if the
+// rest of the lease covers it, and records the turn in the holds with the
+// commit, so a turn whose dispatch did not happen dispatches again and a
+// repository that lost the race never does. A step that cannot finish
+// stops with fs:<agent>:needs-human and a comment; it stays open until the
+// label's addition is in the changelog, so every candidate reads the same
+// end.
+func (p *Poller) driveStep(ctx context.Context, pc *pendingCheckpoint, issue jira.Issue, st *coordState, agent string, start time.Time, v stepView, run []issueRecord, now time.Time) []issueRecord {
 	switch v.state {
 	case stepDone, stepStopped:
-		p.endStep(pc, st, now)
-		return kept
+		p.closeStep(pc, st, agent, v.ended, now)
+		return nil
 	case stepExhausted:
-		p.stopTriage(pc, issue, st, request, v.reason, now)
-		return kept
-	}
-	pc.holds[agentTriage] = request
-	run := slices.DeleteFunc(slices.Clone(records), func(r issueRecord) bool { return r.record.Agent != agentTriage || r.at.Before(request) })
-
-	switch v.state {
+		p.stopStep(pc, issue, st, agent, start, v.reason)
+		return nil
 	case stepRegistering:
-		p.cleanOwnLead(pc, st, &leadTurn{}, now)
-		return kept
+		p.cleanOwnLead(pc, st, true, now)
+		return nil
 	case stepOtherLeads:
-		p.cleanOwnLead(pc, st, &v.leader, now)
-		return kept
+		p.cleanOwnLead(pc, st, true, now)
+		return nil
 	case stepLeading:
-		if ran, ok := pc.holds[runKey(agentTriage)]; ok && ran.Equal(v.leader.addedAt) {
-			return kept // this turn's run was dispatched
+		key := runKey(agent)
+		if ran, ok := pc.holds[key]; ok && ran.Equal(v.leader.addedAt) {
+			return nil // this turn's run was dispatched
 		}
 		if len(run) == 0 {
-			log.Printf("WARNING: %s: this repository leads the triage step, but its request of %s could not be read again; it waits", issue.Key, request.UTC().Format(time.RFC3339))
-			return kept
+			log.Printf("WARNING: %s: this repository leads the %s step, but its request of %s could not be read again; it waits", issue.Key, agent, start.UTC().Format(time.RFC3339))
+			return nil
 		}
 		left := leaseEnd(v.leader).Sub(now)
 		for _, r := range run {
 			if need := runNeeds(r.record); need > left {
-				log.Printf("WARNING: %s: the %s left of this repository's triage lease does not cover a run of up to %s; it waits for the next turn", issue.Key, left.Round(time.Minute), need)
-				return kept
+				log.Printf("WARNING: %s: the %s left of this repository's %s lease does not cover a run of up to %s; it waits for the next turn", issue.Key, left.Round(time.Minute), agent, need)
+				return nil
 			}
 		}
 		// Each run carries its turn, which it confirms before it writes
 		// (CheckLease), so a run that starts late never writes for a
 		// newer turn.
 		for i := range run {
-			payload, err := withRunTurn(run[i].record.EventPayload, agentTriage, request, v.leader.addedAt)
+			payload, err := withRunTurn(run[i].record.EventPayload, agent, start, v.leader.addedAt)
 			if err != nil {
-				log.Printf("WARNING: %s: the triage run cannot name its lead turn: %v; it waits", issue.Key, err)
-				return kept
+				log.Printf("WARNING: %s: the %s run cannot name its lead turn: %v; it waits", issue.Key, agent, err)
+				return nil
 			}
 			run[i].record.EventPayload = payload
 		}
-		pc.holds[runKey(agentTriage)] = v.leader.addedAt
-		log.Printf("%s: this repository leads the triage step (turn %d) and starts triage", issue.Key, v.failed+1)
-		return append(kept, run...)
+		pc.holds[key] = v.leader.addedAt
+		log.Printf("%s: this repository leads the %s step (turn %d) and starts %s", issue.Key, agent, v.failed+1, agent)
+		return run
 	}
 
-	// No lease is live. Only a registered candidate may take the lead; this
-	// repository registers now and may lead later, unless no repository has
-	// taken the lead for a whole lease.
-	if _, registered := st.candidateAt(p.selfRepoID); !registered {
+	// No lease is live. Only a registered candidate that may lead takes
+	// the lead; this repository registers now and may lead later, unless
+	// no repository has taken the lead for a whole lease.
+	_, registered := st.candidateAt(p.selfRepoID)
+	if !registered || !p.mayLead(ctx, agent, st, start.Add(registrationWindow)) {
 		if v.overdue {
-			p.stopTriage(pc, issue, st, request, "no eligible repository took the lead within one lease", now)
+			p.stopStep(pc, issue, st, agent, start, "no eligible repository took the lead within one lease")
 		}
-		return kept
+		return nil
 	}
 	for _, r := range run {
 		if need := runNeeds(r.record); need > leaseDuration {
-			p.stopTriage(pc, issue, st, request, fmt.Sprintf("a triage run can take up to %s, longer than the %s lead lease", need, leaseDuration), now)
-			return kept
+			p.stopStep(pc, issue, st, agent, start, fmt.Sprintf("a %s run can take up to %s, longer than the %s lead lease", agent, need, leaseDuration))
+			return nil
 		}
 	}
 	p.takeLead(pc, st)
-	log.Printf("%s: this repository takes the triage lead (turn %d)", issue.Key, v.failed+1)
+	log.Printf("%s: this repository takes the %s lead (turn %d)", issue.Key, agent, v.failed+1)
 	if v.failed > 0 {
 		p.markRetry(pc, st, v.failed)
 	}
-	return kept
+	return nil
 }
 
 // unknownRunMinutes is the budget runNeeds assumes for a record that does
@@ -270,12 +302,49 @@ func runNeeds(r DispatchRecord) time.Duration {
 	return time.Duration(minutes)*time.Minute + runSetupMargin
 }
 
-// endStep releases the triage step's request and run, and cleans up this
+// endStep releases the holds of agent's step, and cleans up this
 // repository's lead: label.
-func (p *Poller) endStep(pc *pendingCheckpoint, st *coordState, now time.Time) {
-	delete(pc.holds, agentTriage)
-	delete(pc.holds, runKey(agentTriage))
-	p.cleanOwnLead(pc, st, nil, now)
+func (p *Poller) endStep(pc *pendingCheckpoint, st *coordState, agent string, now time.Time) {
+	delete(pc.holds, agent)
+	delete(pc.holds, runKey(agent))
+	delete(pc.holds, startKey(agent))
+	p.cleanOwnLead(pc, st, false, now)
+}
+
+// closeStep ends agent's step, which ended at ended: a time in the issue's
+// changelog that every candidate reads alike. A step of the other kind
+// that waits for it starts then, no earlier than its own request.
+func (p *Poller) closeStep(pc *pendingCheckpoint, st *coordState, agent string, ended, now time.Time) {
+	p.endStep(pc, st, agent, now)
+	if pc.stepEnded == nil {
+		pc.stepEnded = map[string]time.Time{}
+	}
+	pc.stepEnded[agent] = ended
+	if agent == agentRepoFinder {
+		if _, waiting := pc.holds[agentTriage]; waiting && ended.After(stepStart(pc.holds, agentTriage)) {
+			pc.holds[startKey(agentTriage)] = ended
+		}
+	}
+}
+
+// expireSteps stops the steps whose holds expired this cycle before either
+// step is gated, so a triage step that waited for repo-finder is gated from
+// when that step ended.
+func (p *Poller) expireSteps(pc *pendingCheckpoint, issue jira.Issue, st *coordState, expiredHolds requestHolds, now time.Time) {
+	for _, agent := range []string{agentRepoFinder, agentTriage} {
+		if t, ok := expiredHolds[agent]; ok {
+			p.expireStep(pc, issue, st, agent, t, now)
+		}
+	}
+}
+
+// expireStep stops agent's step, held since held and not done within the
+// backfill window, and ends it: its hold has expired. The comment asks for
+// a new request. The step ends when its hold expired, a time every
+// candidate reads alike, so a waiting step of the other kind starts then.
+func (p *Poller) expireStep(pc *pendingCheckpoint, issue jira.Issue, st *coordState, agent string, held, now time.Time) {
+	p.stopStep(pc, issue, st, agent, held, fmt.Sprintf("the step held since %s was not done within the %s backfill window", held.UTC().Format(time.RFC3339), p.opts.FirstPollBackfillWindow))
+	p.closeStep(pc, st, agent, held.Add(p.opts.FirstPollBackfillWindow), now)
 }
 
 // takeLead queues this repository's lead: label for after the commit,
@@ -305,19 +374,14 @@ func ownLeadTurn(st *coordState, repo string) (leadTurn, bool) {
 }
 
 // cleanOwnLead removes this repository's lead: label after the commit when
-// it no longer holds a lease: a turn that ended, or one added while
-// another lease was live. live is the step's live lease; nil means no
-// step is open, and then a turn still within its lease stays, so a run in
-// progress can finish and release it.
-func (p *Poller) cleanOwnLead(pc *pendingCheckpoint, st *coordState, live *leadTurn, now time.Time) {
+// it no longer holds a lease. Within an open step that this repository
+// does not lead (open), any lead: label of its own is a turn that ended or
+// one added while another lease was live. With no step open, a turn still
+// within its lease stays, so a run in progress can finish and release it.
+func (p *Poller) cleanOwnLead(pc *pendingCheckpoint, st *coordState, open bool, now time.Time) {
 	own, ok := ownLeadTurn(st, p.selfRepoID)
-	switch {
-	case !ok:
+	if !ok || (!open && leaseEnd(own).After(now)) {
 		return
-	case live == nil && leaseEnd(own).After(now):
-		return
-	case live != nil && live.repo == p.selfRepoID && live.removedAt.IsZero():
-		return // this repository's lease is live
 	}
 	pc.coordWrites = append(pc.coordWrites, coordWrite{kind: coordLead})
 }
@@ -340,26 +404,31 @@ func (p *Poller) markRetry(pc *pendingCheckpoint, st *coordState, failed int) {
 // a stop, with the step it stopped (ADR 0186 item 3).
 const stopProperty = "fullsend.coordination.stopped"
 
-// stopStep stops the step of agent opened at request for a person (ADR 0186
-// item 3): it posts a comment that says why and then adds
+// stopStep stops the step of agent that started at start for a person (ADR
+// 0186 item 3): it posts a comment that says why and then adds
 // fs:<agent>:needs-human, after the commit, and logs a WARNING. The comment
 // carries the step in stopProperty and goes first, so a failed label write
 // never leaves a stop unexplained, and a step that was explained already is
-// not explained again (see writeCoordLabels). A label left on the issue
-// from an earlier step is removed and added again, so the stop is recorded
-// for this step. Callers keep the step open until the stop is recorded
-// (stopRecorded), so a stop whose writes failed is made again.
-func (p *Poller) stopStep(pc *pendingCheckpoint, issue jira.Issue, agent string, request time.Time, reason string) {
+// not explained again (see postStopComments). A label still on the issue
+// from an earlier step is removed and added again, so the changelog records
+// when this step stopped. The step stays open until that addition is in the
+// changelog, so a stop whose writes failed is made again.
+func (p *Poller) stopStep(pc *pendingCheckpoint, issue jira.Issue, st *coordState, agent string, start time.Time, reason string) {
 	label := needsHumanLabel(agent)
+	if pc.stopping == nil {
+		pc.stopping = map[string]bool{}
+	}
+	pc.stopping[agent] = true
 	log.Printf("WARNING: %s: the shared %s step stops for a person: %s; adding %s (ADR 0186)", issue.Key, agent, reason, label)
-	value, _ := json.Marshal(stopMark{Agent: agent, Step: request.UTC().Format(time.RFC3339Nano), Reason: reason})
+	value, _ := json.Marshal(stopMark{Agent: agent, Step: start.UTC().Format(time.RFC3339Nano), Reason: reason})
 	pc.coordComments = append(pc.coordComments, coordComment{
 		stopLabel:  label,
 		body:       stopCommentBody(agent, reason),
 		properties: []jira.CommentProperty{{Key: stopProperty, Value: value}},
 	})
-	if slices.ContainsFunc(issue.Fields.Labels, func(l string) bool { a, ok := parseNeedsHumanLabel(l); return ok && a == agent }) {
-		pc.coordWrites = append(pc.coordWrites, coordWrite{label: label})
+	if i := slices.IndexFunc(issue.Fields.Labels, func(l string) bool { a, ok := parseNeedsHumanLabel(l); return ok && a == agent }); i >= 0 {
+		pc.coordWrites = append(pc.coordWrites, coordWrite{label: issue.Fields.Labels[i]}, coordWrite{label: label, add: true})
+		return
 	}
 	pc.coordWrites = append(pc.coordWrites, coordWrite{label: label, add: true})
 }
@@ -367,26 +436,6 @@ func (p *Poller) stopStep(pc *pendingCheckpoint, issue jira.Issue, agent string,
 // stopCommentBody is the comment that explains the stop of agent's step.
 func stopCommentBody(agent, reason string) string {
 	return fmt.Sprintf("Fullsend stopped the %s step for this issue and needs a person: %s. Ask for %s again to start a new step.", agent, reason, agent)
-}
-
-// stopRecorded reports whether the step of agent opened at request is
-// stopped on the issue: fs:<agent>:needs-human was added after it.
-func stopRecorded(st *coordState, agent string, request time.Time) bool {
-	t, ok := st.needsHuman[agent]
-	return ok && !t.Before(request)
-}
-
-// stopTriage stops the triage step opened at request, or ends it once its
-// stop is recorded.
-func (p *Poller) stopTriage(pc *pendingCheckpoint, issue jira.Issue, st *coordState, request time.Time, reason string, now time.Time) {
-	if stopRecorded(st, agentTriage, request) {
-		p.endStep(pc, st, now)
-		return
-	}
-	p.stopStep(pc, issue, agentTriage, request, reason)
-	pc.holds[agentTriage] = request
-	delete(pc.holds, runKey(agentTriage))
-	p.cleanOwnLead(pc, st, nil, now)
 }
 
 // stopMark is the value of stopProperty.

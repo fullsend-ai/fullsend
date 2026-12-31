@@ -235,7 +235,7 @@ func TestDeriveCoordState_NeedsHumanAtCreation(t *testing.T) {
 		current: []string{"fs:triage:needs-human", "ready-for-triage"},
 		selfID:  selfAccount,
 	})
-	if got := st.needsHuman[agentTriage]; !got.Equal(coordT0) {
+	if got := st.needsHuman[agentTriage]; len(got) != 1 || !got[0].Equal(coordT0) {
 		t.Errorf("needsHuman[triage] = %v, want the creation time", got)
 	}
 	if v := evalStep(&st, agentTriage, coordT0, coordT0.Add(time.Hour), selfRepo); v.state != stepStopped {

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -161,7 +162,7 @@ func (p *Poller) writeCoordLabels(ctx context.Context, pending, committed []pend
 			if w.afterCommit && !done[pc.issueKey] {
 				continue
 			}
-			if w.label != "" && blocked[w.label] {
+			if w.label != "" && blocked[strings.ToLower(w.label)] {
 				continue
 			}
 			label := w.label
@@ -222,8 +223,8 @@ func (p *Poller) writeCoordLabels(ctx context.Context, pending, committed []pend
 
 // postStopComments posts the stop comments of pc (see stopStep) before
 // their labels are written, and returns the labels not to write: those
-// whose comment could not be posted, so the stop is not recorded without
-// its explanation and the next cycle makes it again. A step the shared
+// whose comment could not be posted, lowercase, so the stop is not recorded
+// without its explanation and the next cycle makes it again. A step the shared
 // account already explained, by a comment that carries the step in
 // stopProperty, is not explained again.
 func (p *Poller) postStopComments(ctx context.Context, pc pendingCheckpoint) map[string]bool {
@@ -236,7 +237,7 @@ func (p *Poller) postStopComments(ctx context.Context, pc pendingCheckpoint) map
 		}
 		if ctx.Err() != nil {
 			log.Printf("WARNING: commenting on %s: no time was left (%v)", pc.issueKey, ctx.Err())
-			blocked[c.stopLabel] = true
+			blocked[strings.ToLower(c.stopLabel)] = true
 			continue
 		}
 		if !listed {
@@ -246,7 +247,7 @@ func (p *Poller) postStopComments(ctx context.Context, pc pendingCheckpoint) map
 			cancel()
 			if err != nil {
 				log.Printf("WARNING: listing the comments of %s to explain a stop failed: %v; the stop is made again next cycle", pc.issueKey, err)
-				blocked[c.stopLabel] = true
+				blocked[strings.ToLower(c.stopLabel)] = true
 				continue
 			}
 			listed = true
@@ -259,7 +260,7 @@ func (p *Poller) postStopComments(ctx context.Context, pc pendingCheckpoint) map
 		cancel()
 		if err != nil {
 			log.Printf("WARNING: commenting on %s failed: %v; %s is not added, and the stop is made again next cycle", pc.issueKey, err, c.stopLabel)
-			blocked[c.stopLabel] = true
+			blocked[strings.ToLower(c.stopLabel)] = true
 		}
 	}
 	return blocked
@@ -343,10 +344,11 @@ func keySet(m map[string]time.Time) map[string]bool {
 type codeOutcome int
 
 const (
-	codeNone      codeOutcome = iota // no code request among the records
-	codeWaiting                      // no code target yet, or an invalid repository field
-	codeElsewhere                    // targets are set and this repository is not one
-	codeHere                         // this repository is a code target
+	codeNone       codeOutcome = iota // no code request among the records
+	codeWaiting                       // an invalid repository field: a person must correct it
+	codeUntargeted                    // no code target yet: repo-finder chooses one
+	codeElsewhere                     // targets are set and this repository is not one
+	codeHere                          // this repository is a code target
 )
 
 // gateCodeRecords keeps a code record only when this repository is a code
@@ -372,7 +374,7 @@ func (p *Poller) gateCodeRecords(ctx context.Context, issueKey string, st *coord
 	case targets.source == "":
 		log.Printf("%s: a code request waits for a target; code runs only in repositories named by force-target:, the repository field or target: (ADR 0186)", issueKey)
 		warnUnholdable(issueKey, requestAt)
-		return withoutAgent(records, agentCode), codeWaiting, requestAt, nil
+		return withoutAgent(records, agentCode), codeUntargeted, requestAt, nil
 	case !targets.repos[p.selfRepoID]:
 		log.Printf("%s: this repository is not a code target (targets from %s), so the code request starts nothing here", issueKey, targets.source)
 		return withoutAgent(records, agentCode), codeElsewhere, requestAt, nil
@@ -394,6 +396,19 @@ func firstLabelAddedCode(records []issueRecord) *issueRecord {
 	return first
 }
 
+// labelAddedCode returns copies of the code records label additions made,
+// oldest first.
+func labelAddedCode(records []issueRecord) []issueRecord {
+	var out []issueRecord
+	for _, r := range records {
+		if isCodeRecord(r) && r.eventType == "label_changed" && r.labelAction == "added" {
+			out = append(out, r)
+		}
+	}
+	slices.SortStableFunc(out, func(a, b issueRecord) int { return a.at.Compare(b.at) })
+	return out
+}
+
 // warnUnholdable logs a WARNING when a code request that waits for a target
 // cannot be held: only a label addition stays in the changelog to be read
 // again, not, for example, the opened event of an issue created with the
@@ -412,13 +427,23 @@ func heldCodeDropped(gated []issueRecord, kept []DispatchRecord) bool {
 
 // planCandidate queues the write of this repository's candidate: label
 // (ADR 0186 item 2). The label is needed while this repository has a step
-// open for the issue, which is while it holds a request. A step that needs
+// open for the issue, which is while it holds a request or an open
+// repo-finder step. A step that needs
 // it registers the repository; once nothing needs it, the repository
 // removes it: after the commit when it dispatches code as a target, so a
 // failed commit keeps the label for the replay, and otherwise right away.
+// The hold of a step that stops this cycle registers nothing; a code
+// request that a stopped repo-finder step served stays held, and keeps the
+// repository registered, until a target is set or it expires.
 func (p *Poller) planCandidate(pc *pendingCheckpoint, st *coordState, code codeOutcome) {
 	_, registered := st.candidateAt(p.selfRepoID)
-	needed := !pc.holds.earliest().IsZero()
+	holds := pc.holds
+	if len(pc.stopping) > 0 && !registered {
+		holds = maps.Clone(pc.holds)
+		maps.DeleteFunc(holds, func(key string, _ time.Time) bool { return pc.stopping[key] })
+	}
+	_, finder := holds[agentRepoFinder]
+	needed := finder || !holds.earliest().IsZero()
 	switch {
 	case needed && !registered:
 		// A present candidate: label that another account added last is
