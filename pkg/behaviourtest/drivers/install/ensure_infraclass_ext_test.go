@@ -1,6 +1,7 @@
 package install_test
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -99,6 +100,65 @@ func TestInfraClassLeaseLostStaysScenario(t *testing.T) {
 	assert.Equal(t, behaviourfail.Scenario, failclass.Classify(err),
 		"lease races stay scenario-classified by design (D3): a retry cannot clear a replaced slot")
 	assert.False(t, behaviourfail.Is(err), "errLeaseLost is deliberately unmarked")
+}
+
+// TestInfraClassOwnershipCheckFailure pins #10813: an ownership check that
+// fails instead of answering still blocks the write, but is not a lease
+// race, so it classifies by the check's own error — infrastructure for a
+// GitHub 5xx or rate limit — while a confirmed loss stays scenario (D3).
+func TestInfraClassOwnershipCheckFailure(t *testing.T) {
+	tests := map[string]struct {
+		owns           bool
+		checkErr       error
+		wantClass      behaviourfail.Class
+		wantUnverified bool
+		wantMsg        string
+	}{
+		"server 503 is infra": {
+			checkErr:       fmt.Errorf("get repo: %w", &gh.APIError{StatusCode: http.StatusServiceUnavailable, Message: "retryable error after 5 attempts"}),
+			wantClass:      behaviourfail.Infrastructure,
+			wantUnverified: true,
+			wantMsg:        "org/test-repo-01 before trace configuration: could not verify slot repo is still this lease's: get repo:",
+		},
+		"rate limit 429 is infra": {
+			checkErr:       &gh.APIError{StatusCode: http.StatusTooManyRequests, Message: "too many requests"},
+			wantClass:      behaviourfail.Infrastructure,
+			wantUnverified: true,
+			wantMsg:        "could not verify",
+		},
+		"permission 403 stays scenario": {
+			checkErr:       &gh.APIError{StatusCode: http.StatusForbidden, Message: "resource not accessible by integration"},
+			wantClass:      behaviourfail.Scenario,
+			wantUnverified: true,
+			wantMsg:        "could not verify",
+		},
+		"context deadline stays scenario": {
+			checkErr:       context.DeadlineExceeded,
+			wantClass:      behaviourfail.Scenario,
+			wantUnverified: true,
+			wantMsg:        "could not verify",
+		},
+		"confirmed loss stays scenario": {
+			owns:      false,
+			wantClass: behaviourfail.Scenario,
+			wantMsg:   "org/test-repo-01 before trace configuration: slot repo is no longer this lease's",
+		},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			err := install.RequireOwnershipForTest(tc.owns, tc.checkErr)
+			require.Error(t, err, "the write is blocked whether ownership is lost or unverifiable")
+			assert.Equal(t, tc.wantClass, failclass.Classify(err))
+			assert.Equal(t, tc.wantUnverified, install.IsLeaseUnverifiedForTest(err))
+			assert.Equal(t, !tc.wantUnverified, install.IsLeaseLostForTest(err),
+				"only a confirmed loss carries errLeaseLost")
+			assert.False(t, behaviourfail.Is(err), "neither form is behaviourfail-marked")
+			assert.Contains(t, err.Error(), tc.wantMsg)
+			if tc.checkErr != nil {
+				require.ErrorIs(t, err, tc.checkErr, "the check's error is kept in the chain")
+			}
+		})
+	}
 }
 
 func TestInfraClassForkReplacedStaysScenario(t *testing.T) {

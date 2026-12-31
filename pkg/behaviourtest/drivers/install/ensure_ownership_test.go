@@ -74,8 +74,10 @@ func TestEnsureRepo_FailsClosedWhenOwnershipUnverifiable(t *testing.T) {
 	err := e.EnsureRepo(context.Background(), "org", "test-repo-unverifiable", func(context.Context) (bool, error) {
 		return false, assert.AnError
 	})
-	require.ErrorIs(t, err, errLeaseLost)
+	require.ErrorIs(t, err, errLeaseUnverified)
+	require.NotErrorIs(t, err, errLeaseLost, "an unverifiable check is not a confirmed loss")
 	require.ErrorIs(t, err, assert.AnError, "the verification failure is kept in the chain")
+	assert.Contains(t, err.Error(), "could not verify")
 	assert.Zero(t, setups.Load())
 }
 
@@ -102,7 +104,8 @@ func TestEnsureRepo_ForkOwnershipUnverifiableFailsClosed(t *testing.T) {
 	err := e.EnsureRepo(context.Background(), "org", "test-repo-fork-unverifiable", func(context.Context) (bool, error) {
 		return false, assert.AnError
 	})
-	require.ErrorIs(t, err, errLeaseLost)
+	require.ErrorIs(t, err, errLeaseUnverified)
+	require.NotErrorIs(t, err, errLeaseLost)
 	require.ErrorIs(t, err, assert.AnError)
 	assert.Zero(t, sc.forkDeleteCalled.Load())
 	assert.Zero(t, setups.Load())
@@ -174,7 +177,8 @@ func TestDeleteLeftoverForkOwned_FailClosedWhenOwnershipUnverifiableDuringRetry(
 		}
 		return false, assert.AnError
 	}, true)
-	require.ErrorIs(t, err, errLeaseLost)
+	require.ErrorIs(t, err, errLeaseUnverified)
+	require.NotErrorIs(t, err, errLeaseLost)
 	require.ErrorIs(t, err, assert.AnError)
 	assert.Equal(t, int32(1), deletes.Load())
 }

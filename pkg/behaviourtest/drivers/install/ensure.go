@@ -111,13 +111,14 @@ type ensurer interface {
 	//
 	// The optional stillOwns (at most one is used; none means the caller
 	// needs no verification) reports whether the repository under the
-	// slot's name is still this lease's. EnsureRepo fails closed with
-	// errLeaseLost, before any further write, when it reports false or
-	// cannot verify: before deleting a leftover fork, before the install
-	// hook and before every github setup attempt, including the ones that
-	// follow a read-after-create retry wait. Without that, a slot repo
-	// replaced by another holder while provisioning was delayed would be
-	// installed into (or have its fork deleted).
+	// slot's name is still this lease's. EnsureRepo fails closed, before
+	// any further write, with errLeaseLost when it reports false and with
+	// errLeaseUnverified when it fails: before deleting a leftover fork,
+	// before the install hook and before every github setup attempt,
+	// including the ones that follow a read-after-create retry wait.
+	// Without that, a slot repo replaced by another holder while
+	// provisioning was delayed would be installed into (or have its fork
+	// deleted).
 	EnsureRepo(ctx context.Context, org, repoName string, stillOwns ...OwnerCheck) error
 
 	// ReleaseRepo invalidates the ensure cache for that key and deletes a
@@ -148,17 +149,52 @@ type OwnerCheck func(ctx context.Context) (bool, error)
 var errForkReplaced = errors.New("fork repo gone or replaced")
 
 // errLeaseLost is returned by EnsureRepo when the repository under the
-// slot's name is no longer this lease's (replaced by another holder or
-// gone) or its ownership could not be verified, so provisioning stops
-// before writing to the slot or deleting its fork. It is deliberately
-// not behaviourfail-marked: lease races stay scenario-classified
-// (design D3 of the behaviour-infra-retry change; see its Open
-// Questions).
+// slot's name is confirmed to be no longer this lease's (replaced by
+// another holder or gone), so provisioning stops before writing to the
+// slot or deleting its fork. It is deliberately not behaviourfail-marked:
+// lease races stay scenario-classified (design D3 of the
+// behaviour-infra-retry change; see its Open Questions). An ownership
+// check that fails instead of answering is errLeaseUnverified.
 var errLeaseLost = errors.New("slot repo is no longer this lease's")
 
-// requireOwnership fails closed with errLeaseLost unless stillOwns (when
-// non-nil) reports that the slot repo is still this lease's. step names
-// the write about to be skipped.
+// errLeaseUnverified matches (errors.Is) the error EnsureRepo and the
+// composed driver fail closed with when the ownership check itself fails
+// (a GitHub 5xx, a rate limit, a transport timeout), so ownership is
+// unknown rather than lost. The write is still skipped, but unlike
+// errLeaseLost it is not a lease race: the error is a single chain to the
+// check's error (see leaseUnverifiedError), so failclass classifies it by
+// that cause — infrastructure for a 5xx or rate limit, scenario for
+// anything it does not recognize (#10813).
+var errLeaseUnverified = errors.New("could not verify slot repo is still this lease's")
+
+// leaseUnverifiedError is the errLeaseUnverified failure: where the check
+// ran and the check's error. It wraps only that error (a single %w chain,
+// not a join with an unmarked sentinel), which is what lets failclass see
+// an infrastructure cause; errors.Is still matches errLeaseUnverified.
+type leaseUnverifiedError struct {
+	where string // e.g. "org/repo before github setup"
+	err   error
+}
+
+func (e *leaseUnverifiedError) Error() string {
+	return fmt.Sprintf("%s: %v: %v", e.where, errLeaseUnverified, e.err)
+}
+
+func (e *leaseUnverifiedError) Unwrap() error { return e.err }
+
+func (e *leaseUnverifiedError) Is(target error) bool { return target == errLeaseUnverified }
+
+// isOwnershipFailClosed reports whether err is a fail-closed ownership
+// stop: a confirmed loss (errLeaseLost) or an unverifiable check
+// (errLeaseUnverified). Either way no write was sent past it.
+func isOwnershipFailClosed(err error) bool {
+	return errors.Is(err, errLeaseLost) || errors.Is(err, errLeaseUnverified)
+}
+
+// requireOwnership fails closed unless stillOwns (when non-nil) reports
+// that the slot repo is still this lease's: with errLeaseLost when it
+// reports false, and with errLeaseUnverified (wrapping the check's error)
+// when it fails. step names the write about to be skipped.
 func (e *repoEnsurer) requireOwnership(ctx context.Context, stillOwns OwnerCheck, target, step string) error {
 	return requireOwnership(ctx, stillOwns, target, step)
 }
@@ -172,7 +208,7 @@ func requireOwnership(ctx context.Context, stillOwns OwnerCheck, target, step st
 	}
 	owns, err := stillOwns(ctx)
 	if err != nil {
-		return fmt.Errorf("verifying %s is still this lease's before %s: %w: %w", target, step, errLeaseLost, err)
+		return &leaseUnverifiedError{where: target + " before " + step, err: err}
 	}
 	if !owns {
 		return fmt.Errorf("%s before %s: %w", target, step, errLeaseLost)
@@ -476,8 +512,9 @@ func (e *repoEnsurer) deleteLeftoverFork(ctx context.Context, org, repoName stri
 // lost or unverifiable ownership means. With failClosed false (release)
 // the fork is left alone and nil is returned: the caller is tearing down
 // and the slot's next EnsureRepo cleans it. With failClosed true
-// (provisioning) errLeaseLost is returned, so the caller stops before
-// installing into a slot it no longer holds.
+// (provisioning) errLeaseLost (lost) or errLeaseUnverified (unverifiable)
+// is returned, so the caller stops before installing into a slot it may
+// no longer hold.
 func (e *repoEnsurer) deleteLeftoverForkOwned(ctx context.Context, org, repoName string, stillOwns OwnerCheck, failClosed bool) error {
 	forkName := repoName + "-fork"
 	forkTarget := org + "/" + forkName
@@ -509,7 +546,7 @@ func (e *repoEnsurer) deleteLeftoverForkOwned(ctx context.Context, org, repoName
 		if err != nil {
 			e.logf("[ensure] verifying %s/%s is still this lease's (leaving fork %s alone): %v", org, repoName, forkTarget, err)
 			if failClosed {
-				return fmt.Errorf("verifying %s/%s is still this lease's before deleting fork %s: %w: %w", org, repoName, forkTarget, errLeaseLost, err)
+				return &leaseUnverifiedError{where: fmt.Sprintf("%s/%s before deleting fork %s", org, repoName, forkTarget), err: err}
 			}
 			return nil
 		}
@@ -543,7 +580,7 @@ func (e *repoEnsurer) deleteLeftoverForkOwned(ctx context.Context, org, repoName
 			owns, err := stillOwns(ctx)
 			if err != nil {
 				if failClosed {
-					return fmt.Errorf("re-verifying %s/%s after retry wait: %w: %w", org, repoName, errLeaseLost, err)
+					return &leaseUnverifiedError{where: fmt.Sprintf("re-verifying %s/%s after retry wait", org, repoName), err: err}
 				}
 				return fmt.Errorf("re-verifying %s/%s after retry wait: %w", org, repoName, err)
 			}
@@ -557,8 +594,8 @@ func (e *repoEnsurer) deleteLeftoverForkOwned(ctx context.Context, org, repoName
 		return nil
 	})
 	if err := e.client.DeleteRepo(delCtx, org, forkName); err != nil {
-		if failClosed && errors.Is(err, errLeaseLost) {
-			return err // ownership lost during a retry wait: nothing was resent
+		if failClosed && isOwnershipFailClosed(err) {
+			return err // ownership lost or unverifiable during a retry wait: nothing was resent
 		}
 		if forge.IsNotFound(err) || errors.Is(err, errForkReplaced) {
 			return nil // race: deleted, or replaced by another holder's fork
