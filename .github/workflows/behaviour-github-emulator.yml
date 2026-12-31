@@ -27,7 +27,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  # The 85 behaviour scenarios in sixteen shards (e2e/behaviour/github-emulator/shards.txt),
+  # The behaviour scenarios in sixteen shards (e2e/behaviour/github-emulator/shards.txt),
   # one VM each, balanced on measured scenario time: a shard takes about as
   # long as its longest scenario chain, so wider shards cut wall time until
   # each holds one long chain. Fewer scenarios per VM also need fewer

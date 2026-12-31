@@ -3,6 +3,7 @@ package behaviour_test
 import (
 	"bufio"
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -18,6 +19,7 @@ import (
 
 	gherkin "github.com/cucumber/gherkin/go/v42"
 	messages "github.com/cucumber/messages/go/v34"
+	"gopkg.in/yaml.v3"
 )
 
 // The shard files, relative to this directory. Their entries are relative to
@@ -39,6 +41,50 @@ func TestShardsCoverEveryScenario(t *testing.T) {
 	}
 	for _, p := range problems {
 		t.Error(p)
+	}
+}
+
+// TestShardsMatchWorkflowMatrix catches assignments to a shard the workflow
+// never starts, and workflow shards that have no assignment.
+func TestShardsMatchWorkflowMatrix(t *testing.T) {
+	data, err := os.ReadFile("../../.github/workflows/behaviour-github-emulator.yml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var workflow struct {
+		Jobs map[string]struct {
+			Strategy struct {
+				Matrix struct{ Shard string }
+			}
+		}
+	}
+	if err := yaml.Unmarshal(data, &workflow); err != nil {
+		t.Fatal(err)
+	}
+	// The last quoted argument to fromJSON is the normal PR and queue
+	// matrix. The other argument is the "custom" shard for manual runs.
+	expr := workflow.Jobs["behaviour-github-emulator"].Strategy.Matrix.Shard
+	parts := strings.Split(expr, "'")
+	if len(parts) != 5 {
+		t.Fatalf("unexpected emulator shard matrix: %q", expr)
+	}
+	var expected []string
+	if err := json.Unmarshal([]byte(parts[3]), &expected); err != nil {
+		t.Fatal(err)
+	}
+	list, err := os.ReadFile(shardsListFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var actual []string
+	for _, line := range strings.Split(string(list), "\n") {
+		line, _, _ = strings.Cut(line, "#")
+		if fields := strings.Fields(line); len(fields) > 0 {
+			actual = append(actual, fields[0])
+		}
+	}
+	if !slices.Equal(slices.Sorted(slices.Values(expected)), slices.Sorted(slices.Values(actual))) {
+		t.Errorf("workflow matrix %v differs from shards.txt %v", expected, actual)
 	}
 }
 
@@ -83,6 +129,13 @@ func TestShardListProblems(t *testing.T) {
 	}{
 		{
 			name: "valid layout",
+		},
+		{
+			name: "duplicate shard name with different files",
+			files: map[string]string{
+				shardsListFile: strings.Replace(base[shardsListFile], "y 1 1", "x 1 1", 1),
+			},
+			want: []string{"shards.txt:4 (shard x): duplicate shard name"},
 		},
 		{
 			name: "unlisted scenario",
@@ -320,6 +373,7 @@ func shardListProblems(root string) ([]string, error) {
 // without ":line" covers every scenario in its feature.
 func checkShardList(name string, data []byte, sharded bool, headers map[string][]int, listed map[shardScenario][]string) []string {
 	var problems []string
+	seenShards := map[string]bool{}
 	scanner := bufio.NewScanner(bytes.NewReader(data))
 	for n := 1; scanner.Scan(); n++ {
 		text := scanner.Text()
@@ -338,6 +392,10 @@ func checkShardList(name string, data []byte, sharded bool, headers map[string][
 				continue
 			}
 			where = fmt.Sprintf("%s (shard %s)", where, fields[0])
+			if seenShards[fields[0]] {
+				problems = append(problems, fmt.Sprintf("%s: duplicate shard name", where))
+			}
+			seenShards[fields[0]] = true
 			entries = fields[3:]
 		}
 		for _, entry := range entries {
