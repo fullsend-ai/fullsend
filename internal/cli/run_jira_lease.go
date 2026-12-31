@@ -24,7 +24,7 @@ import (
 var sharedJiraEnabled = func(jiraConn) bool { return false }
 
 // jiraLeadAgents are the agents a shared Jira step runs only in its lead.
-var jiraLeadAgents = map[string]bool{"triage": true}
+var jiraLeadAgents = map[string]bool{"triage": true, "repo-finder": true}
 
 // newJiraLeaseClient builds the client that reads and releases a run's
 // lead lease; tests replace it.

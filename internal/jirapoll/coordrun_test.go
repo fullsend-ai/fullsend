@@ -339,3 +339,109 @@ func TestLeaseStop(t *testing.T) {
 		t.Error("Stop() of a lease not held succeeded")
 	}
 }
+
+// A step's candidates are those the shared account registered before its
+// registration closed.
+func TestStepCandidates(t *testing.T) {
+	f := newLeaseFixture(t)
+	f.mc.changelog["PROJ-1"] = append(f.mc.changelog["PROJ-1"],
+		labelAdd("110", coordSelf, f.request.Add(time.Minute), label(coordCandidate, selfRepo)),
+		labelAdd("111", coordSelf, f.request.Add(2*time.Minute), label(coordCandidate, otherRepo)),
+		labelAdd("112", coordOther, f.request.Add(3*time.Minute), label(coordCandidate, "github.com/acme/foreign")),
+		labelAdd("113", coordSelf, f.request.Add(registrationWindow+time.Minute), label(coordCandidate, "github.com/acme/late")))
+	f.mc.issues["PROJ-1"].Fields.Labels = append(f.mc.issues["PROJ-1"].Fields.Labels,
+		label(coordCandidate, selfRepo), label(coordCandidate, otherRepo), label(coordCandidate, "github.com/acme/foreign"), label(coordCandidate, "github.com/acme/late"))
+	got, err := StepCandidates(context.Background(), f.mc, leaseTarget, "PROJ-1", agentTriage)
+	if err != nil {
+		t.Fatalf("StepCandidates() error = %v", err)
+	}
+	if want := []string{otherRepo, selfRepo}; !slices.Equal(got, want) {
+		t.Errorf("StepCandidates() = %v, want %v", got, want)
+	}
+}
+
+// A repo-finder step reads from its own hold keys: the run checks its lease
+// and reads its candidates there, and triage's keys do not stand in.
+func TestRepoFinderStepHolds(t *testing.T) {
+	f := newLeaseFixture(t)
+	delete(f.mc.properties["PROJ-1"], holdsKey)
+	setHold(f.mc, "PROJ-1", agentRepoFinder, f.request)
+	setHold(f.mc, "PROJ-1", runKey(agentRepoFinder), f.leadAt)
+	f.mc.changelog["PROJ-1"] = append(f.mc.changelog["PROJ-1"],
+		labelAdd("110", coordSelf, f.request.Add(time.Minute), label(coordCandidate, selfRepo)))
+	f.mc.issues["PROJ-1"].Fields.Labels = append(f.mc.issues["PROJ-1"].Fields.Labels, label(coordCandidate, selfRepo))
+	lease, err := CheckLease(context.Background(), f.mc, leaseTarget, "PROJ-1", agentRepoFinder, RunTurn{Request: f.request, LeadAt: f.leadAt}, f.now)
+	if err != nil || !lease.Held {
+		t.Fatalf("CheckLease(repo-finder) = %+v, %v; want held", lease, err)
+	}
+	got, err := StepCandidates(context.Background(), f.mc, leaseTarget, "PROJ-1", agentRepoFinder)
+	if err != nil || !slices.Equal(got, []string{selfRepo}) {
+		t.Errorf("StepCandidates(repo-finder) = %v, %v", got, err)
+	}
+	f.byDispatchTime()
+	if lease := f.check(t); lease.Held {
+		t.Errorf("triage lease = %+v, want not held under repo-finder's keys", lease)
+	}
+}
+
+func TestStepCandidates_Errors(t *testing.T) {
+	boom := errors.New("jira api: 500")
+	tests := []struct {
+		name  string
+		setup func(f *leaseFixture)
+		want  string
+	}{
+		{name: "no holds", setup: func(f *leaseFixture) { delete(f.mc.properties["PROJ-1"], holdsKey) }, want: "the poller holds no step on PROJ-1"},
+		{name: "no step", setup: func(f *leaseFixture) {
+			delete(f.mc.properties["PROJ-1"], holdsKey)
+			setHold(f.mc, "PROJ-1", agentCode, f.request)
+		}, want: "the poller holds no triage step on PROJ-1"},
+		{name: "holds unreadable", setup: func(f *leaseFixture) { f.mc.propertyGetErr[holdsKey] = boom }, want: "get holds property"},
+		{name: "account unreadable", setup: func(f *leaseFixture) { f.mc.myselfErr = boom }, want: "get the Jira account"},
+		{name: "no account", setup: func(f *leaseFixture) { f.mc.myselfUser = nil }, want: "no account ID"},
+		{name: "issue unreadable", setup: func(f *leaseFixture) { f.mc.issueErr["PROJ-1"] = boom }, want: "get issue PROJ-1"},
+		{name: "no issue", setup: func(f *leaseFixture) { delete(f.mc.issues, "PROJ-1") }, want: "no issue returned"},
+		{name: "changelog unreadable", setup: func(f *leaseFixture) {
+			f.mc.recheckChangelog = func(context.Context, string) ([]jira.ChangelogEntry, bool, error) { return nil, false, boom }
+		}, want: "list changelog"},
+		{name: "incomplete changelog", setup: func(f *leaseFixture) {
+			f.mc.recheckChangelog = func(context.Context, string) ([]jira.ChangelogEntry, bool, error) { return nil, false, nil }
+		}, want: "could not be read to its end"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newLeaseFixture(t)
+			tt.setup(f)
+			if _, err := StepCandidates(context.Background(), f.mc, leaseTarget, "PROJ-1", agentTriage); err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Errorf("StepCandidates() = %v, want %q", err, tt.want)
+			}
+		})
+	}
+}
+
+// An old hold still names the step's request.
+func TestStepCandidates_OldHold(t *testing.T) {
+	f := newLeaseFixture(t)
+	old := f.now.Add(-30 * time.Hour)
+	setHold(f.mc, "PROJ-1", agentTriage, old)
+	f.mc.changelog["PROJ-1"] = append(f.mc.changelog["PROJ-1"], labelAdd("110", coordSelf, old.Add(time.Minute), label(coordCandidate, selfRepo)))
+	f.mc.issues["PROJ-1"].Fields.Labels = append(f.mc.issues["PROJ-1"].Fields.Labels, label(coordCandidate, selfRepo))
+	if got, err := StepCandidates(context.Background(), f.mc, leaseTarget, "PROJ-1", agentTriage); err != nil || !slices.Equal(got, []string{selfRepo}) {
+		t.Errorf("StepCandidates() = %v, %v", got, err)
+	}
+}
+
+func TestExportedLabelHelpers(t *testing.T) {
+	if id, err := RepositoryIdentity(leaseTarget); err != nil || id != selfRepo {
+		t.Errorf("RepositoryIdentity() = %q, %v", id, err)
+	}
+	if !ValidRepositoryIdentity(selfRepo) || ValidRepositoryIdentity("acme") {
+		t.Error("ValidRepositoryIdentity misjudged")
+	}
+	if l, err := TargetLabel(selfRepo); err != nil || l != "target:"+selfRepo {
+		t.Errorf("TargetLabel() = %q, %v", l, err)
+	}
+	if got := NeedsHumanLabel("repo-finder"); got != "fs:repo-finder:needs-human" {
+		t.Errorf("NeedsHumanLabel() = %q", got)
+	}
+}

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/fullsend-ai/fullsend/internal/forge"
@@ -291,4 +292,87 @@ func (l Lease) Stop(ctx context.Context, c LeaseClient, reason string) error {
 		return fmt.Errorf("remove %s: %w", l.label, err)
 	}
 	return nil
+}
+
+// RepositoryIdentity returns target's identity in coordination labels: a
+// lowercase <host>/<path>, as the poller names it.
+func RepositoryIdentity(target RunTarget) (string, error) {
+	return repoIdentity(target.options())
+}
+
+// ValidRepositoryIdentity reports whether id is a lowercase <host>/<path>
+// that a coordination label may carry.
+func ValidRepositoryIdentity(id string) bool { return validRepoID(id) }
+
+// TargetLabel returns the target: label that names repoID as a code target
+// (ADR 0186 item 4). Only fullsend host code with the shared Jira account
+// may add it.
+func TargetLabel(repoID string) (string, error) { return formatCoordLabel(coordTarget, repoID) }
+
+// NeedsHumanLabel returns fs:<agent>:needs-human, the label that stops a
+// step of agent for a person (ADR 0186 item 3).
+func NeedsHumanLabel(agent string) string { return needsHumanLabel(agent) }
+
+// StepCandidates returns the repositories that registered for agent's step
+// on issueKey in time to take part, sorted: those whose candidate: label,
+// added by the shared account, is on the issue and was added before the
+// step's registration closed (ADR 0186 items 2 and 7). The step's request
+// comes from target's request holds, as CheckLease reads them; an
+// incomplete changelog is an error, so no candidate is missed.
+func StepCandidates(ctx context.Context, c LeaseClient, target RunTarget, issueKey, agent string) ([]string, error) {
+	p := &Poller{opts: target.options()}
+	raw, err := c.GetEntityProperty(ctx, issueKey, p.holdsKey())
+	if errors.Is(err, forge.ErrNotFound) {
+		return nil, fmt.Errorf("the poller holds no step on %s", issueKey)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get holds property: %w", err)
+	}
+	holds, expired := p.parseHolds(raw)
+	for key, t := range expired {
+		holds[key] = t
+	}
+	request := holds[agent]
+	if request.IsZero() {
+		return nil, fmt.Errorf("the poller holds no %s step on %s", agent, issueKey)
+	}
+	me, err := c.GetMyself(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("get the Jira account: %w", err)
+	}
+	if me == nil || userID(*me) == "" {
+		return nil, errors.New("the Jira account has no account ID")
+	}
+	issue, err := c.GetIssue(ctx, issueKey)
+	if err != nil {
+		return nil, fmt.Errorf("get issue %s: %w", issueKey, err)
+	}
+	if issue == nil {
+		return nil, fmt.Errorf("get issue %s: no issue returned", issueKey)
+	}
+	changelog, complete, err := c.ListChangelogWithCompleteness(ctx, issueKey)
+	if err != nil {
+		return nil, fmt.Errorf("list changelog of %s: %w", issueKey, err)
+	}
+	if !complete {
+		return nil, fmt.Errorf("the changelog of %s could not be read to its end", issueKey)
+	}
+	created, _ := parseJiraTimestamp(issue.Fields.Created)
+	st := deriveCoordState(coordInput{
+		changelog: changelog,
+		created:   created,
+		creator:   issue.Fields.Creator,
+		current:   issue.Fields.Labels,
+		selfID:    userID(*me),
+		isPerson:  func(jira.User) bool { return false },
+	})
+	regClose := request.Add(registrationWindow)
+	var out []string
+	for repo, at := range st.candidates {
+		if !at.After(regClose) {
+			out = append(out, repo)
+		}
+	}
+	slices.Sort(out)
+	return out, nil
 }
