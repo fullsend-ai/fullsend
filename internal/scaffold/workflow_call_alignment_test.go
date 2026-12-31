@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -470,10 +471,11 @@ func TestProjectNumberInputsAreOptional(t *testing.T) {
 		"prioritize job should thread project_number to PRIORITIZE_PROJECT_NUMBER env var")
 }
 
-// TestReusableDispatchFixInstructionFetchesFullComment validates that the fix job
-// fetches the full comment body instead of using the 4,096-character event-payload
-// copy, and strips CRLF line endings before writing the instruction to GITHUB_OUTPUT.
-func TestReusableDispatchFixInstructionFetchesFullComment(t *testing.T) {
+// TestReusableDispatchFixInstructionReadsOriginalComment validates that the fix job
+// reads the full comment body from the original event file instead of the
+// 4,096-character event-payload copy, and strips CRLF line endings before writing
+// the instruction to GITHUB_OUTPUT.
+func TestReusableDispatchFixInstructionReadsOriginalComment(t *testing.T) {
 	content, err := os.ReadFile(filepath.Join("..", "..", ".github", "workflows", "reusable-dispatch.yml"))
 	require.NoError(t, err)
 
@@ -498,10 +500,13 @@ func TestReusableDispatchFixInstructionFetchesFullComment(t *testing.T) {
 
 	dir := t.TempDir()
 	fullBody := "/fs-fix\r\n" + strings.Repeat("A", 5000) + "\r\nEND"
-	quotedBody := strings.ReplaceAll(fullBody, "'", `'\''`)
+	rawEventPath := filepath.Join(dir, "github-event.json")
+	require.NoError(t, os.WriteFile(rawEventPath, []byte(
+		`{"comment":{"id":123,"body":`+strconv.Quote(fullBody)+`}}`,
+	), 0o600))
 	ghStub := "#!/bin/sh\n" +
 		"case \"$*\" in\n" +
-		"  *issues/comments/123*) printf '%s' '" + quotedBody + "' ;;\n" +
+		"  *issues/comments/123*) echo 'comment API must not be used' >&2; exit 1 ;;\n" +
 		"  *) printf '[]\\n' ;;\n" +
 		"esac\n"
 	for name, body := range map[string]string{
@@ -522,6 +527,7 @@ func TestReusableDispatchFixInstructionFetchesFullComment(t *testing.T) {
 		"TRIGGER_SOURCE=contributor",
 		"SOURCE_REPO=fullsend-ai/fullsend",
 		"GITHUB_OUTPUT="+outputPath,
+		"GITHUB_EVENT_PATH="+rawEventPath,
 	)
 	result, err := cmd.CombinedOutput()
 	require.NoError(t, err, "%s", result)

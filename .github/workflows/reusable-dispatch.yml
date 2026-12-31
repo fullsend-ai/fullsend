@@ -2609,18 +2609,10 @@ jobs:
 
           INSTRUCTION="none"
           if [[ ! "${TRIGGER_SOURCE}" =~ \[bot\]$ ]]; then
-            # Fetch the comment by ID. The event payload keeps the body at
-            # 4,096 characters, but the agents preflight enforces the
-            # documented 10,000-byte instruction limit.
-            COMMENT_ID="$(echo "${EVENT_PAYLOAD}" | jq -r '.comment.id // empty')"
-            COMMENT_BODY=""
-            if [[ -n "${COMMENT_ID}" ]]; then
-              if ! COMMENT_BODY="$(gh api "repos/${SOURCE_REPO}/issues/comments/${COMMENT_ID}" --jq .body)"; then
-                echo "::error::Failed to fetch comment #${COMMENT_ID}"
-                exit 1
-              fi
-            fi
-            COMMENT_BODY="$(printf '%s' "${COMMENT_BODY}" | tr -d '\r')"
+            # Read the full body from the original event file. The shared
+            # event payload keeps the body at 4,096 characters, but the
+            # agents preflight accepts the documented 10,000-byte limit.
+            COMMENT_BODY="$(jq -r '.comment.body // empty' "$GITHUB_EVENT_PATH" | tr -d '\r')"
             if [[ -n "${COMMENT_BODY}" ]]; then
               INSTRUCTION="${COMMENT_BODY#/fs-fix}"
               INSTRUCTION="$(printf '%s\n' "${INSTRUCTION}" | sed 's/^[.,;:!?]*//')"
