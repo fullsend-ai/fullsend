@@ -47,6 +47,87 @@ func TestReviewWorkflowKeepsThreadFetchAgentOwned(t *testing.T) {
 	assert.NotContains(t, section, "HUMAN_RESOLVED_FETCH_SCRIPT:")
 }
 
+// TestFixPolicySkipWorkflowGating inspects the actual Fix job step conditions.
+// It pins the three policy-skip guards and the two inline fork-detection branches.
+func TestFixPolicySkipWorkflowGating(t *testing.T) {
+	content, err := os.ReadFile(filepath.Join("..", "..", ".github", "workflows", "reusable-dispatch.yml"))
+	require.NoError(t, err)
+
+	var wf callerWorkflow
+	require.NoError(t, yaml.Unmarshal(content, &wf))
+
+	fix, ok := wf.Jobs["fix"]
+	require.True(t, ok, "reusable-dispatch.yml must contain a fix job")
+
+	steps := make(map[string]callerStep, len(fix.Steps))
+	for _, step := range fix.Steps {
+		require.NotEmpty(t, step.Name, "every fix step must have a name")
+		_, exists := steps[step.Name]
+		require.False(t, exists, "fix step %q is declared more than once", step.Name)
+		steps[step.Name] = step
+	}
+
+	expected := map[string][]string{
+		"Extract PR number and context": {
+			"steps.fork_guard.outputs.policy_skip != 'true'",
+		},
+		"Check fix eligibility": {
+			"steps.fork_guard.outputs.policy_skip != 'true'",
+		},
+		"Checkout target repository at PR HEAD": {
+			"steps.fork_guard.outputs.policy_skip != 'true'",
+			"steps.eligibility.outputs.policy_skip != 'true'",
+		},
+		"Record pre-agent HEAD": {
+			"steps.fork_guard.outputs.policy_skip != 'true'",
+			"steps.eligibility.outputs.policy_skip != 'true'",
+		},
+		"Pre-fetch review body": {
+			"steps.fork_guard.outputs.policy_skip != 'true'",
+			"steps.eligibility.outputs.policy_skip != 'true'",
+		},
+		"Setup agent environment": {
+			"steps.fork_guard.outputs.policy_skip != 'true'",
+			"steps.eligibility.outputs.policy_skip != 'true'",
+			"steps.review-body.outputs.policy_skip != 'true'",
+		},
+		"Run fix agent": {
+			"steps.fork_guard.outputs.policy_skip != 'true'",
+			"steps.eligibility.outputs.policy_skip != 'true'",
+			"steps.review-body.outputs.policy_skip != 'true'",
+		},
+		"Report fix launch failure": {
+			"!cancelled()",
+			"steps.run-agent.outcome == 'skipped'",
+			"steps.fork_guard.outputs.policy_skip != 'true'",
+			"steps.eligibility.outputs.policy_skip != 'true'",
+			"steps.review-body.outputs.policy_skip != 'true'",
+		},
+	}
+	for stepName, requiredFragments := range expected {
+		step, exists := steps[stepName]
+		require.True(t, exists, "fix job must contain step %q", stepName)
+		require.NotEmpty(t, step.If, "fix step %q must have an explicit if condition", stepName)
+		for _, fragment := range requiredFragments {
+			assert.Contains(t, step.If, fragment,
+				"fix step %q must be gated by %q", stepName, fragment)
+		}
+	}
+
+	forkGuard := steps["Block fork PRs"]
+	require.NotEmpty(t, forkGuard.Run, "Block fork PRs must have a run script")
+	assert.Equal(t, 2, strings.Count(forkGuard.Run, `echo "::warning::Fork PRs are not allowed to trigger the fix agent"`),
+		"both inline fork-detection branches must report a policy skip")
+	assert.Equal(t, 2, strings.Count(forkGuard.Run, "policy_skip=true"),
+		"both inline fork-detection branches must set policy_skip=true")
+	assert.Equal(t, 2, strings.Count(forkGuard.Run, "exit 0"),
+		"both inline fork-detection branches must succeed after the policy skip")
+	assert.Contains(t, forkGuard.Run, `"${HEAD_REPO}" != "${BASE_REPO}"`,
+		"the direct event branch must detect fork PRs from head and base repositories")
+	assert.Contains(t, forkGuard.Run, `"${IS_FORK}" == "true"`,
+		"the issue-comment fallback branch must detect fork PRs through gh pr view")
+}
+
 // TestStartupFailureReportingGuards verifies the workflow conditions that keep
 // policy skips and cancellations from being reported as setup failures.
 func TestStartupFailureReportingGuards(t *testing.T) {
@@ -137,6 +218,13 @@ type callerJob struct {
 	With        map[string]string `yaml:"with"`
 	Secrets     map[string]string `yaml:"secrets"`
 	Concurrency *jobConcurrency   `yaml:"concurrency"`
+	Steps       []callerStep      `yaml:"steps"`
+}
+
+type callerStep struct {
+	Name string `yaml:"name"`
+	If   string `yaml:"if"`
+	Run  string `yaml:"run"`
 }
 
 // jobConcurrency decodes cancel-in-progress as a yaml.Node so tests can tell a

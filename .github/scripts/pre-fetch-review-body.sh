@@ -21,8 +21,9 @@
 # 30 reviews per page by default (100 at most), so on a PR with many
 # reviews the latest change request is often not on the first page (#8353).
 #
-# Exits 1 if the body exceeds the size limit, or if a bot-triggered run
-# finds no review body to act on.
+# Exits 0 when a bot-triggered run finds an empty review body and the fetch
+# succeeded. That sets policy_skip=true. Exits 1 when the body exceeds the
+# size limit, or when the review fetch failed.
 
 set -euo pipefail
 
@@ -70,10 +71,14 @@ if [[ "${BYTE_COUNT}" -gt "${MAX_REVIEW_BYTES}" ]]; then
   exit 1
 fi
 if [[ "${TRIGGER_SOURCE}" =~ \[bot\]$ && "${BYTE_COUNT}" -le 1 ]]; then
-  echo "::error::Bot-triggered run but review body is empty — nothing to fix"
-  if [[ "${REVIEW_FETCH_FAILED}" != "true" && -n "${GITHUB_OUTPUT:-}" ]]; then
-    echo "policy_skip=true" >> "${GITHUB_OUTPUT}"
+  if [[ "${REVIEW_FETCH_FAILED}" != "true" ]]; then
+    echo "::warning::Bot-triggered run but review body is empty — nothing to fix"
+    if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
+      echo "policy_skip=true" >> "${GITHUB_OUTPUT}"
+    fi
+    exit 0
   fi
+  echo "::error::Bot-triggered run but review body is empty — nothing to fix"
   exit 1
 fi
 echo "review_file=${REVIEW_FILE}" >> "${GITHUB_OUTPUT:-/dev/null}"
