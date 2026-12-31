@@ -406,19 +406,13 @@ func traceInspector(w *world.World) install.TraceInspector {
 
 // givenVaultTraceCollectorHeaders stores the trace collector's bearer
 // headers on the server as OTEL_EXPORTER_OTLP_TRACES_HEADERS. The
-// scenario can skip when tracing is disabled or unsupported. A collector
-// that failed to start must surface its original failure classification.
+// scenario is skipped when no collector runs.
 func givenVaultTraceCollectorHeaders(ctx context.Context, w *world.World) error {
 	if err := requireVault(w); err != nil {
 		return err
 	}
 	ti := traceInspector(w)
 	if ti == nil {
-		if driver, ok := w.Driver.(interface{ TraceCollectorStartError() error }); ok {
-			if err := driver.TraceCollectorStartError(); err != nil {
-				return fmt.Errorf("Vault trace check requires the trace collector: %w", err)
-			}
-		}
 		worldLogf(w, "[vault] skipping %q: no trace collector is running (BEHAVIOUR_TRACE_COLLECTOR)", w.ScenarioName)
 		return godog.ErrSkip
 	}

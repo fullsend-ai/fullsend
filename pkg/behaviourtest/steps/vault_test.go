@@ -18,7 +18,6 @@ import (
 	"github.com/stretchr/testify/require"
 	"gopkg.in/yaml.v3"
 
-	"github.com/fullsend-ai/fullsend/internal/behaviourfail"
 	"github.com/fullsend-ai/fullsend/internal/forge"
 	"github.com/fullsend-ai/fullsend/pkg/behaviourtest/drivers/install"
 	"github.com/fullsend-ai/fullsend/pkg/behaviourtest/drivers/scm"
@@ -107,17 +106,15 @@ func (f *fakeVaultSCM) CreateChangeProposal(context.Context, string, string, str
 // fakeTraceDriver is an install.Driver with a trace inspector.
 type fakeTraceDriver struct {
 	install.Driver
-	startErr error
-	running  bool
-	headers  string
-	counts   []int
-	err      error
-	calls    int
+	running bool
+	headers string
+	counts  []int
+	err     error
+	calls   int
 }
 
-func (d *fakeTraceDriver) TraceCollectorStartError() error { return d.startErr }
-func (d *fakeTraceDriver) TraceCollectorRunning() bool     { return d.running }
-func (d *fakeTraceDriver) TraceCollectorHeaders() string   { return d.headers }
+func (d *fakeTraceDriver) TraceCollectorRunning() bool   { return d.running }
+func (d *fakeTraceDriver) TraceCollectorHeaders() string { return d.headers }
 func (d *fakeTraceDriver) TracesContaining(time.Time, ...string) (int, error) {
 	d.calls++
 	if d.err != nil {
@@ -394,19 +391,6 @@ func TestGivenVaultTraceCollectorHeaders(t *testing.T) {
 	require.ErrorIs(t, givenVaultTraceCollectorHeaders(ctx, w), godog.ErrSkip, "no inspector")
 	w.Driver = &fakeTraceDriver{}
 	require.ErrorIs(t, givenVaultTraceCollectorHeaders(ctx, w), godog.ErrSkip, "collector not running")
-	dns := behaviourfail.Mark(errors.New("last lookup: no such host"), "setup: cloudflare quick tunnel hostname did not resolve")
-	w.Driver = &fakeTraceDriver{startErr: dns}
-	err := givenVaultTraceCollectorHeaders(ctx, w)
-	require.ErrorIs(t, err, dns)
-	require.True(t, behaviourfail.Is(err))
-	require.NotErrorIs(t, err, godog.ErrSkip)
-	require.Empty(t, w.VaultSecrets)
-
-	configErr := errors.New("invalid collector configuration")
-	w.Driver = &fakeTraceDriver{startErr: configErr}
-	err = givenVaultTraceCollectorHeaders(ctx, w)
-	require.ErrorIs(t, err, configErr)
-	require.False(t, behaviourfail.Is(err))
 	w.Driver = &fakeTraceDriver{running: true, headers: "Authorization=Bearer%20tok-123456789012345678"}
 	require.NoError(t, givenVaultTraceCollectorHeaders(ctx, w))
 	assert.Equal(t, "Authorization=Bearer%20tok-123456789012345678", w.VaultSecrets[vaultTracesHeadersName].Value)

@@ -30,12 +30,6 @@ type TraceInspector interface {
 
 var _ TraceInspector = (*composedDriver)(nil)
 
-// TraceCollectorStartError distinguishes an enabled collector that failed
-// from a driver with tracing turned off. Older inspectors need no new method.
-func (d *composedDriver) TraceCollectorStartError() error {
-	return d.traceStartErr
-}
-
 func (d *composedDriver) collector() *traceCollector {
 	tc, _ := d.traces.(*traceCollector)
 	return tc

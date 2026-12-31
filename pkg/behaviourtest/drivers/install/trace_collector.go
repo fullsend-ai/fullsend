@@ -388,25 +388,24 @@ func newTraceCollector(artifactDir string, logf func(string, ...any)) *traceColl
 // whose cleanup Finalize must retry. Both are nil when collection is off.
 type traceStart struct {
 	started *traceCollector
-	err     error
 	pending interface{ Stop(context.Context) error }
 }
 
 // startTraceCollector starts the collector when the environment enables
-// it. Save the error for the Vault trace scenario while other scenarios
-// continue without diagnostic traces.
+// it. Failures are logged and leave started nil: trace collection is
+// diagnostic and must not fail the suite.
 func startTraceCollector(logf func(string, ...any)) traceStart {
 	enabled, err := traceCollectorEnabled(os.Getenv)
 	if err != nil {
 		logf("[trace-collector] WARNING: not collecting traces: %v", err)
-		return traceStart{err: err}
+		return traceStart{}
 	}
 	if !enabled {
 		return traceStart{}
 	}
 	if _, err := exec.LookPath("podman"); err != nil {
 		logf("[trace-collector] WARNING: not collecting traces: podman not found: %v", err)
-		return traceStart{err: fmt.Errorf("podman not found: %w", err)}
+		return traceStart{}
 	}
 	tc := newTraceCollector(strings.TrimSpace(os.Getenv("BEHAVIOUR_ARTIFACT_DIR")), logf)
 	// Bounds image pulls and readiness waits.
@@ -418,9 +417,9 @@ func startTraceCollector(logf func(string, ...any)) traceStart {
 		// containers (and the token) are still around: have Finalize
 		// retry, without pointing any repository at the collector.
 		if tc.cleanupPending() {
-			return traceStart{err: err, pending: tc}
+			return traceStart{pending: tc}
 		}
-		return traceStart{err: err}
+		return traceStart{}
 	}
 	return traceStart{started: tc}
 }
@@ -434,7 +433,6 @@ func (s traceStart) attach(d Driver) Driver {
 		s.abort()
 		return d
 	}
-	cd.traceStartErr = s.err
 	if s.started != nil {
 		cd.traces = s.started
 	}

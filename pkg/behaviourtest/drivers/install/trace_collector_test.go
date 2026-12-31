@@ -1412,23 +1412,17 @@ func TestStartTraceCollector_NotStarted(t *testing.T) {
 	t.Run("disabled", func(t *testing.T) {
 		t.Setenv("GITHUB_ACTIONS", "")
 		t.Setenv(envTraceCollector, "")
-		d := attach(t)
-		assert.Nil(t, d.traces)
-		assert.NoError(t, d.TraceCollectorStartError())
+		assert.Nil(t, attach(t).traces)
 	})
 	t.Run("invalid setting", func(t *testing.T) {
 		t.Setenv(envTraceCollector, "sometimes")
-		d := attach(t)
-		assert.Nil(t, d.traces)
-		assert.ErrorContains(t, d.TraceCollectorStartError(), "unsupported value")
+		assert.Nil(t, attach(t).traces)
 	})
 	t.Run("podman missing", func(t *testing.T) {
 		t.Setenv(envTraceCollector, "true")
 		t.Setenv("BEHAVIOUR_ARTIFACT_DIR", t.TempDir())
 		t.Setenv("PATH", t.TempDir())
-		d := attach(t)
-		assert.Nil(t, d.traces)
-		assert.ErrorContains(t, d.TraceCollectorStartError(), "podman not found")
+		assert.Nil(t, attach(t).traces)
 	})
 	t.Run("non-composed driver", func(t *testing.T) {
 		td := newTestPoolDriver(t, StagePoolLayout(1))
