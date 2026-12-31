@@ -126,12 +126,37 @@ number = re.match(r"projects/(\d{6,})/", secrets.get("E2E_GCP_WIF_PROVIDER", "")
 literals.update([url] + [m.group(1) for m in (host, number) if m])
 literals.discard("")
 
+GO_ESCAPES = {"\a": "a", "\b": "b", "\f": "f", "\n": "n", "\r": "r", "\t": "t", "\v": "v"}
+
+def go_quote(value):
+    # strconv.Quote without the surrounding quotes. JSON writes control
+    # characters differently (ESC is \u001b in JSON, \x1b in Go).
+    out = []
+    for char in value:
+        code = ord(char)
+        if char in "\"\\":
+            out.append("\\" + char)
+        elif 0xDC80 <= code <= 0xDCFF:
+            # A byte that is not valid UTF-8, decoded with surrogateescape.
+            out.append("\\x%02x" % (code - 0xDC00))
+        elif char.isprintable():
+            out.append(char)
+        elif char in GO_ESCAPES:
+            out.append("\\" + GO_ESCAPES[char])
+        elif code < 0x20 or code == 0x7F:
+            out.append("\\x%02x" % code)
+        elif code < 0x10000:
+            out.append("\\u%04x" % code)
+        else:
+            out.append("\\U%08x" % code)
+    return "".join(out)
+
 # SYNC-WITH: registerSecretForms in pkg/behaviourtest/steps/debuglogs.go
 tokens = set(literals)
 for literal in literals:
     quoted = json.dumps(literal, ensure_ascii=False)[1:-1]
     go_json = re.sub("[<>&]", lambda m: "\\u%04x" % ord(m.group()), quoted)
-    tokens.update((quoted, go_json, json.dumps(literal)[1:-1]))
+    tokens.update((quoted, go_json, json.dumps(literal)[1:-1], go_quote(literal)))
 
 data = sys.stdin.buffer.read().decode("utf-8", "surrogateescape")
 spans = []
