@@ -810,6 +810,32 @@ func TestCountHarnessDispatches_WaitsForRunningPipelineWithoutAgentJob(t *testin
 	assert.Equal(t, 1, count)
 }
 
+func TestCountHarnessDispatches_DoesNotWaitForParkedPipelines(t *testing.T) {
+	t.Parallel()
+	after := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	client := forge.NewFakeClient()
+	const created = "2026-01-02T00:00:00Z"
+	client.WorkflowRunsList = map[string][]forge.WorkflowRun{
+		"org/repo/": {
+			{ID: 1, Status: "in_progress", ProviderStatus: "manual", CreatedAt: created},
+			{ID: 2, Status: "in_progress", ProviderStatus: "scheduled", CreatedAt: created},
+			{ID: 3, Status: "completed", ProviderStatus: "success", CreatedAt: created},
+		},
+	}
+	client.WorkflowRunJobs = map[int][]forge.WorkflowJob{
+		1: {{Name: "deploy", Status: "in_progress"}},
+		3: {{Name: "fullsend triage agent", Status: "completed", Conclusion: "success"}},
+	}
+	d := newTestDriver(client)
+	d.afterFunc = func(time.Duration) <-chan time.Time {
+		t.Fatal("parked pipeline without a matching job should not delay the count")
+		return nil
+	}
+	count, err := d.CountHarnessDispatches(context.Background(), "org", "repo", "triage", after)
+	require.NoError(t, err)
+	assert.Equal(t, 1, count)
+}
+
 func TestCountHarnessDispatches_APIError(t *testing.T) {
 	t.Parallel()
 

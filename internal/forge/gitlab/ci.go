@@ -741,13 +741,14 @@ func mapPipelineStatus(glStatus string) (status, conclusion string) {
 func pipelineToWorkflowRun(p glPipeline) forge.WorkflowRun {
 	status, conclusion := mapPipelineStatus(p.Status)
 	return forge.WorkflowRun{
-		ID:         int(p.ID),
-		Name:       p.Ref,
-		Event:      p.Source,
-		Status:     status,
-		Conclusion: conclusion,
-		HTMLURL:    p.WebURL,
-		CreatedAt:  p.CreatedAt,
+		ID:             int(p.ID),
+		Name:           p.Ref,
+		Event:          p.Source,
+		Status:         status,
+		ProviderStatus: p.Status,
+		Conclusion:     conclusion,
+		HTMLURL:        p.WebURL,
+		CreatedAt:      p.CreatedAt,
 	}
 }
 

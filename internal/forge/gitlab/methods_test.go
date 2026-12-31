@@ -4837,6 +4837,14 @@ func TestCreateOrUpdateRepoVariable_UpdateOnBadRequest(t *testing.T) {
 	require.NoError(t, err)
 }
 
+func TestPipelineToWorkflowRun_PreservesParkedStatus(t *testing.T) {
+	for _, status := range []string{"manual", "scheduled", "running"} {
+		run := pipelineToWorkflowRun(glPipeline{Status: status})
+		assert.Equal(t, "in_progress", run.Status)
+		assert.Equal(t, status, run.ProviderStatus)
+	}
+}
+
 func TestMapPipelineStatus(t *testing.T) {
 	tests := []struct {
 		glStatus   string

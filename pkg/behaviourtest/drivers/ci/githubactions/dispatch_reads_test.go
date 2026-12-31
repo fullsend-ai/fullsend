@@ -310,18 +310,20 @@ func TestCountHarnessDispatches_RereadsLaggingListingOfOnlyRun(t *testing.T) {
 		first, late []forge.WorkflowJob
 		count       int
 		waits       int
+		conclusion  string
 	}{
-		{"agent job appears late", []forge.WorkflowJob{route}, []forge.WorkflowJob{route, agentJob}, 1, 2},
-		{"agent job appears late beside a skipped stage", []forge.WorkflowJob{route, skippedStage}, []forge.WorkflowJob{route, skippedStage, agentJob}, 1, 2},
-		{"empty matrix appears late", nil, []forge.WorkflowJob{route, placeholder}, 0, 2},
-		{"matrix never appears", []forge.WorkflowJob{route}, []forge.WorkflowJob{route}, 0, maxJobsRereads},
-		{"empty matrix visible at once", []forge.WorkflowJob{route, placeholder}, nil, 0, 0},
+		{"agent job appears late", []forge.WorkflowJob{route}, []forge.WorkflowJob{route, agentJob}, 1, 2, "success"},
+		{"agent job appears late beside a skipped stage", []forge.WorkflowJob{route, skippedStage}, []forge.WorkflowJob{route, skippedStage, agentJob}, 1, 2, "success"},
+		{"empty matrix appears late", nil, []forge.WorkflowJob{route, placeholder}, 0, 2, "success"},
+		{"matrix never appears", []forge.WorkflowJob{route}, []forge.WorkflowJob{route}, 0, maxJobsRereads, "success"},
+		{"cancelled before matrix", []forge.WorkflowJob{route}, nil, 0, 0, "cancelled"},
+		{"empty matrix visible at once", []forge.WorkflowJob{route, placeholder}, nil, 0, 0, "success"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			fake := forge.NewFakeClient()
 			fake.WorkflowRunsList = map[string][]forge.WorkflowRun{"org/repo/fullsend.yaml": {
-				{ID: 1, RunAttempt: 1, Status: "completed", Conclusion: "success", CreatedAt: after.Format(time.RFC3339)},
+				{ID: 1, RunAttempt: 1, Status: "completed", Conclusion: tc.conclusion, CreatedAt: after.Format(time.RFC3339)},
 			}}
 			fake.WorkflowRunJobs = map[int][]forge.WorkflowJob{1: tc.first}
 			waits := 0
@@ -424,8 +426,14 @@ func TestCountHarnessDispatches_CompletedJobCache(t *testing.T) {
 func TestWaitForHarnessAbsence(t *testing.T) {
 	t.Parallel()
 	after := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	queuedRoute := forge.WorkflowJob{Name: "dispatch / Route", Status: "in_progress"}
+	dispatched := forge.WorkflowJob{Name: "dispatch / Harness dispatch", Status: "completed", Conclusion: "success"}
+	queuedBuiltin := forge.WorkflowJob{Name: "dispatch / Fix", Status: "queued"}
+	queuedAgent := forge.WorkflowJob{Name: "dispatch / Harness run (fix)", Status: "queued"}
+	queuedPlaceholder := forge.WorkflowJob{Name: "dispatch / Harness run (${{ matrix.agent }})", Status: "queued"}
 	route := forge.WorkflowJob{Name: "dispatch / Route", Status: "completed", Conclusion: "success"}
 	placeholder := forge.WorkflowJob{Name: "dispatch / Harness run (${{ matrix.agent }})", Status: "completed", Conclusion: "skipped"}
+	sibling := forge.WorkflowJob{Name: "dispatch / Triage", Status: "in_progress"}
 	other := forge.WorkflowJob{Name: "dispatch / Harness run (triage)", Status: "completed", Conclusion: "success"}
 	builtin := forge.WorkflowJob{Name: "dispatch / Fix", Status: "completed", Conclusion: "skipped"}
 	running := forge.WorkflowJob{Name: "dispatch / Harness run (fix)", Status: "in_progress"}
@@ -451,6 +459,44 @@ func TestWaitForHarnessAbsence(t *testing.T) {
 			{[]forge.WorkflowRun{run(1, "in_progress", "")}, map[int][]forge.WorkflowJob{1: {route}}},
 			{done, map[int][]forge.WorkflowJob{1: {route, placeholder}}},
 		}, 2, ""},
+		{"startup failure without jobs", []poll{
+			{[]forge.WorkflowRun{run(1, "completed", "startup_failure")}, nil},
+		}, 0, ""},
+		{"failure without jobs after rereads", []poll{
+			{[]forge.WorkflowRun{run(1, "completed", "failure")}, nil},
+		}, maxJobsRereads, ""},
+		{"failed run with partial jobs is inconclusive", []poll{
+			{[]forge.WorkflowRun{run(1, "completed", "failure")}, map[int][]forge.WorkflowJob{1: {route}}},
+		}, maxJobsRereads, "never showed the harness matrix"},
+		{"queued built-in becomes skipped while a sibling runs", []poll{
+			{[]forge.WorkflowRun{run(1, "in_progress", "")}, map[int][]forge.WorkflowJob{1: {queuedRoute, queuedBuiltin, other}}},
+			{[]forge.WorkflowRun{run(1, "in_progress", "")}, map[int][]forge.WorkflowJob{1: {route, builtin, sibling, dispatched, placeholder}}},
+		}, 1, ""},
+		{"queued built-in later runs", []poll{
+			{[]forge.WorkflowRun{run(1, "in_progress", "")}, map[int][]forge.WorkflowJob{1: {queuedRoute, queuedBuiltin}}},
+			{[]forge.WorkflowRun{run(1, "in_progress", "")}, map[int][]forge.WorkflowJob{1: {route, {Name: queuedBuiltin.Name, Status: "in_progress"}}}},
+		}, 1, "not to run"},
+		{"queued matrix agent is already dispatched", []poll{
+			{[]forge.WorkflowRun{run(1, "in_progress", "")}, map[int][]forge.WorkflowJob{1: {queuedRoute, queuedAgent}}},
+		}, 0, "not to run"},
+		{"queued placeholder does not rule out a later agent", []poll{
+			{[]forge.WorkflowRun{run(1, "in_progress", "")}, map[int][]forge.WorkflowJob{1: {route, dispatched, builtin, queuedPlaceholder}}},
+			{[]forge.WorkflowRun{run(1, "in_progress", "")}, map[int][]forge.WorkflowJob{1: {route, dispatched, builtin, running}}},
+		}, 1, "not to run"},
+		{"partial nonempty matrix can still show the prohibited agent later", []poll{
+			{[]forge.WorkflowRun{run(1, "in_progress", "")}, map[int][]forge.WorkflowJob{1: {route, builtin, dispatched, other}}},
+			{[]forge.WorkflowRun{run(1, "in_progress", "")}, map[int][]forge.WorkflowJob{1: {route, builtin, dispatched, other, running}}},
+		}, 1, "not to run"},
+		{"skipped built-in waits for independent matrix", []poll{
+			{[]forge.WorkflowRun{run(1, "in_progress", "")}, map[int][]forge.WorkflowJob{1: {route, builtin, other}}},
+			{[]forge.WorkflowRun{run(1, "in_progress", "")}, map[int][]forge.WorkflowJob{1: {route, builtin, dispatched, running}}},
+		}, 1, "not to run"},
+		{"startup failure contradicts a listed agent", []poll{
+			{[]forge.WorkflowRun{run(1, "completed", "startup_failure")}, map[int][]forge.WorkflowJob{1: {running}}},
+		}, 0, "not to run"},
+		{"successful run with an empty listing stays inconclusive", []poll{
+			{done, nil},
+		}, maxJobsRereads, "never showed the harness matrix"},
 		{"deciding, then the agent starts", []poll{
 			{[]forge.WorkflowRun{run(1, "in_progress", "")}, map[int][]forge.WorkflowJob{1: {route}}},
 			{[]forge.WorkflowRun{run(1, "in_progress", "")}, map[int][]forge.WorkflowJob{1: {route, running}}},
