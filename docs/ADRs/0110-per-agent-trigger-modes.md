@@ -52,6 +52,11 @@ to identify who made it. Dispatch reads `actor.kind` (`human` or `bot`) from
 the [normalized event](../normative/normalized-event/v1/README.md). Checking
 whether a bot has a registered role is a separate authorization step.
 
+> Suppose a person opens a pull request from a fork and a bot marks it
+> ready for review. If the [GitHub adapter](../normative/normalized-event/v1/README.md#actor-role-mapping-github)
+> verifies that the bot made that change, dispatch checks `bot`. CEL and
+> authorization still use the PR author as `actor`.
+
 When only one of `human` and `bot` is on, dispatch skips the run if the
 adapter cannot verify who made that change or reliably classify the account.
 The issue or PR author's identity alone is insufficient. With both modes on,
@@ -76,6 +81,10 @@ and agent-specific restrictions still apply. A stop command such as
 `/fs-fix-stop` remains available even when manual runs are off.
 
 ## Forge scope
+
+> This section describes the intended scope. See
+> [Turning routes on or off](../guides/user/customizing-agents.md#turning-routes-on-or-off)
+> for current platform support.
 
 - GitHub applies the check to built-in jobs and custom harness dispatch.
 - GitLab applies it to both polled events and webhooks.
