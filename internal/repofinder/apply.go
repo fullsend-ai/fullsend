@@ -7,6 +7,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/fullsend-ai/fullsend/internal/forge/jira"
 	"github.com/fullsend-ai/fullsend/internal/jirapoll"
@@ -44,6 +45,7 @@ func ReadResult(path string) (Result, error) {
 type JiraWriter interface {
 	GetIssue(ctx context.Context, issueIDOrKey string) (*jira.Issue, error)
 	AddIssueLabel(ctx context.Context, issueIDOrKey, label string) error
+	RemoveIssueLabel(ctx context.Context, issueIDOrKey, label string) error
 	CreateCommentWithProperties(ctx context.Context, issueIDOrKey, body string, properties []jira.CommentProperty) (*jira.Comment, error)
 }
 
@@ -54,12 +56,15 @@ type Outcome struct {
 	Stopped  bool     // no target: it stopped the step for a person
 }
 
-// Apply writes the agent's choice to the issue (ADR 0186 items 3, 6 and
-// 7): a target: label for each chosen target that is a readable candidate
-// in the manifest, and a comment that names only public repositories. With
-// no such target it stops the step with fs:repo-finder:needs-human and a
-// comment, posted only while that label is absent, so a person can set
-// force-target:.
+// Apply writes the agent's choice to the issue (ADR 0186 items 3, 5, 6 and
+// 7): it makes the issue's target: labels exactly the chosen targets that
+// are readable candidates in the manifest, then posts a comment that names
+// only public repositories. A target: label that is not chosen is removed,
+// and each chosen one is removed and added again, so every target counts
+// from this lead turn: targets count only once the turn that wrote them is
+// released, so a turn that fails part way leaves nothing that counts. With
+// no such target it stops the step: a comment first, then
+// fs:repo-finder:needs-human, so a person can set force-target:.
 func Apply(ctx context.Context, c JiraWriter, m Manifest, r Result) (Outcome, error) {
 	readable := map[string]bool{}
 	for _, cand := range m.Candidates {
@@ -85,10 +90,32 @@ func Apply(ctx context.Context, c JiraWriter, m Manifest, r Result) (Outcome, er
 		out.Stopped = true
 		return out, stop(ctx, c, m, r)
 	}
+	chosen := map[string]bool{}
 	for _, id := range out.Targets {
 		label, err := jirapoll.TargetLabel(id)
 		if err != nil {
 			return out, err
+		}
+		chosen[strings.ToLower(label)] = true
+	}
+	issue, err := c.GetIssue(ctx, m.Issue)
+	if err != nil {
+		return out, fmt.Errorf("get issue %s: %w", m.Issue, err)
+	}
+	if issue == nil {
+		return out, fmt.Errorf("get issue %s: no issue returned", m.Issue)
+	}
+	for _, l := range issue.Fields.Labels {
+		if strings.HasPrefix(strings.ToLower(l), "target:") && !chosen[strings.ToLower(l)] {
+			if err := c.RemoveIssueLabel(ctx, m.Issue, l); err != nil {
+				return out, fmt.Errorf("removing %s: %w", l, err)
+			}
+		}
+	}
+	for _, id := range out.Targets {
+		label, _ := jirapoll.TargetLabel(id)
+		if err := c.RemoveIssueLabel(ctx, m.Issue, label); err != nil {
+			return out, fmt.Errorf("removing %s: %w", label, err)
 		}
 		if err := c.AddIssueLabel(ctx, m.Issue, label); err != nil {
 			return out, fmt.Errorf("adding %s: %w", label, err)
@@ -96,7 +123,7 @@ func Apply(ctx context.Context, c JiraWriter, m Manifest, r Result) (Outcome, er
 	}
 	body := fmt.Sprintf("Fullsend repo-finder set the code target%s: %s.%s%s",
 		plural(len(out.Targets)), describe(m, out.Targets), unreadableNote(m), reasonNote(m, r.Reason))
-	return out, comment(ctx, c, m.Issue, body, "targets")
+	return out, comment(ctx, c, m, body, "targets")
 }
 
 // Verify re-checks a manifest read back from the workspace against what the
@@ -104,18 +131,24 @@ func Apply(ctx context.Context, c JiraWriter, m Manifest, r Result) (Outcome, er
 // what Apply does: a candidate the step does not list is dropped, and a
 // candidate stays public only when vis still reports it public.
 func Verify(ctx context.Context, m Manifest, candidates []string, vis func(context.Context, string) jirapoll.Visibility) Manifest {
-	out := Manifest{Issue: m.Issue}
+	// A candidate that was not public in the snapshot keeps the reason
+	// unquoted even after it leaves the step.
+	out := Manifest{Issue: m.Issue, Turn: m.Turn, SawPrivate: m.SawPrivate || slices.ContainsFunc(m.Candidates, func(c Candidate) bool { return !c.Public })}
 	for _, c := range m.Candidates {
 		if !slices.Contains(candidates, c.ID) || slices.ContainsFunc(out.Candidates, func(o Candidate) bool { return o.ID == c.ID }) {
 			continue
 		}
 		c.Public = c.Public && vis != nil && vis(ctx, c.ID) == jirapoll.VisibilityPublic
+		out.SawPrivate = out.SawPrivate || !c.Public
 		out.Candidates = append(out.Candidates, c)
 	}
 	return out
 }
 
-// stop adds fs:repo-finder:needs-human and, while it was absent, a comment.
+// stop stops the step for a person: a comment that says why, with the
+// step's turn, and then fs:repo-finder:needs-human, removed first when it
+// is on the issue from an earlier step so the stop is recorded for this
+// one (ADR 0186 item 3).
 func stop(ctx context.Context, c JiraWriter, m Manifest, r Result) error {
 	label := jirapoll.NeedsHumanLabel(Agent)
 	issue, err := c.GetIssue(ctx, m.Issue)
@@ -125,26 +158,37 @@ func stop(ctx context.Context, c JiraWriter, m Manifest, r Result) error {
 	if issue == nil {
 		return fmt.Errorf("get issue %s: no issue returned", m.Issue)
 	}
-	present := slices.ContainsFunc(issue.Fields.Labels, func(l string) bool { return strings.EqualFold(l, label) })
+	body := "Fullsend repo-finder found no candidate repository whose code supports this issue, so the code request waits for a person: add force-target:<host>/<path> naming the repository to change, then ask for code again." +
+		unreadableNote(m) + reasonNote(m, r.Reason)
+	if err := comment(ctx, c, m, body, "stopped"); err != nil {
+		return err
+	}
+	for _, l := range issue.Fields.Labels {
+		if strings.EqualFold(l, label) {
+			if err := c.RemoveIssueLabel(ctx, m.Issue, l); err != nil {
+				return fmt.Errorf("removing %s: %w", l, err)
+			}
+		}
+	}
 	if err := c.AddIssueLabel(ctx, m.Issue, label); err != nil {
 		return fmt.Errorf("adding %s: %w", label, err)
 	}
-	if present {
-		return nil
-	}
-	body := "Fullsend repo-finder found no candidate repository whose code supports this issue, so the code request waits for a person: add force-target:<host>/<path> naming the repository to change, then ask for code again." +
-		unreadableNote(m) + reasonNote(m, r.Reason)
-	return comment(ctx, c, m.Issue, body, "stopped")
+	return nil
 }
 
-// comment posts body with a property that marks it as repo-finder's.
-func comment(ctx context.Context, c JiraWriter, issueKey, body, outcome string) error {
-	value, err := json.Marshal(map[string]string{"agent": Agent, "outcome": outcome})
+// comment posts body with a property that marks it as repo-finder's, with
+// the step it was posted for.
+func comment(ctx context.Context, c JiraWriter, m Manifest, body, outcome string) error {
+	mark := map[string]string{"agent": Agent, "outcome": outcome}
+	if !m.Turn.Request.IsZero() {
+		mark["step"] = m.Turn.Request.UTC().Format(time.RFC3339Nano)
+	}
+	value, err := json.Marshal(mark)
 	if err != nil {
 		return err
 	}
-	if _, err := c.CreateCommentWithProperties(ctx, issueKey, body, []jira.CommentProperty{{Key: "fullsend.repo-finder", Value: value}}); err != nil {
-		return fmt.Errorf("commenting on %s: %w", issueKey, err)
+	if _, err := c.CreateCommentWithProperties(ctx, m.Issue, body, []jira.CommentProperty{{Key: "fullsend.repo-finder", Value: value}}); err != nil {
+		return fmt.Errorf("commenting on %s: %w", m.Issue, err)
 	}
 	return nil
 }
@@ -182,17 +226,15 @@ func unreadableNote(m Manifest) string {
 }
 
 // reasonNote quotes the agent's reason only when every candidate is known
-// to be public. The reason is free text, so no scrubbing can be sure it
+// to be public, and was when the snapshot was taken. The reason is free text, so no scrubbing can be sure it
 // names no private repository, even in part (ADR 0186 item 7).
 func reasonNote(m Manifest, reason string) string {
 	reason = strings.TrimSpace(reason)
 	if reason == "" {
 		return ""
 	}
-	for _, c := range m.Candidates {
-		if !c.Public {
-			return "\n\nThe agent's reason is not quoted, because not every candidate is known to be public."
-		}
+	if m.SawPrivate || slices.ContainsFunc(m.Candidates, func(c Candidate) bool { return !c.Public }) {
+		return "\n\nThe agent's reason is not quoted, because not every candidate is known to be public."
 	}
 	if r := []rune(reason); len(r) > maxReasonRunes {
 		reason = string(r[:maxReasonRunes]) + "…"

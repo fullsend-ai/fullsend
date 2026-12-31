@@ -67,9 +67,10 @@ func TestSplitRepoID(t *testing.T) {
 // repoFinderFakes replaces the forge client and the mint for one test.
 func repoFinderFakes(t *testing.T, fc forge.Client, fcErr error) *[]mintclient.MintRequest {
 	t.Helper()
-	oldClient, oldMint := repoFinderForgeClient, repoFinderMint
+	oldClient, oldMint, oldAnon := repoFinderForgeClient, repoFinderMint, repoFinderAnonymousVisibility
 	var minted []mintclient.MintRequest
 	repoFinderForgeClient = func(string) (forge.Client, error) { return fc, fcErr }
+	repoFinderAnonymousVisibility = func(context.Context, string) jirapoll.Visibility { return jirapoll.VisibilityUnknown }
 	repoFinderMint = func(_ context.Context, req mintclient.MintRequest) (*mintclient.MintResult, error) {
 		minted = append(minted, req)
 		if req.Repos[0] == "denied" {
@@ -80,7 +81,9 @@ func repoFinderFakes(t *testing.T, fc forge.Client, fcErr error) *[]mintclient.M
 		}
 		return &mintclient.MintResult{Token: "minted"}, nil
 	}
-	t.Cleanup(func() { repoFinderForgeClient, repoFinderMint = oldClient, oldMint })
+	t.Cleanup(func() {
+		repoFinderForgeClient, repoFinderMint, repoFinderAnonymousVisibility = oldClient, oldMint, oldAnon
+	})
 	return &minted
 }
 
@@ -180,7 +183,13 @@ func TestCheckoutTree(t *testing.T) {
 // fakeRepoFinderJira records the apply step's Jira writes.
 type fakeRepoFinderJira struct {
 	added    []string
+	removed  []string
 	comments []string
+}
+
+func (f *fakeRepoFinderJira) RemoveIssueLabel(_ context.Context, _, label string) error {
+	f.removed = append(f.removed, label)
+	return nil
 }
 
 func (f *fakeRepoFinderJira) GetIssue(context.Context, string) (*jira.Issue, error) {
@@ -198,10 +207,10 @@ func (f *fakeRepoFinderJira) CreateCommentWithProperties(_ context.Context, _, b
 }
 
 // repoFinderWorkspace writes a manifest and a result for the apply step.
-func repoFinderWorkspace(t *testing.T, issue string, result string) (workspace, resultPath string) {
+func repoFinderWorkspace(t *testing.T, turn jirapoll.RunTurn, issue string, result string) (workspace, resultPath string) {
 	t.Helper()
 	workspace = t.TempDir()
-	m := repofinder.Manifest{Issue: issue, Candidates: []repofinder.Candidate{
+	m := repofinder.Manifest{Issue: issue, Turn: turn, Candidates: []repofinder.Candidate{
 		{ID: "github.com/acme/open", Readable: true, Public: true, Dir: "candidates/0"},
 		{ID: "github.com/acme/secret", Readable: true, Dir: "candidates/1"},
 	}}
@@ -275,23 +284,24 @@ func repoFinderStepForge() *forge.FakeClient {
 
 func TestRepoFinderApplyCmd(t *testing.T) {
 	fullsendDir := writeLayeredConfig(t, jiraConnectionsConfig, "")
-	repoFinderStep(t)
+	client := repoFinderStep(t)
 	fake := &fakeRepoFinderJira{}
 	old := repoFinderJiraWriter
 	repoFinderJiraWriter = func(config.ResolvedConnection) (repofinder.JiraWriter, error) { return fake, nil }
 	t.Cleanup(func() { repoFinderJiraWriter = old })
 
-	workspace, result := repoFinderWorkspace(t, "PROJ-7", `{"targets":["github.com/acme/secret","github.com/acme/nope"],"reason":"acme/secret holds it"}`)
+	workspace, result := repoFinderWorkspace(t, client.turn, "PROJ-7", `{"targets":["github.com/acme/secret","github.com/acme/nope"],"reason":"acme/secret holds it"}`)
 	out, err := runRepoFinderCmd(t, "apply", "--fullsend-dir", fullsendDir, "--issue", "PROJ-7", "--workspace", workspace, "--result", result)
 	require.NoError(t, err)
 	assert.Equal(t, []string{"target:github.com/acme/secret"}, fake.added)
+	assert.Equal(t, []string{"target:github.com/acme/secret"}, fake.removed, "the target is added afresh in this turn")
 	assert.Contains(t, out, "::warning::repo-finder chose 1 target(s) that were not readable candidates")
 	assert.Contains(t, out, "repo-finder: set 1 code target(s)")
 	require.Len(t, fake.comments, 1)
 	assert.NotContains(t, fake.comments[0], "secret")
 
 	fake.added = nil
-	workspace, result = repoFinderWorkspace(t, "PROJ-7", `{"targets":[],"reason":"none fits"}`)
+	workspace, result = repoFinderWorkspace(t, client.turn, "PROJ-7", `{"targets":[],"reason":"none fits"}`)
 	out, err = runRepoFinderCmd(t, "apply", "--fullsend-dir", fullsendDir, "--issue", "PROJ-7", "--workspace", workspace, "--result", result)
 	require.NoError(t, err)
 	assert.Equal(t, []string{"fs:repo-finder:needs-human"}, fake.added)
@@ -302,14 +312,14 @@ func TestRepoFinderApplyCmd(t *testing.T) {
 // private candidate public or add a candidate the step does not list.
 func TestRepoFinderApplyCmd_TamperedManifest(t *testing.T) {
 	fullsendDir := writeLayeredConfig(t, jiraConnectionsConfig, "")
-	repoFinderStep(t)
+	client := repoFinderStep(t)
 	fake := &fakeRepoFinderJira{}
 	old := repoFinderJiraWriter
 	repoFinderJiraWriter = func(config.ResolvedConnection) (repofinder.JiraWriter, error) { return fake, nil }
 	t.Cleanup(func() { repoFinderJiraWriter = old })
 
 	workspace := t.TempDir()
-	raw, err := json.Marshal(repofinder.Manifest{Issue: "PROJ-7", Candidates: []repofinder.Candidate{
+	raw, err := json.Marshal(repofinder.Manifest{Issue: "PROJ-7", Turn: client.turn, Candidates: []repofinder.Candidate{
 		{ID: "github.com/acme/secret", Readable: true, Public: true},
 		{ID: "github.com/acme/injected", Readable: true, Public: true},
 	}})
@@ -328,7 +338,7 @@ func TestRepoFinderApplyCmd_TamperedManifest(t *testing.T) {
 func TestRepoFinderApplyCmd_Errors(t *testing.T) {
 	fullsendDir := writeLayeredConfig(t, jiraConnectionsConfig, "")
 	client := repoFinderStep(t)
-	workspace, result := repoFinderWorkspace(t, "PROJ-7", `{"targets":[],"reason":""}`)
+	workspace, result := repoFinderWorkspace(t, client.turn, "PROJ-7", `{"targets":[],"reason":""}`)
 	_, err := runRepoFinderCmd(t, "apply", "--fullsend-dir", fullsendDir, "--issue", "PROJ-8", "--workspace", workspace, "--result", result)
 	assert.ErrorContains(t, err, "the workspace is for PROJ-7, not PROJ-8")
 	_, err = runRepoFinderCmd(t, "apply", "--fullsend-dir", fullsendDir, "--issue", "PROJ-7", "--workspace", t.TempDir(), "--result", result)
@@ -336,10 +346,21 @@ func TestRepoFinderApplyCmd_Errors(t *testing.T) {
 	_, err = runRepoFinderCmd(t, "apply", "--fullsend-dir", fullsendDir, "--issue", "PROJ-7", "--workspace", workspace, "--result", filepath.Join(t.TempDir(), "none.json"))
 	assert.ErrorContains(t, err, "reading result")
 
-	// The step must still be held, readably, when apply runs.
+	// Nothing is written unless the run still leads the snapshot's turn.
+	noTurn, _ := repoFinderWorkspace(t, jirapoll.RunTurn{}, "PROJ-7", `{"targets":[],"reason":""}`)
+	_, err = runRepoFinderCmd(t, "apply", "--fullsend-dir", fullsendDir, "--issue", "PROJ-7", "--workspace", noTurn, "--result", result)
+	assert.ErrorContains(t, err, "the workspace names no lead turn")
+	earlier := client.turn
+	earlier.LeadAt = earlier.LeadAt.Add(-time.Minute)
+	otherTurn, _ := repoFinderWorkspace(t, earlier, "PROJ-7", `{"targets":[],"reason":""}`)
+	_, err = runRepoFinderCmd(t, "apply", "--fullsend-dir", fullsendDir, "--issue", "PROJ-7", "--workspace", otherTurn, "--result", result)
+	assert.ErrorContains(t, err, "the Jira lead lease is not held")
+	byHolds := client.turn
+	byHolds.Request = time.Time{}
+	holdsTurn, _ := repoFinderWorkspace(t, byHolds, "PROJ-7", `{"targets":[],"reason":""}`)
 	client.holdsErr = errors.New("Jira is down")
-	_, err = runRepoFinderCmd(t, "apply", "--fullsend-dir", fullsendDir, "--issue", "PROJ-7", "--workspace", workspace, "--result", result)
-	assert.ErrorContains(t, err, "Jira is down")
+	_, err = runRepoFinderCmd(t, "apply", "--fullsend-dir", fullsendDir, "--issue", "PROJ-7", "--workspace", holdsTurn, "--result", result)
+	assert.ErrorContains(t, err, "cannot read the lead lease")
 	client.holdsErr = nil
 	t.Setenv("REPO_FULL_NAME", "")
 	t.Setenv("GITHUB_REPOSITORY", "")
@@ -418,4 +439,23 @@ func TestRepoFinderSnapshotCmd(t *testing.T) {
 		readable[c.ID] = c.Readable
 	}
 	assert.Equal(t, map[string]bool{"github.com/acme/open": true, "github.com/acme/platform": true, "github.com/acme/secret": false}, readable)
+}
+
+// A repository this forge cannot answer for is public only when an
+// anonymous read on its own host says so.
+func TestRepoFinderForge_AnonymousFallback(t *testing.T) {
+	repoFinderFakes(t, repoFinderStepForge(), nil)
+	repoFinderAnonymousVisibility = func(_ context.Context, id string) jirapoll.Visibility {
+		if id == "gitlab.com/group/public" {
+			return jirapoll.VisibilityPublic
+		}
+		return jirapoll.VisibilityUnknown
+	}
+	_, _, vis, err := repoFinderForge(repoFinderEnv{forge: repos.ForgeGitHub}, jirapoll.RunTarget{Forge: jirapoll.TargetForgeGitHub, Repo: "acme/platform"})
+	require.NoError(t, err)
+	ctx := context.Background()
+	assert.Equal(t, jirapoll.VisibilityPublic, vis(ctx, "github.com/acme/open"))
+	assert.Equal(t, jirapoll.VisibilityPrivate, vis(ctx, "github.com/acme/secret"))
+	assert.Equal(t, jirapoll.VisibilityPublic, vis(ctx, "gitlab.com/group/public"))
+	assert.Equal(t, jirapoll.VisibilityUnknown, vis(ctx, "gitlab.com/group/hidden"))
 }

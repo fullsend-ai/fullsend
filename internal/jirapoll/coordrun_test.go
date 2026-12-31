@@ -351,7 +351,7 @@ func TestStepCandidates(t *testing.T) {
 		labelAdd("113", coordSelf, f.request.Add(registrationWindow+time.Minute), label(coordCandidate, "github.com/acme/late")))
 	f.mc.issues["PROJ-1"].Fields.Labels = append(f.mc.issues["PROJ-1"].Fields.Labels,
 		label(coordCandidate, selfRepo), label(coordCandidate, otherRepo), label(coordCandidate, "github.com/acme/foreign"), label(coordCandidate, "github.com/acme/late"))
-	got, err := StepCandidates(context.Background(), f.mc, leaseTarget, "PROJ-1", agentTriage)
+	got, err := StepCandidates(context.Background(), f.mc, leaseTarget, "PROJ-1", agentTriage, time.Time{})
 	if err != nil {
 		t.Fatalf("StepCandidates() error = %v", err)
 	}
@@ -374,7 +374,7 @@ func TestRepoFinderStepHolds(t *testing.T) {
 	if err != nil || !lease.Held {
 		t.Fatalf("CheckLease(repo-finder) = %+v, %v; want held", lease, err)
 	}
-	got, err := StepCandidates(context.Background(), f.mc, leaseTarget, "PROJ-1", agentRepoFinder)
+	got, err := StepCandidates(context.Background(), f.mc, leaseTarget, "PROJ-1", agentRepoFinder, time.Time{})
 	if err != nil || !slices.Equal(got, []string{selfRepo}) {
 		t.Errorf("StepCandidates(repo-finder) = %v, %v", got, err)
 	}
@@ -412,7 +412,7 @@ func TestStepCandidates_Errors(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			f := newLeaseFixture(t)
 			tt.setup(f)
-			if _, err := StepCandidates(context.Background(), f.mc, leaseTarget, "PROJ-1", agentTriage); err == nil || !strings.Contains(err.Error(), tt.want) {
+			if _, err := StepCandidates(context.Background(), f.mc, leaseTarget, "PROJ-1", agentTriage, time.Time{}); err == nil || !strings.Contains(err.Error(), tt.want) {
 				t.Errorf("StepCandidates() = %v, want %q", err, tt.want)
 			}
 		})
@@ -426,7 +426,7 @@ func TestStepCandidates_OldHold(t *testing.T) {
 	setHold(f.mc, "PROJ-1", agentTriage, old)
 	f.mc.changelog["PROJ-1"] = append(f.mc.changelog["PROJ-1"], labelAdd("110", coordSelf, old.Add(time.Minute), label(coordCandidate, selfRepo)))
 	f.mc.issues["PROJ-1"].Fields.Labels = append(f.mc.issues["PROJ-1"].Fields.Labels, label(coordCandidate, selfRepo))
-	if got, err := StepCandidates(context.Background(), f.mc, leaseTarget, "PROJ-1", agentTriage); err != nil || !slices.Equal(got, []string{selfRepo}) {
+	if got, err := StepCandidates(context.Background(), f.mc, leaseTarget, "PROJ-1", agentTriage, time.Time{}); err != nil || !slices.Equal(got, []string{selfRepo}) {
 		t.Errorf("StepCandidates() = %v, %v", got, err)
 	}
 }
@@ -446,5 +446,21 @@ func TestExportedLabelHelpers(t *testing.T) {
 	}
 	if !IsReservedLabel("Lead:github.com/acme/app") || !IsReservedLabel("force-target:x") || IsReservedLabel("fs:repo-finder:needs-human") {
 		t.Error("IsReservedLabel misjudged")
+	}
+}
+
+// A step named by its request reads no holds, and ConfirmTurn asks for no
+// margin.
+func TestStepCandidates_ByRequest(t *testing.T) {
+	f := newLeaseFixture(t)
+	delete(f.mc.properties["PROJ-1"], holdsKey)
+	f.mc.changelog["PROJ-1"] = append(f.mc.changelog["PROJ-1"], labelAdd("110", coordSelf, f.request.Add(time.Minute), label(coordCandidate, selfRepo)))
+	f.mc.issues["PROJ-1"].Fields.Labels = append(f.mc.issues["PROJ-1"].Fields.Labels, label(coordCandidate, selfRepo))
+	if got, err := StepCandidates(context.Background(), f.mc, leaseTarget, "PROJ-1", agentTriage, f.request); err != nil || !slices.Equal(got, []string{selfRepo}) {
+		t.Errorf("StepCandidates() = %v, %v", got, err)
+	}
+	late := f.leadAt.Add(leaseDuration - time.Minute)
+	if lease, err := ConfirmTurn(context.Background(), f.mc, leaseTarget, "PROJ-1", agentTriage, f.turn, late); err != nil || !lease.Held {
+		t.Errorf("ConfirmTurn() a minute before the lease ends = %+v, %v; want held", lease, err)
 	}
 }

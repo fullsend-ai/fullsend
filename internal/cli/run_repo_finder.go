@@ -83,8 +83,12 @@ func prepareRepoFinderWorkspace(ctx context.Context, jc jiraConn, agentName stri
 	if refusal != "" {
 		return fail(fmt.Errorf("repo-finder: %s", refusal))
 	}
-	if _, refusal := confirmJiraLease(ctx, jc, agentName, opts, forgePlatform, turn, time.Now()); refusal != "" {
+	lease, refusal := confirmJiraLease(ctx, jc, agentName, opts, forgePlatform, turn, time.Now())
+	if refusal != "" {
 		return fail(fmt.Errorf("repo-finder: the Jira lead lease is not held: %s", refusal))
+	}
+	if lease == nil {
+		return fail(errors.New("repo-finder: no lead lease was confirmed"))
 	}
 	env := runRepoFinderEnv(os.Getenv)
 	env.forge, env.repo, env.mintURL = forgePlatform, opts.statusRepo, mintURL
@@ -93,7 +97,7 @@ func prepareRepoFinderWorkspace(ctx context.Context, jc jiraConn, agentName stri
 	printer.StepStart("Reading the repo-finder candidates of " + issueKey)
 	snapCtx, cancel := context.WithTimeout(ctx, repoFinderTimeout)
 	defer cancel()
-	m, err := takeRepoFinderSnapshot(snapCtx, conn, env, target, issueKey, out, firstEnv(os.Getenv, "GITHUB_WORKSPACE", "CI_PROJECT_DIR"))
+	m, err := takeRepoFinderSnapshot(snapCtx, conn, env, target, issueKey, lease.lease.Turn(), out, firstEnv(os.Getenv, "GITHUB_WORKSPACE", "CI_PROJECT_DIR"))
 	if err != nil {
 		return fail(fmt.Errorf("repo-finder snapshot: %s", redactFeedback(err.Error(), nil)))
 	}

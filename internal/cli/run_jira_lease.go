@@ -23,6 +23,10 @@ import (
 // for a connection that failed to resolve, so confirmJiraLease fails closed.
 var sharedJiraEnabled = func(jiraConn) bool { return false }
 
+// sharedJiraEnv is set to 1 for the run's scripts in a shared Jira project,
+// where the agents' label guard reserves the coordination label prefixes.
+const sharedJiraEnv = "FULLSEND_SHARED_JIRA"
+
 // jiraLeadAgents are the agents a shared Jira step runs only in its lead.
 var jiraLeadAgents = map[string]bool{"triage": true, "repo-finder": true}
 

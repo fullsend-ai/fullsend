@@ -1101,6 +1101,11 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 	// Jira consumers read connections.jira from the canonical entity-source
 	// model (declared explicitly or translated from tracker.jira).
 	runJiraConn := lookupJiraConn(orgCfg)
+	// The agents' label guard reserves the coordination label prefixes
+	// only in a shared Jira project (ADR 0186 item 1).
+	if sharedJiraEnabled(runJiraConn) {
+		setFlagEnv(sharedJiraEnv, "1")
+	}
 	jiraEnv, err := resolveJiraRunEnv(ctx, sOpts.trackerSource, runJiraConn, rFlags.offline, discoverJiraGatewayURL)
 	if err != nil {
 		return err
@@ -3872,7 +3877,13 @@ bootstrapSandbox:
 	}
 	printer.Blank()
 
-	return runTerminalError(h.ValidationLoop != nil, validationPassed, lastIterTimedOut, lastExitCode, agentExitReason, runCount, lastIterElapsed, timeout)
+	termErr := runTerminalError(h.ValidationLoop != nil, validationPassed, lastIterTimedOut, lastExitCode, agentExitReason, runCount, lastIterElapsed, timeout)
+	if agentName == repofinder.Agent && h.ValidationLoop != nil && !validationPassed && !lastIterTimedOut {
+		// Another lead turn would get the same output from the same
+		// candidates (ADR 0186 item 3).
+		return fatalStep("repo-finder's output failed validation in every iteration", termErr)
+	}
+	return termErr
 }
 
 func bootstrapCommon(sandboxName, fullsendBinary string, h *harness.Harness) error {

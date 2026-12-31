@@ -56,9 +56,9 @@ const dispatchClockSkew = 2 * time.Minute
 // ParseRunTurn); a transport that carries only the normalized event, such as
 // a GitLab pipeline, gives the time its dispatch was created instead.
 type RunTurn struct {
-	Request      time.Time // when the step's request was made
-	LeadAt       time.Time // when the turn's lead: label was added
-	DispatchedAt time.Time // when the run's dispatch was created, if LeadAt is unknown
+	Request      time.Time `json:"request,omitzero"`       // when the step's request was made
+	LeadAt       time.Time `json:"lead_at,omitzero"`       // when the turn's lead: label was added
+	DispatchedAt time.Time `json:"dispatched_at,omitzero"` // when the run's dispatch was created, if LeadAt is unknown
 }
 
 // coordinationMember is the event payload member in which the poller names
@@ -125,6 +125,10 @@ type Lease struct {
 	turn     RunTurn // the confirmed turn: its request and lead time
 }
 
+// Turn returns the lead turn a held lease confirmed, with its request and
+// lead time filled in.
+func (l Lease) Turn() RunTurn { return l.turn }
+
 // CheckLease reports whether target still holds the lead lease of agent's
 // step on issueKey that its run was dispatched for (ADR 0186 items 2 and 3):
 // the lead turn that turn names is still the step's live lease at now, with
@@ -137,6 +141,13 @@ type Lease struct {
 // runs the step again. An error means the lease could not be read at all.
 func CheckLease(ctx context.Context, c LeaseClient, target RunTarget, issueKey, agent string, turn RunTurn, now time.Time) (Lease, error) {
 	return checkLease(ctx, c, target, issueKey, agent, turn, now, postScriptMargin)
+}
+
+// ConfirmTurn reports whether target still holds the lead lease of turn,
+// as CheckLease does but with no margin: for a write the run makes right
+// after a CheckLease that left it the margin, such as repo-finder's apply.
+func ConfirmTurn(ctx context.Context, c LeaseClient, target RunTarget, issueKey, agent string, turn RunTurn, now time.Time) (Lease, error) {
+	return checkLease(ctx, c, target, issueKey, agent, turn, now, 0)
 }
 
 func checkLease(ctx context.Context, c LeaseClient, target RunTarget, issueKey, agent string, turn RunTurn, now time.Time, margin time.Duration) (Lease, error) {
@@ -322,23 +333,26 @@ func NeedsHumanLabel(agent string) string { return needsHumanLabel(agent) }
 // StepCandidates returns the repositories that registered for agent's step
 // on issueKey in time to take part, sorted: those whose candidate: label,
 // added by the shared account, is on the issue and was added before the
-// step's registration closed (ADR 0186 items 2 and 7). The step's request
-// comes from target's request holds, as CheckLease reads them; an
-// incomplete changelog is an error, so no candidate is missed.
-func StepCandidates(ctx context.Context, c LeaseClient, target RunTarget, issueKey, agent string) ([]string, error) {
-	p := &Poller{opts: target.options()}
-	raw, err := c.GetEntityProperty(ctx, issueKey, p.holdsKey())
-	if errors.Is(err, forge.ErrNotFound) {
-		return nil, fmt.Errorf("the poller holds no step on %s", issueKey)
+// step's registration closed (ADR 0186 items 2 and 7). The step is the one
+// request opened, the request of the run's lead turn; a zero request reads
+// it from target's request holds, as CheckLease does. An incomplete
+// changelog is an error, so no candidate is missed.
+func StepCandidates(ctx context.Context, c LeaseClient, target RunTarget, issueKey, agent string, request time.Time) ([]string, error) {
+	if request.IsZero() {
+		p := &Poller{opts: target.options()}
+		raw, err := c.GetEntityProperty(ctx, issueKey, p.holdsKey())
+		if errors.Is(err, forge.ErrNotFound) {
+			return nil, fmt.Errorf("the poller holds no step on %s", issueKey)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("get holds property: %w", err)
+		}
+		holds, expired := p.parseHolds(raw)
+		for key, t := range expired {
+			holds[key] = t
+		}
+		request = holds[agent]
 	}
-	if err != nil {
-		return nil, fmt.Errorf("get holds property: %w", err)
-	}
-	holds, expired := p.parseHolds(raw)
-	for key, t := range expired {
-		holds[key] = t
-	}
-	request := holds[agent]
 	if request.IsZero() {
 		return nil, fmt.Errorf("the poller holds no %s step on %s", agent, issueKey)
 	}

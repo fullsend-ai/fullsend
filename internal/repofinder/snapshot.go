@@ -55,6 +55,14 @@ type Candidate struct {
 type Manifest struct {
 	Issue      string      `json:"issue"`
 	Candidates []Candidate `json:"candidates"`
+	// Turn is the lead turn the snapshot was taken under; apply confirms
+	// it is still held before it writes (ADR 0186 item 2).
+	Turn jirapoll.RunTurn `json:"turn,omitzero"`
+	// SawPrivate records that some candidate was not known to be public
+	// when the snapshot was taken. The privacy rules it sets hold for the
+	// comment even if that candidate leaves the step later (ADR 0186
+	// item 7).
+	SawPrivate bool `json:"saw_private,omitempty"`
 }
 
 // Sources is how the snapshot step reaches candidates, in the order of ADR
@@ -82,8 +90,8 @@ type Sources struct {
 // listed as unreadable with the reason; reading one never fails the step.
 // A repository that is not known to be private reads no candidate that is
 // not known to be public (ADR 0186 item 7).
-func Snapshot(ctx context.Context, issueKey string, candidates []string, src Sources, dir string) (Manifest, error) {
-	m := Manifest{Issue: issueKey, Candidates: []Candidate{}}
+func Snapshot(ctx context.Context, issueKey string, turn jirapoll.RunTurn, candidates []string, src Sources, dir string) (Manifest, error) {
+	m := Manifest{Issue: issueKey, Candidates: []Candidate{}, Turn: turn}
 	var buf bytes.Buffer
 	gz := gzip.NewWriter(&buf)
 	tw := tar.NewWriter(gz)
@@ -102,6 +110,7 @@ func Snapshot(ctx context.Context, issueKey string, candidates []string, src Sou
 		}
 		m.Candidates = append(m.Candidates, c)
 	}
+	m.SawPrivate = slices.ContainsFunc(m.Candidates, func(c Candidate) bool { return !c.Public })
 	if err := tw.Close(); err != nil {
 		return Manifest{}, fmt.Errorf("closing snapshots: %w", err)
 	}

@@ -86,7 +86,7 @@ func newRepoFinderSnapshotCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			m, err := takeRepoFinderSnapshot(ctx, conn, env, target, f.issue, out, repoDir)
+			m, err := takeRepoFinderSnapshot(ctx, conn, env, target, f.issue, jirapoll.RunTurn{}, out, repoDir)
 			if err != nil {
 				return err
 			}
@@ -102,13 +102,15 @@ func newRepoFinderSnapshotCmd() *cobra.Command {
 }
 
 // takeRepoFinderSnapshot reads the candidates of the repo-finder step on
-// issueKey, as the poller recorded it for target, into out.
-func takeRepoFinderSnapshot(ctx context.Context, conn config.ResolvedConnection, env repoFinderEnv, target jirapoll.RunTarget, issueKey, out, repoDir string) (repofinder.Manifest, error) {
+// issueKey that turn leads into out, and records turn in the manifest for
+// apply to confirm. A zero turn, for inspection, reads the step the poller
+// recorded for target, and its manifest cannot be applied.
+func takeRepoFinderSnapshot(ctx context.Context, conn config.ResolvedConnection, env repoFinderEnv, target jirapoll.RunTarget, issueKey string, turn jirapoll.RunTurn, out, repoDir string) (repofinder.Manifest, error) {
 	client, err := newJiraLeaseClient(conn)
 	if err != nil {
 		return repofinder.Manifest{}, err
 	}
-	candidates, err := jirapoll.StepCandidates(ctx, client, target, issueKey, repofinder.Agent)
+	candidates, err := jirapoll.StepCandidates(ctx, client, target, issueKey, repofinder.Agent, turn.Request)
 	if err != nil {
 		return repofinder.Manifest{}, err
 	}
@@ -116,7 +118,7 @@ func takeRepoFinderSnapshot(ctx context.Context, conn config.ResolvedConnection,
 	if err != nil {
 		return repofinder.Manifest{}, err
 	}
-	return repofinder.Snapshot(ctx, issueKey, candidates, src, out)
+	return repofinder.Snapshot(ctx, issueKey, turn, candidates, src, out)
 }
 
 // snapshotSummary says how many candidates a snapshot read.
@@ -169,7 +171,19 @@ func newRepoFinderApplyCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			candidates, err := jirapoll.StepCandidates(ctx, lc, target, f.issue, repofinder.Agent)
+			// Nothing is written unless the run still leads the turn
+			// the snapshot was taken under.
+			if m.Turn.LeadAt.IsZero() {
+				return errors.New("the workspace names no lead turn; only a snapshot fullsend run took can be applied")
+			}
+			lease, err := jirapoll.ConfirmTurn(ctx, lc, target, f.issue, repofinder.Agent, m.Turn, time.Now())
+			if err != nil {
+				return fmt.Errorf("cannot read the lead lease: %w", err)
+			}
+			if !lease.Held {
+				return fmt.Errorf("the Jira lead lease is not held: %s", lease.Reason)
+			}
+			candidates, err := jirapoll.StepCandidates(ctx, lc, target, f.issue, repofinder.Agent, m.Turn.Request)
 			if err != nil {
 				return err
 			}
@@ -254,6 +268,10 @@ func (e repoFinderEnv) target() (jirapoll.RunTarget, error) {
 
 // repoFinderForgeClient builds the forge client the visibility reads use;
 // tests replace it.
+// repoFinderAnonymousVisibility reads a repository's visibility with no
+// credential; tests replace it.
+var repoFinderAnonymousVisibility = anonymousVisibility
+
 var repoFinderForgeClient = func(forgeName string) (forge.Client, error) {
 	return newForgeClient(forgeName, "", "")
 }
@@ -341,9 +359,10 @@ func splitRepoID(id, instance, forgeName string) (owner, repo string, ok bool) {
 // that every identity on its forge shares (as the poller derives its own),
 // and a visibility lookup on that forge. Without a forge client it fails,
 // since every candidate would read as unknown. The lookup asks once per
-// repository and step, so every answer about one repository agrees; a
-// failed lookup, another instance or a visibility other than public or
-// private is unknown.
+// repository and step, so every answer about one repository agrees. A
+// repository it cannot answer for, on another instance or after a failed
+// read, is public only when an anonymous read on its own host says so, and
+// otherwise unknown.
 func repoFinderForge(env repoFinderEnv, target jirapoll.RunTarget) (string, string, func(context.Context, string) jirapoll.Visibility, error) {
 	self, err := jirapoll.RepositoryIdentity(target)
 	if err != nil {
@@ -356,7 +375,7 @@ func repoFinderForge(env repoFinderEnv, target jirapoll.RunTarget) (string, stri
 	}
 	var mu sync.Mutex
 	seen := map[string]jirapoll.Visibility{}
-	lookup := func(ctx context.Context, id string) jirapoll.Visibility {
+	own := func(ctx context.Context, id string) jirapoll.Visibility {
 		owner, repo, ok := splitRepoID(id, instance, env.forge)
 		if !ok {
 			return jirapoll.VisibilityUnknown
@@ -372,6 +391,15 @@ func repoFinderForge(env repoFinderEnv, target jirapoll.RunTarget) (string, stri
 			return jirapoll.VisibilityPrivate
 		}
 		return jirapoll.VisibilityUnknown
+	}
+	// A repository this forge cannot answer for, such as one on another
+	// forge, is public only when an anonymous read on its own host says so
+	// (ADR 0186 item 7).
+	lookup := func(ctx context.Context, id string) jirapoll.Visibility {
+		if v := own(ctx, id); v != jirapoll.VisibilityUnknown {
+			return v
+		}
+		return repoFinderAnonymousVisibility(ctx, id)
 	}
 	visibility := func(ctx context.Context, id string) jirapoll.Visibility {
 		mu.Lock()

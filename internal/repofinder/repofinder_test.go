@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/fullsend-ai/fullsend/internal/forge/jira"
 	"github.com/fullsend-ai/fullsend/internal/jirapoll"
@@ -90,9 +91,13 @@ func untar(t *testing.T, dir string) map[string]string {
 func TestSnapshot_PrivateLead(t *testing.T) {
 	s := &sources{}
 	dir := t.TempDir()
-	m, err := Snapshot(context.Background(), "PROJ-1", []string{private, public, self, unknown}, s.build(true), dir)
+	turn := jirapoll.RunTurn{Request: time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC), LeadAt: time.Date(2026, 12, 1, 10, 20, 0, 0, time.UTC)}
+	m, err := Snapshot(context.Background(), "PROJ-1", turn, []string{private, public, self, unknown}, s.build(true), dir)
 	if err != nil {
 		t.Fatalf("Snapshot() error = %v", err)
+	}
+	if !m.SawPrivate || !m.Turn.LeadAt.Equal(turn.LeadAt) {
+		t.Errorf("manifest saw private %v, turn %+v", m.SawPrivate, m.Turn)
 	}
 	want := []Candidate{
 		{ID: private, Readable: true, Dir: "candidates/0"},
@@ -112,7 +117,7 @@ func TestSnapshot_PrivateLead(t *testing.T) {
 		t.Errorf("snapshots = %v", files)
 	}
 	read, err := ReadManifest(dir)
-	if err != nil || !slices.Equal(read.Candidates, m.Candidates) || read.Issue != "PROJ-1" {
+	if err != nil || !slices.Equal(read.Candidates, m.Candidates) || read.Issue != "PROJ-1" || !read.SawPrivate || !read.Turn.Request.Equal(turn.Request) || !read.Turn.LeadAt.Equal(turn.LeadAt) {
 		t.Errorf("ReadManifest() = %+v, %v", read, err)
 	}
 }
@@ -121,7 +126,7 @@ func TestSnapshot_PrivateLead(t *testing.T) {
 // be public, and asks the mint for nothing.
 func TestSnapshot_PublicLeadReadsOnlyPublic(t *testing.T) {
 	s := &sources{}
-	m, err := Snapshot(context.Background(), "PROJ-1", []string{private, public, self, unknown}, s.build(false), t.TempDir())
+	m, err := Snapshot(context.Background(), "PROJ-1", jirapoll.RunTurn{}, []string{private, public, self, unknown}, s.build(false), t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -171,7 +176,7 @@ func TestSnapshot_Unreadable(t *testing.T) {
 			if tt.setup != nil {
 				tt.setup(s, &src)
 			}
-			m, err := Snapshot(context.Background(), "PROJ-1", []string{tt.id}, src, t.TempDir())
+			m, err := Snapshot(context.Background(), "PROJ-1", jirapoll.RunTurn{}, []string{tt.id}, src, t.TempDir())
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -203,7 +208,7 @@ func TestSnapshot_Bounds(t *testing.T) {
 		return files, nil
 	}}
 	dir := t.TempDir()
-	if _, err := Snapshot(context.Background(), "PROJ-1", []string{public}, s.build(true), dir); err != nil {
+	if _, err := Snapshot(context.Background(), "PROJ-1", jirapoll.RunTurn{}, []string{public}, s.build(true), dir); err != nil {
 		t.Fatal(err)
 	}
 	files := untar(t, dir)
@@ -248,7 +253,7 @@ func TestSnapshot_WriteErrors(t *testing.T) {
 	if err := os.WriteFile(file, nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Snapshot(context.Background(), "PROJ-1", []string{public}, s.build(true), filepath.Join(file, "sub")); err == nil {
+	if _, err := Snapshot(context.Background(), "PROJ-1", jirapoll.RunTurn{}, []string{public}, s.build(true), filepath.Join(file, "sub")); err == nil {
 		t.Error("Snapshot() into a path under a file succeeded")
 	}
 	if _, err := ReadManifest(t.TempDir()); err == nil {
@@ -271,6 +276,15 @@ type fakeJira struct {
 	nilIssue bool
 	addErr   error
 	commErr  error
+	removed  []string
+	rmErr    error
+	writes   []string // every label write and comment, in order
+}
+
+func (f *fakeJira) RemoveIssueLabel(_ context.Context, _, label string) error {
+	f.removed = append(f.removed, label)
+	f.writes = append(f.writes, "-"+label)
+	return f.rmErr
 }
 
 func (f *fakeJira) GetIssue(context.Context, string) (*jira.Issue, error) {
@@ -282,12 +296,14 @@ func (f *fakeJira) GetIssue(context.Context, string) (*jira.Issue, error) {
 
 func (f *fakeJira) AddIssueLabel(_ context.Context, _, label string) error {
 	f.added = append(f.added, label)
+	f.writes = append(f.writes, "+"+label)
 	return f.addErr
 }
 
 func (f *fakeJira) CreateCommentWithProperties(_ context.Context, _, body string, props []jira.CommentProperty) (*jira.Comment, error) {
 	f.comments = append(f.comments, body)
 	f.props = append(f.props, props...)
+	f.writes = append(f.writes, "comment")
 	return &jira.Comment{}, f.commErr
 }
 
@@ -303,7 +319,7 @@ var manifest = Manifest{Issue: "PROJ-1", Candidates: []Candidate{
 // public repositories, and does not quote the agent's reason while any
 // candidate is not known to be public.
 func TestApply_Targets(t *testing.T) {
-	f := &fakeJira{}
+	f := &fakeJira{labels: []string{"target:" + self, "TARGET:" + public, "candidate:" + self}}
 	out, err := Apply(context.Background(), f, manifest, Result{
 		Targets: []string{" GitHub.com/Acme/Secret ", public, public, unknown, "github.com/elsewhere/x", unknown},
 		Reason:  "The change touches the secret-billing repo, plus " + public + ".",
@@ -317,8 +333,10 @@ func TestApply_Targets(t *testing.T) {
 	if want := []string{unknown, "github.com/elsewhere/x"}; !slices.Equal(out.Rejected, want) {
 		t.Errorf("rejected = %v, want %v", out.Rejected, want)
 	}
-	if want := []string{"target:" + public, "target:" + private}; !slices.Equal(f.added, want) {
-		t.Errorf("added %v, want %v", f.added, want)
+	// The target: labels become exactly the choice, each added afresh in
+	// this turn, before the comment.
+	if want := []string{"-target:" + self, "-target:" + public, "+target:" + public, "-target:" + private, "+target:" + private, "comment"}; !slices.Equal(f.writes, want) {
+		t.Errorf("writes %v, want %v", f.writes, want)
 	}
 	if len(f.comments) != 1 {
 		t.Fatalf("comments = %v", f.comments)
@@ -345,16 +363,18 @@ func TestApply_NoTargetStops(t *testing.T) {
 	if err != nil || !out.Stopped {
 		t.Fatalf("Apply() = %+v, %v", out, err)
 	}
-	if !slices.Equal(f.added, []string{"fs:repo-finder:needs-human"}) || len(f.comments) != 1 {
-		t.Errorf("added %v, comments %v", f.added, f.comments)
+	if want := []string{"comment", "+fs:repo-finder:needs-human"}; !slices.Equal(f.writes, want) {
+		t.Errorf("writes %v, want %v: the comment goes first", f.writes, want)
 	}
 	if !strings.Contains(f.comments[0], "add force-target:<host>/<path>") || strings.Contains(f.comments[0], "secret") {
 		t.Errorf("comment:\n%s", f.comments[0])
 	}
 
+	// A label left from an earlier step is added again, so the stop is
+	// recorded for this one, with its own comment.
 	f = &fakeJira{labels: []string{"FS:repo-finder:needs-human"}}
-	if _, err := Apply(context.Background(), f, manifest, Result{}); err != nil || len(f.comments) != 0 || len(f.added) != 1 {
-		t.Errorf("label present: err %v, comments %v, added %v", err, f.comments, f.added)
+	if _, err := Apply(context.Background(), f, manifest, Result{}); err != nil || !slices.Equal(f.writes, []string{"comment", "-FS:repo-finder:needs-human", "+fs:repo-finder:needs-human"}) {
+		t.Errorf("label present: err %v, writes %v", err, f.writes)
 	}
 }
 
@@ -371,6 +391,12 @@ func TestApply_Errors(t *testing.T) {
 		{name: "issue read", jira: &fakeJira{issueErr: boom}, want: "get issue PROJ-1"},
 		{name: "no issue", jira: &fakeJira{nilIssue: true}, want: "no issue returned"},
 		{name: "stop label", jira: &fakeJira{addErr: boom}, want: "adding fs:repo-finder:needs-human"},
+		{name: "stop comment", jira: &fakeJira{commErr: boom}, want: "commenting on PROJ-1"},
+		{name: "stale stop label", jira: &fakeJira{labels: []string{"fs:repo-finder:needs-human"}, rmErr: boom}, want: "removing fs:repo-finder:needs-human"},
+		{name: "stale target", jira: &fakeJira{labels: []string{"target:" + self}, rmErr: boom}, result: Result{Targets: []string{public}}, want: "removing target:" + self},
+		{name: "chosen target", jira: &fakeJira{rmErr: boom}, result: Result{Targets: []string{public}}, want: "removing target:" + public},
+		{name: "issue read for targets", jira: &fakeJira{issueErr: boom}, result: Result{Targets: []string{public}}, want: "get issue PROJ-1"},
+		{name: "no issue for targets", jira: &fakeJira{nilIssue: true}, result: Result{Targets: []string{public}}, want: "no issue returned"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -468,5 +494,35 @@ func TestReasonNoteBounds(t *testing.T) {
 	}
 	if got := quote("a\nb"); got != "> a\n> b" {
 		t.Errorf("quote() = %q", got)
+	}
+}
+
+// A private candidate that left the step after the snapshot still keeps the
+// agent's reason unquoted (ADR 0186 item 7).
+func TestVerify_KeepsSnapshotPrivacy(t *testing.T) {
+	m := Verify(context.Background(), manifest, []string{public}, func(context.Context, string) jirapoll.Visibility { return jirapoll.VisibilityPublic })
+	if !m.SawPrivate || strings.Contains(reasonNote(m, private), private) {
+		t.Errorf("reason quoted after the private candidate left: %+v", m)
+	}
+	m = Verify(context.Background(), Manifest{Issue: "PROJ-1", SawPrivate: true, Candidates: []Candidate{{ID: public, Readable: true, Public: true}}}, []string{public},
+		func(context.Context, string) jirapoll.Visibility { return jirapoll.VisibilityPublic })
+	if !m.SawPrivate || !strings.Contains(reasonNote(m, "x"), "not quoted") {
+		t.Errorf("a manifest that saw a private candidate quoted the reason: %+v", m)
+	}
+	if got := Verify(context.Background(), allPublic, []string{self, public}, func(context.Context, string) jirapoll.Visibility { return jirapoll.VisibilityPublic }); got.SawPrivate {
+		t.Error("an all-public step saw a private candidate")
+	}
+}
+
+// The comments carry the step they were posted for.
+func TestApply_CommentNamesTheStep(t *testing.T) {
+	f := &fakeJira{}
+	m := allPublic
+	m.Turn = jirapoll.RunTurn{Request: time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)}
+	if _, err := Apply(context.Background(), f, m, Result{Targets: []string{public}}); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.props) != 1 || !strings.Contains(string(f.props[0].Value), `"step":"2026-12-01T10:00:00Z"`) {
+		t.Errorf("props = %s", f.props)
 	}
 }
