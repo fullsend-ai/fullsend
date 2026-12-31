@@ -581,3 +581,86 @@ func TestUpdatedFollowsActivity(t *testing.T) {
 	_, updated = served()
 	assert.True(t, updated.Equal(t2), "property calls moved updated to %s", updated)
 }
+
+// A search for a coordination label of a shared Jira project (ADR 0186)
+// returns only the issues that carry it, compared without regard to case;
+// other queries still return every issue.
+func TestSearchFiltersCoordinationLabel(t *testing.T) {
+	t.Parallel()
+	srv, state := NewServer()
+	t.Cleanup(srv.Close)
+	state.AddIssue("PROJ-1", []string{"candidate:github.com/acme/platform", "bug"})
+	state.AddIssue("PROJ-2", []string{"candidate:github.com/acme/other"})
+	state.AddIssue("PROJ-3", []string{"Candidate:GitHub.com/Acme/Platform"})
+	state.AddIssue("PROJ-4", nil)
+
+	client, err := jira.New("test-token", jira.WithBaseURL(srv.URL))
+	require.NoError(t, err)
+	ctx := context.Background()
+
+	issues, err := client.SearchIssues(ctx, `project = "PROJ" AND (labels = "candidate:github.com/acme/platform")`, 0)
+	require.NoError(t, err)
+	var keys []string
+	for _, issue := range issues {
+		keys = append(keys, issue.Key)
+	}
+	assert.ElementsMatch(t, []string{"PROJ-1", "PROJ-3"}, keys)
+
+	all, err := client.SearchIssues(ctx, `project = "PROJ" AND (labels = "bug")`, 0)
+	require.NoError(t, err)
+	assert.Len(t, all, 4, "the mock applies only coordination label predicates")
+}
+
+// CreateCommentWithProperties posts a comment the mock stores with its
+// properties and finds again through the newest-first listing, so the
+// client's write confirmation succeeds.
+func TestCreateCommentWithProperties(t *testing.T) {
+	t.Parallel()
+	srv, state := NewServer()
+	t.Cleanup(srv.Close)
+	at := time.Now().Add(-5 * time.Minute).Truncate(time.Millisecond)
+	state.SetEditClock(func() time.Time { return at })
+	state.AddIssue("PROJ-1", nil)
+	state.AddCommentFromActorAt("PROJ-1", "first", "commenter-001", "Test Commenter", at.Add(-time.Minute))
+
+	client, err := jira.New("test-token", jira.WithBaseURL(srv.URL))
+	require.NoError(t, err)
+	ctx := context.Background()
+	marker := jira.CommentProperty{Key: "fullsend.test", Value: json.RawMessage(`{"v":1}`)}
+	comment, err := client.CreateCommentWithProperties(ctx, "PROJ-1", "**needs** a person", []jira.CommentProperty{marker})
+	require.NoError(t, err)
+	require.NotNil(t, comment)
+
+	stored := state.Comments("PROJ-1")
+	require.Len(t, stored, 2)
+	posted := stored[1]
+	me, err := client.GetMyself(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, me.AccountID, posted.Author.AccountID)
+	assert.Equal(t, at.Format(jiraTimeLayout), posted.Created)
+	var keys []string
+	for _, p := range posted.Properties {
+		keys = append(keys, p.Key)
+	}
+	assert.Contains(t, keys, "fullsend.test")
+
+	newest, _, err := client.ListNewestComments(ctx, "PROJ-1", 1)
+	require.NoError(t, err)
+	require.Len(t, newest, 1)
+	assert.Equal(t, posted.ID, newest[0].ID)
+
+	issue, err := client.GetIssue(ctx, "PROJ-1")
+	require.NoError(t, err)
+	assert.Equal(t, at.Format(jiraTimeLayout), issue.Fields.Updated, "a comment moves the issue's updated forward")
+
+	_, err = client.CreateCommentWithProperties(ctx, "PROJ-404", "x", nil)
+	require.ErrorContains(t, err, "404")
+
+	req, err := http.NewRequest(http.MethodPost, srv.URL+"/rest/api/3/issue/PROJ-1/comment", strings.NewReader(`{}`))
+	require.NoError(t, err)
+	req.Header.Set("Authorization", "Bearer test-token")
+	resp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	resp.Body.Close()
+	assert.Equal(t, http.StatusBadRequest, resp.StatusCode, "a comment without a body is refused")
+}
