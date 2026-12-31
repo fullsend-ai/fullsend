@@ -465,6 +465,56 @@ func TestBuildWebhookEvents_TriggerModesResolveActorKind(t *testing.T) {
 			}
 		}
 	})
+	t.Run("registered coder with custom username and failing lookup", func(t *testing.T) {
+		coder := UserRef{ID: 88, Username: "release-coder"} // bot flag omitted
+		for _, tc := range []struct {
+			human, bot bool
+			want       []string
+		}{{true, false, nil}, {false, true, []string{"review"}}} {
+			mc := newMockClient()
+			mrOpenedBy(mc, coder)
+			// A lookup must not be needed: the registered identity decides.
+			mc.userBotErr[coder.ID] = errors.New("lookup must not be needed")
+			p := newPoller(mc, tc.human, tc.bot)
+			p.opts.CoderUserID = coder.ID
+			got, err := p.BuildWebhookEvents(context.Background(), mrPayload(t, "open", coder.ID, 3, nil))
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if len(got) != 1 || !slices.Equal(got[0].Stages, tc.want) {
+				t.Fatalf("human=%v bot=%v: got %+v, want stages %v", tc.human, tc.bot, got, tc.want)
+			}
+		}
+	})
+	t.Run("project token username heuristic is not authoritative", func(t *testing.T) {
+		lookalike := UserRef{ID: 66, Username: "project_7_bot_abcdef"} // bot flag omitted
+		for _, tc := range []struct {
+			name       string
+			lookupErr  error
+			human, bot bool
+			want       []string
+		}{
+			{"confirmed human, human only", nil, true, false, []string{"review"}},
+			{"confirmed human, bot only", nil, false, true, nil},
+			{"failed lookup, bot only", errors.New("temporary user API failure"), false, true, nil},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				mc := newMockClient()
+				mrOpenedBy(mc, lookalike)
+				mc.userBot[lookalike.ID] = false
+				if tc.lookupErr != nil {
+					mc.userBotErr[lookalike.ID] = tc.lookupErr
+				}
+				got, err := newPoller(mc, tc.human, tc.bot).BuildWebhookEvents(context.Background(), mrPayload(t, "open", lookalike.ID, 3, nil))
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				if len(got) != 1 || !slices.Equal(got[0].Stages, tc.want) {
+					t.Fatalf("got %+v, want stages %v", got, tc.want)
+				}
+			})
+		}
+	})
 	t.Run("analyst label handoff with omitted flag", func(t *testing.T) {
 		for _, tc := range []struct {
 			human, bot bool
