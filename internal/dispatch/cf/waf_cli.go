@@ -236,18 +236,28 @@ var cfAPINotFoundLine = regexp.MustCompile(`(?im)^\s*(?:error:\s*)?(?:http\s+)?4
 
 // isCFAPINotFound reports whether cf's stderr carries a Cloudflare API
 // 404 response: either a line that is just the 404 status, or a JSON
-// object whose "status" is 404. Everything else, including other
-// "not found" text, is not treated as an absent resource, so the caller
-// keeps the failure as an error.
+// object whose top-level or nested error status is 404. Everything else,
+// including other "not found" text, is not treated as an absent resource,
+// so the caller keeps the failure as an error.
 func isCFAPINotFound(stderr []byte) bool {
 	text := strings.TrimSpace(string(stderr))
 	if cfAPINotFoundLine.MatchString(text) {
 		return true
 	}
 	var obj struct {
+		Status int             `json:"status"`
+		Error  json.RawMessage `json:"error"`
+	}
+	if json.Unmarshal([]byte(text), &obj) != nil {
+		return false
+	}
+	if obj.Status == http.StatusNotFound {
+		return true
+	}
+	var apiErr struct {
 		Status int `json:"status"`
 	}
-	return json.Unmarshal([]byte(text), &obj) == nil && obj.Status == http.StatusNotFound
+	return json.Unmarshal(obj.Error, &apiErr) == nil && apiErr.Status == http.StatusNotFound
 }
 
 func containsAny(s string, subs ...string) bool {
