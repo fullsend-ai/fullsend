@@ -66,7 +66,10 @@ func newRepoFinderSnapshotCmd() *cobra.Command {
 	var out, repoDir string
 	cmd := &cobra.Command{
 		Use:   "snapshot",
-		Short: "Read the step's candidate repositories into a workspace for the agent",
+		Short: "Read the step's candidate repositories into a workspace; fullsend run does this itself for repo-finder",
+		Long: "Read the step's candidate repositories into a workspace. fullsend run does this itself for the repo-finder agent; " +
+			"this command is for inspection. Its mint route needs GitHub Actions OIDC credentials, which no host-side script receives, " +
+			"so run from a script it reads private candidates as unreadable.",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ctx, cancel := context.WithTimeout(cmd.Context(), repoFinderTimeout)
 			defer cancel()
@@ -78,34 +81,16 @@ func newRepoFinderSnapshotCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			client, err := newJiraLeaseClient(conn)
-			if err != nil {
-				return err
-			}
 			env := runRepoFinderEnv(os.Getenv)
 			target, err := env.target()
 			if err != nil {
 				return err
 			}
-			candidates, err := jirapoll.StepCandidates(ctx, client, target, f.issue, repofinder.Agent)
+			m, err := takeRepoFinderSnapshot(ctx, conn, env, target, f.issue, out, repoDir)
 			if err != nil {
 				return err
 			}
-			src, err := repoFinderSources(ctx, env, target, repoDir)
-			if err != nil {
-				return err
-			}
-			m, err := repofinder.Snapshot(ctx, f.issue, candidates, src, out)
-			if err != nil {
-				return err
-			}
-			readable := 0
-			for _, c := range m.Candidates {
-				if c.Readable {
-					readable++
-				}
-			}
-			fmt.Fprintf(cmd.OutOrStdout(), "repo-finder: read %d of %d candidate repositories into %s\n", readable, len(m.Candidates), out)
+			fmt.Fprintln(cmd.OutOrStdout(), "repo-finder: "+snapshotSummary(m, out))
 			return nil
 		},
 	}
@@ -114,6 +99,35 @@ func newRepoFinderSnapshotCmd() *cobra.Command {
 	cmd.Flags().StringVar(&repoDir, "repo-dir", firstEnv(os.Getenv, "GITHUB_WORKSPACE", "CI_PROJECT_DIR"), "this repository's checkout")
 	_ = cmd.MarkFlagRequired("out")
 	return cmd
+}
+
+// takeRepoFinderSnapshot reads the candidates of the repo-finder step on
+// issueKey, as the poller recorded it for target, into out.
+func takeRepoFinderSnapshot(ctx context.Context, conn config.ResolvedConnection, env repoFinderEnv, target jirapoll.RunTarget, issueKey, out, repoDir string) (repofinder.Manifest, error) {
+	client, err := newJiraLeaseClient(conn)
+	if err != nil {
+		return repofinder.Manifest{}, err
+	}
+	candidates, err := jirapoll.StepCandidates(ctx, client, target, issueKey, repofinder.Agent)
+	if err != nil {
+		return repofinder.Manifest{}, err
+	}
+	src, err := repoFinderSources(ctx, env, target, repoDir)
+	if err != nil {
+		return repofinder.Manifest{}, err
+	}
+	return repofinder.Snapshot(ctx, issueKey, candidates, src, out)
+}
+
+// snapshotSummary says how many candidates a snapshot read.
+func snapshotSummary(m repofinder.Manifest, out string) string {
+	readable := 0
+	for _, c := range m.Candidates {
+		if c.Readable {
+			readable++
+		}
+	}
+	return fmt.Sprintf("read %d of %d candidate repositories into %s", readable, len(m.Candidates), out)
 }
 
 func newRepoFinderApplyCmd() *cobra.Command {
@@ -325,22 +339,26 @@ func splitRepoID(id, instance, forgeName string) (owner, repo string, ok bool) {
 
 // repoFinderForge returns this repository's identity, the instance part
 // that every identity on its forge shares (as the poller derives its own),
-// and a visibility lookup on that forge. The lookup asks once per
+// and a visibility lookup on that forge. Without a forge client it fails,
+// since every candidate would read as unknown. The lookup asks once per
 // repository and step, so every answer about one repository agrees; a
-// failure, another instance or a visibility other than public or private
-// is unknown.
+// failed lookup, another instance or a visibility other than public or
+// private is unknown.
 func repoFinderForge(env repoFinderEnv, target jirapoll.RunTarget) (string, string, func(context.Context, string) jirapoll.Visibility, error) {
 	self, err := jirapoll.RepositoryIdentity(target)
 	if err != nil {
 		return "", "", nil, err
 	}
 	instance := strings.TrimSuffix(self, "/"+strings.ToLower(strings.Trim(target.Repo, "/")))
-	fc, fcErr := repoFinderForgeClient(env.forge)
+	fc, err := repoFinderForgeClient(env.forge)
+	if err != nil {
+		return "", "", nil, fmt.Errorf("a %s client to read repository visibility: %w", env.forge, err)
+	}
 	var mu sync.Mutex
 	seen := map[string]jirapoll.Visibility{}
 	lookup := func(ctx context.Context, id string) jirapoll.Visibility {
 		owner, repo, ok := splitRepoID(id, instance, env.forge)
-		if !ok || fcErr != nil {
+		if !ok {
 			return jirapoll.VisibilityUnknown
 		}
 		r, err := fc.GetRepo(ctx, owner, repo)

@@ -52,6 +52,7 @@ import (
 	"github.com/fullsend-ai/fullsend/internal/pluginformat"
 	"github.com/fullsend-ai/fullsend/internal/prescript"
 	"github.com/fullsend-ai/fullsend/internal/randutil"
+	"github.com/fullsend-ai/fullsend/internal/repofinder"
 	"github.com/fullsend-ai/fullsend/internal/repos"
 	"github.com/fullsend-ai/fullsend/internal/resolve"
 	"github.com/fullsend-ai/fullsend/internal/retry"
@@ -578,6 +579,17 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 	if nativeBundle.cleanupErr != nil {
 		printer.StepFail("Could not remove the runner secrets bundle")
 		return nativeBundle.cleanupErr
+	}
+
+	// 0b. repo-finder's workspace (ADR 0186) is named before the harness
+	// loads, so its host_files resolve to this run's own directory.
+	if agentName == repofinder.Agent {
+		cleanup, err := newRepoFinderWorkspace(rFlags.offline)
+		if err != nil {
+			printer.StepFail("Could not prepare the repo-finder workspace")
+			return err
+		}
+		defer cleanup()
 	}
 
 	absFullsendDir, err := filepath.Abs(fullsendDir)
@@ -2614,6 +2626,12 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 		}
 		printer.StepDone("Run skipped by pre-script: " + reason)
 		return nil
+	}
+
+	// 4b. repo-finder's snapshot is taken here, not in a script: its mint
+	// route needs the job's OIDC credentials (ADR 0186, ADR 0073).
+	if err := prepareRepoFinderWorkspace(ctx, runJiraConn, agentName, sOpts, forgePlatform, mintURL, dispatchRunTurn(absFullsendDir, agentName, forgePlatform), printer); err != nil {
+		return err
 	}
 
 	if err := reportHostFileCredentials(h, printer, reportedHostFiles); err != nil {

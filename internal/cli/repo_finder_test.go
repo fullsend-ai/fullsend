@@ -122,14 +122,17 @@ func TestRepoFinderSources(t *testing.T) {
 	assert.ErrorContains(t, err, "not a repository on the run's GitHub host")
 
 	// No mint, or GitLab: no mint route; a failed forge client knows nothing.
-	repoFinderFakes(t, nil, errors.New("no token"))
+	// No mint: no mint route.
 	env.mintURL = ""
 	src, err = repoFinderSources(ctx, env, target, t.TempDir())
 	require.NoError(t, err)
 	assert.Nil(t, src.MintRead)
 	assert.NotNil(t, src.SelfTree)
-	assert.False(t, src.SelfPrivate)
-	assert.Equal(t, jirapoll.VisibilityUnknown, src.Visibility(ctx, "github.com/acme/open"))
+
+	// Without a forge client every candidate would read as unknown: fail.
+	repoFinderFakes(t, nil, errors.New("no token"))
+	_, err = repoFinderSources(ctx, env, target, t.TempDir())
+	assert.ErrorContains(t, err, "a github client to read repository visibility: no token")
 
 	_, err = repoFinderSources(ctx, env, jirapoll.RunTarget{Forge: jirapoll.TargetForgeGitLab, Repo: "g/p"}, "")
 	assert.Error(t, err, "a GitLab target without a URL has no identity")
@@ -223,40 +226,51 @@ func runRepoFinderCmd(t *testing.T, args ...string) (string, error) {
 	return out.String(), err
 }
 
-// repoFinderStep sets up a repo-finder step on PROJ-7 run by acme/platform:
-// the poller holds its request, and acme/platform, acme/open and
-// acme/secret registered as candidates in time. acme/open is public.
+// repoFinderStep sets up a repo-finder step on PROJ-7 that acme/platform
+// leads: the poller holds its request and the run of the live lead turn,
+// and acme/platform, acme/open and acme/secret registered as candidates in
+// time. acme/open is public.
 func repoFinderStep(t *testing.T) *fakeLeaseClient {
 	t.Helper()
 	now := time.Now().Truncate(time.Second)
 	client := newFakeLeaseClient(now, "fullsend.poll.acme.platform.holds", "github.com/acme/platform")
-	request := now.Add(-40 * time.Minute)
-	holds, err := json.Marshal(map[string]string{"repo-finder": request.UTC().Format(time.RFC3339Nano)})
+	request, leadAt := now.Add(-40*time.Minute), now.Add(-20*time.Minute)
+	holds, err := json.Marshal(map[string]string{
+		"repo-finder":     request.UTC().Format(time.RFC3339Nano),
+		"repo-finder:run": leadAt.UTC().Format(time.RFC3339Nano),
+	})
 	require.NoError(t, err)
 	client.properties[client.holdsKey] = holds
 	self := jira.User{AccountID: "fullsend-bot", AccountType: "atlassian"}
-	client.issue.Fields.Labels = nil
-	client.changelog = nil
+	// Keep the lead: label and its addition; drop the triage request.
+	client.issue.Fields.Labels = []string{client.leadLabel}
+	client.changelog = client.changelog[1:]
 	for i, repo := range []string{"acme/platform", "acme/open", "acme/secret"} {
 		label := "candidate:github.com/" + repo
 		client.issue.Fields.Labels = append(client.issue.Fields.Labels, label)
 		client.changelog = append(client.changelog, jira.ChangelogEntry{
-			ID: fmt.Sprint(i + 1), Created: request.Add(time.Duration(i) * time.Minute).Format(leaseJiraTime), Author: self,
+			ID: fmt.Sprint(i + 10), Created: request.Add(time.Duration(i) * time.Minute).Format(leaseJiraTime), Author: self,
 			Items: []jira.ChangeItem{{Field: "labels", ToString: label}},
 		})
 	}
 	sharedLeaseSetup(t, client, nil)
+	repoFinderFakes(t, repoFinderStepForge(), nil)
+	t.Setenv("FULLSEND_FORGE", "github")
+	t.Setenv("REPO_FULL_NAME", "acme/platform")
+	t.Setenv("FULLSEND_MINT_URL", "")
+	return client
+}
+
+// repoFinderStepForge knows the visibility of repoFinderStep's
+// repositories: only acme/open is public.
+func repoFinderStepForge() *forge.FakeClient {
 	fc := forge.NewFakeClient()
 	fc.Repos = []forge.Repository{
 		{FullName: "acme/platform", Visibility: "private"},
 		{FullName: "acme/open", Visibility: "public"},
 		{FullName: "acme/secret", Visibility: "private"},
 	}
-	repoFinderFakes(t, fc, nil)
-	t.Setenv("FULLSEND_FORGE", "github")
-	t.Setenv("REPO_FULL_NAME", "acme/platform")
-	t.Setenv("FULLSEND_MINT_URL", "")
-	return client
+	return fc
 }
 
 func TestRepoFinderApplyCmd(t *testing.T) {
@@ -367,6 +381,7 @@ func TestRepoFinderSnapshotCmd_NoStep(t *testing.T) {
 	_, err = runRepoFinderCmd(t, "snapshot", "--fullsend-dir", fullsendDir, "--issue", "PROJ-7", "--out", t.TempDir())
 	assert.ErrorContains(t, err, "no repository")
 
+	t.Setenv("REPO_FULL_NAME", "acme/platform")
 	sharedLeaseSetup(t, nil, errors.New("no Jira credentials"))
 	_, err = runRepoFinderCmd(t, "snapshot", "--fullsend-dir", fullsendDir, "--issue", "PROJ-7", "--out", t.TempDir())
 	assert.ErrorContains(t, err, "no Jira credentials")
