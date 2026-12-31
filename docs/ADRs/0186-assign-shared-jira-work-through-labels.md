@@ -128,8 +128,9 @@ the setting, nothing changes.
 6. **Targets come from candidates.** `repo-finder` compares the issue with the
    current code of every live candidate and sets targets only when the code
    supports them; otherwise it asks a person. Repository content is untrusted
-   input. It reads with operator-supplied read-only tokens, and names a
-   candidate it cannot read.
+   input. A host-side step reads the candidates before the run, as
+   [Reading candidates](#reading-candidates) describes. `repo-finder` names
+   a candidate it cannot read and never makes it a target.
 7. **Private repositories stay private.** Any candidate may lead triage,
    which needs only the issue. If any candidate is private, only private
    repositories may lead `repo-finder`, because it reads every candidate's
@@ -152,11 +153,53 @@ That does not fit the `fs:` naming limits of
 that namespace. Because item 8 keeps them from starting any agent, they do not
 count toward ADR 0172's limit on bot-added labels.
 
+### Reading candidates
+
+Credentials never enter the sandbox
+([ADR 0017](0017-credential-isolation-for-sandboxed-agents.md)). The lead's
+host-side step fetches each candidate's code and gives `repo-finder` only the
+snapshots. For each candidate it uses the first route that works:
+
+1. **The lead's own repository:** the run's existing token.
+2. **A public candidate:** no credential.
+3. **A private GitHub candidate under the same mint:** a mint token at the
+   triage role's `read` level
+   ([ADR 0073](0073-named-mint-privilege-levels.md)), scoped to that one
+   candidate. The candidate allows it by listing the other candidates in its
+   repository-level `FULLSEND_FOREIGN_TRIAGE_REPOS` variable
+   ([ADR 0083](0083-repo-level-foreign-allow-list.md)), which
+   `fullsend admin foreign allow --repo` sets. The grant is configuration,
+   not a secret.
+4. **An optional operator token:** one read-only token per other forge host,
+   for candidates that routes 1 to 3 cannot reach: another forge, another
+   GitHub host or mint, or a private GitLab project. It is a named secret: a
+   GitHub Actions secret, or a masked and protected GitLab CI/CD variable
+   ([ADR 0028](0028-gitlab-support.md)). It does not go through the runner
+   secrets bundle of
+   [ADR 0136](0136-runner-secrets-through-one-stored-secret.md), because
+   `repo-finder` is built in. Only the host-side step uses it. Where the forge
+   reports a token's scopes, as GitLab does, the step refuses a token that can
+   write.
+
+A candidate that no route can read is unreadable. Missing grants and refused
+tokens make a candidate unreadable without failing the step. `repo-finder`
+names it in its comment, within item 7's rules for private names. It sets
+targets only among readable candidates, and otherwise stops with
+`needs-human`, so a person can set `force-target:`.
+
+GitLab has no equivalent of the mint grant here. Project access tokens cannot
+read other projects, so without the optional token a GitLab lead reads only its
+own project and public candidates. Reading through the GitLab CI job-token
+allowlist may follow later; this ADR does not decide it.
+
 ## Forge scope
 
 Applies to Jira issues with GitHub and GitLab target repositories, which can
 share one project. GitHub and GitLab issues are unaffected. Forgejo is not
-covered, because fullsend does not read Jira for it.
+covered, because fullsend does not read Jira for it. Reading a private
+candidate without a secret works only between GitHub repositories under one
+mint; elsewhere `repo-finder` needs the optional token, or reads only public
+candidates.
 
 ## Migration
 
@@ -179,8 +222,10 @@ shared Jira projects" section of the Jira integration guide:
    and the label refusal. An older version rejects the unknown setting, so its
    poll fails visibly with a config error instead of triaging every issue.
 2. **Check the prerequisites** in each repository: the same Jira account and
-   credentials everywhere, a backfill window of at least 24 hours, and
-   read-only candidate tokens for `repo-finder`. The default window is 24
+   credentials everywhere, a backfill window of at least 24 hours,
+   `FULLSEND_FOREIGN_TRIAGE_REPOS` grants between private GitHub candidates,
+   and the optional read-only token where candidates span forges or hosts.
+   The default window is 24
    hours, so only repositories that lowered it are affected; validation
    rejects less and points to the guide.
 3. **Enable on all repositories in one change window, keeping today's
@@ -234,5 +279,11 @@ Issues in flight at the switch:
   `candidate:` label, and re-reads their changelogs, which adds Jira API calls
   per poll cycle. Removing the label once a candidate is done keeps that search
   to open work.
-- Operators provide read-only tokens for the candidates, because the mint does
-  not cover other repositories by default or other forges at all.
+- Private GitHub candidates must grant each other triage `read` access with a
+  repository variable. A missing grant does not fail anything, but it narrows
+  what `repo-finder` can compare. A grant lets the lead of any listed
+  repository read the granting repository's code.
+- Candidates on another forge or host, and private GitLab projects, need the
+  optional operator token, which operators must rotate; GitLab tokens expire
+  within a year. Without it, `repo-finder` names them as unreadable, and a
+  person routes the work with `force-target:`.
