@@ -2,10 +2,15 @@ package github
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net/http"
+	"strings"
 	"time"
 
+	"github.com/fullsend-ai/fullsend/internal/behaviourfail"
 	"github.com/fullsend-ai/fullsend/internal/forge"
+	gh "github.com/fullsend-ai/fullsend/internal/forge/github"
 	"github.com/fullsend-ai/fullsend/pkg/behaviourtest/drivers/scm"
 )
 
@@ -16,6 +21,20 @@ import (
 const repoVisibleAttempts = 5
 
 var repoVisibleDelay = time.Second
+
+// itemVisibleAttempts and itemVisibleDelay bound the wait for an issue
+// or pull request the scenario has just created to become visible to
+// the acting token (see waitItemVisible). With doubling backoff, 5
+// attempts cover about 1+2+4+8 = 15s. itemVisibleDelay is a variable
+// so tests can set it to zero.
+const itemVisibleAttempts = 5
+
+var itemVisibleDelay = time.Second
+
+// itemNotVisibleReason is the behaviourfail reason waitItemVisible
+// marks an exhausted wait with: the step's prerequisite never became
+// visible, an environment condition rather than a product failure.
+const itemNotVisibleReason = "prerequisite: issue or pull request never visible"
 
 // Driver implements scm.Driver using forge.Client.
 type Driver struct {
@@ -30,8 +49,16 @@ func (d *Driver) CreateIssue(ctx context.Context, owner, repo, title, body strin
 	return d.Client.CreateIssue(ctx, owner, repo, title, body, labels...)
 }
 
+// AddIssueLabels adds labels to an issue or pull request. Steps call it
+// right after the scenario created the target, and GitHub can answer
+// 422 "Could not resolve to a node" until the new item is visible
+// (#10817), so that error alone is retried (see waitItemVisible). Any
+// other error, such as an invalid label, is returned at once.
 func (d *Driver) AddIssueLabels(ctx context.Context, owner, repo string, number int, labels ...string) error {
-	return d.Client.AddIssueLabels(ctx, owner, repo, number, labels...)
+	what := fmt.Sprintf("issue or pull request #%d in %s/%s", number, owner, repo)
+	return waitItemVisible(ctx, what, isNodeNotResolved, func() error {
+		return d.Client.AddIssueLabels(ctx, owner, repo, number, labels...)
+	})
 }
 
 func (d *Driver) EnsureLabel(ctx context.Context, owner, repo, name string) error {
@@ -99,8 +126,19 @@ func (d *Driver) ListIssueReactions(ctx context.Context, owner, repo string, num
 	return d.Client.ListIssueReactions(ctx, owner, repo, number)
 }
 
+// SubmitPullRequestReview submits a review on the pull request's head
+// commit. Steps call it right after the scenario opened the pull
+// request, and GitHub can answer 404 for the head-SHA read until the
+// new pull request is visible to the acting token (#10817), so a
+// not-found is retried (see waitItemVisible).
 func (d *Driver) SubmitPullRequestReview(ctx context.Context, owner, repo string, number int, event string) error {
-	sha, err := d.Client.GetPullRequestHeadSHA(ctx, owner, repo, number)
+	var sha string
+	what := fmt.Sprintf("pull request #%d in %s/%s", number, owner, repo)
+	err := waitItemVisible(ctx, what, forge.IsNotFound, func() error {
+		var err error
+		sha, err = d.Client.GetPullRequestHeadSHA(ctx, owner, repo, number)
+		return err
+	})
 	if err != nil {
 		return err
 	}
@@ -232,4 +270,45 @@ func (d *Driver) getNewRepo(ctx context.Context, owner, repo string) (*forge.Rep
 		}
 		delay *= 2
 	}
+}
+
+// waitItemVisible runs op, an action on an issue or pull request (what)
+// that the scenario has just created, retrying with bounded,
+// context-aware backoff while notVisible reports that GitHub does not
+// show the item yet. Any other error is returned at once. When the item
+// is still not visible after itemVisibleAttempts, the error is marked as
+// an infrastructure failure naming the missing item, so the suite's
+// infrastructure retry applies. Only use this where the item is known
+// to exist.
+func waitItemVisible(ctx context.Context, what string, notVisible func(error) bool, op func() error) error {
+	delay := itemVisibleDelay
+	for attempt := 1; ; attempt++ {
+		err := op()
+		if err == nil || !notVisible(err) {
+			return err
+		}
+		if attempt == itemVisibleAttempts {
+			return behaviourfail.Mark(
+				fmt.Errorf("%s still not visible %d attempts after creation: %w", what, attempt, err),
+				itemNotVisibleReason)
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("waiting for %s to become visible: %w", what, ctx.Err())
+		case <-time.After(delay):
+		}
+		delay *= 2
+	}
+}
+
+// isNodeNotResolved reports whether err is GitHub's 422 "Could not
+// resolve to a node with the global id of ..." validation error, which
+// the labels endpoint returns while a just-created issue or pull
+// request is not yet visible.
+func isNodeNotResolved(err error) bool {
+	var apiErr *gh.APIError
+	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusUnprocessableEntity {
+		return false
+	}
+	return strings.Contains(strings.ToLower(apiErr.Error()), "could not resolve to a node")
 }
