@@ -737,3 +737,72 @@ agents:
 	assert.Equal(t, `event.transition.kind == "opened"`, out[0].Harness.Trigger)
 	assert.Equal(t, `event.transition.kind == "closed"`, out[1].Harness.Trigger, "triage keeps its harness file's trigger")
 }
+
+// Dispatch and poll consumers read entity_kinds and entity_filters from the
+// shared harness model, composed across the harness and its agents: entry's
+// harness: block; a harness with neither stays event-only.
+func TestListTriggeredHarnesses_EntityFields(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "harness"), 0o755))
+	const body = `agent: agents/code.md
+role: coder
+trigger: 'event.transition.kind == "opened"'
+`
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "harness", "code.yaml"), []byte(body+`entity_kinds:
+  source: work_item
+  target: change_proposal
+entity_filters:
+  source:
+    github: 'is:open'
+`), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "harness", "triage.yaml"), []byte(body), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "config.yaml"), []byte(`version: "1"
+agents:
+  - source: harness/code.yaml
+    harness:
+      entity_filters:
+        source:
+          github: 'is:open label:ready'
+  - source: harness/triage.yaml
+`), 0o644))
+
+	dirCfg, err := config.LoadConfig(dir, config.LoadOpts{MissingOK: false})
+	require.NoError(t, err)
+
+	out, err := ListTriggeredHarnesses(context.Background(), dir, dirCfg, nil)
+	require.NoError(t, err)
+	require.Len(t, out, 2)
+	kinds, err := out[0].Harness.EffectiveEntityKinds()
+	require.NoError(t, err)
+	assert.Equal(t, map[string]string{"source": "work_item", "target": "change_proposal"}, kinds)
+	q, ok := out[0].Harness.EntityFilter("source", "github")
+	assert.True(t, ok)
+	assert.Equal(t, "is:open label:ready", q, "the harness: block replaces the slot/provider query")
+	assert.Nil(t, out[1].Harness.EntityKinds, "an event-only harness stays event-only")
+	assert.Nil(t, out[1].Harness.EntityFilters)
+}
+
+// An invalid entity filter fails the harness load before any dispatch.
+func TestListTriggeredHarnesses_InvalidEntityFilter(t *testing.T) {
+	buf := captureAnnotations(t)
+	dir := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "harness"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "harness", "code.yaml"), []byte(`agent: agents/code.md
+role: coder
+trigger: 'event.transition.kind == "opened"'
+entity_kinds:
+  source: change_proposal
+entity_filters:
+  source:
+    jira: ''
+`), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "config.yaml"), []byte("version: \"1\"\nagents:\n  - source: harness/code.yaml\n"), 0o644))
+
+	dirCfg, err := config.LoadConfig(dir, config.LoadOpts{MissingOK: false})
+	require.NoError(t, err)
+
+	_, err = ListTriggeredHarnesses(context.Background(), dir, dirCfg, nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "provider jira does not support the change_proposal kind")
+	assert.Contains(t, buf.String(), "load failed")
+}

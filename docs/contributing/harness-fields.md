@@ -82,6 +82,8 @@ them under `forge:` or `overlays:` is ignored, not an error:
 | `max_runtime_fetches` | Fetch cap                                       |
 | `allow_ci_variable_credential` | GitLab only: print the CI/CD-variable provider credential line as info instead of a warning; default `false` |
 | `trigger`          | CEL trigger expression, evaluated against normalized events (ADR-0061) |
+| `entity_kinds`     | Entity slot kinds ([entity-source configuration v1](../normative/entity-source-configuration/v1/README.md)); absent = event-only, `{}` = default slots |
+| `entity_filters`   | Per-slot, per-provider entity queries (entity-source configuration v1) |
 | `input_source`     | Who wrote the text the agent reads (`external` or `maintainer`); `fullsend run` falls back to `FULLSEND_INPUT_SOURCE`, then `maintainer` (#9509) |
 | `allow_forge_write` | Opt-in for an `external` run to attach a forge-write provider (type `fullsend-github`, `fullsend-gitlab-rw` or `fullsend-gitlab-forge`) or a provider with no definition (#9509) |
 | `privilege_levels` | Mint privilege per run-stage (ADR-0073)            |
@@ -121,8 +123,8 @@ references are scalar values, not shell commands.
 | skill override | Key is a path within the skill; value is a local file, pinned URL, or `null` to remove the file | `skills[].overrides[<path>]` |
 | source metadata path | Describes a path in the source repository; not runtime-resolved or delivered | `doc` |
 | destination path | Names a location inside the sandbox, not a host file to resolve | `host_files[].dest` |
-| structural | Contains nested fields, lists, maps, or conditions | `forge`, `overlays[]`, `validation_loop`, `host_files[]`, `api_servers[]`, `skills[]`, `plugins[]`, `plugins[].pi`, `openshell`, `security` and its nested scanner/hook/escalation/trace blocks, `runner_env`, `env`, `env.runner`, `env.sandbox`, `privilege_levels`, `api_servers[].env`, `plugins[].env`, `allowed_remote_resources`, `providers` |
-| scalar | Interpreted as a configuration value, never as a path solely because it resembles one | `role`, `slug`, `description`, `image`, `model`, `effort`, `timeout_minutes`, `readonly_repo`, `sandbox_timeout_seconds`, `allow_runtime_fetch`, `max_runtime_fetches`, `allow_ci_variable_credential`, `trigger` (CEL expression), `schema_version`, `input_source`, `allow_forge_write`; `validation_loop.max_iterations`, `validation_loop.feedback_mode`, `host_files[].expand`, `host_files[].optional`, `host_files[].allow_durable`, `api_servers[].name`, `api_servers[].port`, `api_servers[].env[<key>]`, `plugins[].env[<key>]`, `plugins[].pi.args[]`, `runner_env[<key>]`, `env.runner[<key>]`, `env.sandbox[<key>]`, `privilege_levels[<stage>]`, `allowed_remote_resources[]`, `overlays[].when` (CEL expression); all leaf values under `security` |
+| structural | Contains nested fields, lists, maps, or conditions | `forge`, `overlays[]`, `validation_loop`, `entity_kinds`, `entity_filters`, `entity_filters[<slot>]`, `host_files[]`, `api_servers[]`, `skills[]`, `plugins[]`, `plugins[].pi`, `openshell`, `security` and its nested scanner/hook/escalation/trace blocks, `runner_env`, `env`, `env.runner`, `env.sandbox`, `privilege_levels`, `api_servers[].env`, `plugins[].env`, `allowed_remote_resources`, `providers` |
+| scalar | Interpreted as a configuration value, never as a path solely because it resembles one | `role`, `slug`, `description`, `image`, `model`, `effort`, `timeout_minutes`, `readonly_repo`, `sandbox_timeout_seconds`, `allow_runtime_fetch`, `max_runtime_fetches`, `allow_ci_variable_credential`, `trigger` (CEL expression), `schema_version`, `input_source`, `allow_forge_write`; `validation_loop.max_iterations`, `validation_loop.feedback_mode`, `host_files[].expand`, `host_files[].optional`, `host_files[].allow_durable`, `api_servers[].name`, `api_servers[].port`, `api_servers[].env[<key>]`, `plugins[].env[<key>]`, `plugins[].pi.args[]`, `runner_env[<key>]`, `env.runner[<key>]`, `env.sandbox[<key>]`, `privilege_levels[<stage>]`, `allowed_remote_resources[]`, `overlays[].when` (CEL expression), `entity_kinds[<slot>]` (normalized kind), `entity_filters[<slot>][<provider>]` (provider-native query); all leaf values under `security` |
 
 For local harnesses, relative runtime paths resolve from the `.fullsend`
 configuration root (the parent of `harness/`), **not** from the YAML file's
@@ -219,6 +221,8 @@ Two independent precedence axes govern field resolution
 | `env`            | Sub-maps (`runner`, `sandbox`) merged independently; forge/child keys win (ADR-0055) | Absent (nil) = inherit |
 | `security`       | Child replaces base entirely (if non-nil)            | Absent (nil) = inherit |
 | `overlays`       | Concatenated (base + child); all matching entries merged at resolution with later precedence (ADR-0088) | Absent (nil) = inherit |
+| `entity_kinds`   | Merged by slot name; child slots win. Defaults (missing `source` = `work_item`, missing `target` = effective source kind) apply only after composition, so an inherited explicit `target` stays explicit and a defaulted one follows the final `source`. Top level only (not in `ForgeConfig`) | Absent (nil) at every layer = event-only harness; `entity_kinds: {}` in any layer = explicit declaration of the default slots |
+| `entity_filters` | Merged by slot and provider; a child query replaces that slot/provider's query. Never copied between slots, so `target` does not inherit `source` filters. Validated on the composed harness against the effective `entity_kinds`. Top level only (not in `ForgeConfig`) | Absent (nil) = inherit; an explicit empty query (`all` for GitLab) clears an inherited restriction |
 
 ## `ForgeConfig` struct
 
