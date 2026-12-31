@@ -158,6 +158,32 @@ Applies to Jira issues with GitHub and GitLab target repositories, which can
 share one project. GitHub and GitLab issues are unaffected. Forgejo is not
 covered, because fullsend does not read Jira for it.
 
+## Migration
+
+Repositories that already poll the project keep their checkpoints:
+`shared_jira` changes no property key or format, so a repository that turns it
+on continues from its existing checkpoint. Requests it already handled are not
+dispatched again, and nothing is replayed from the backfill window.
+Repositories that leave it off are unaffected.
+
+1. **Upgrade first, enable second.** Move every repository on the project to a
+   supporting version first. An older version rejects the unknown setting, so
+   its poll fails visibly instead of triaging every issue.
+2. **Check the prerequisites:** one shared Jira account, a backfill window of
+   at least 24 hours (validation rejects less), and read-only candidate tokens
+   for `repo-finder`.
+3. **Enable on all repositories in one window, keeping today's per-component
+   queries.** A repository registers as a candidate only for issues its query
+   sees, so routing stays as it is today. One thing changes: code now needs a
+   target, so `repo-finder` or a person's `force-target:` runs first.
+4. **Widen the queries one repository at a time** to the shared default. Lead
+   election and `repo-finder` then take over the routing.
+
+At the switch, requests a repository had not yet seen go through the shared
+rules: registration, then the lead, then a target. Runs already started finish
+under the old rules. Duplicate labels and comments from earlier per-repository
+triage are not cleaned up.
+
 ## Consequences
 
 - All repositories on a project can use one configuration, and repositories not
