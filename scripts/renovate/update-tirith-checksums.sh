@@ -22,8 +22,8 @@ BASE_URL="https://github.com/sheeki03/tirith/releases/download/v${VERSION}"
 # --- Bootstrap cosign if not already available ---
 # Pinned version + SHA256 so this script is self-contained inside the
 # Renovate container, which does not ship cosign.
-COSIGN_VERSION=3.1.6
-COSIGN_SHA256=318a99ade4156a0c4113aa983b46c0a0830fa7896a096c63121ee47b610a94c6
+COSIGN_VERSION=3.1.7
+COSIGN_SHA256=51c91de4d1a42872db0067b48518175e8cb08f6c1d53c21bdc8cb1c552f53afe
 
 WORKDIR="$(mktemp -d)"
 trap 'rm -rf "${WORKDIR}"' EXIT
