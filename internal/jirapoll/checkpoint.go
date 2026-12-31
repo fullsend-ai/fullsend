@@ -89,6 +89,56 @@ func (p *Poller) lastCheckKey() string {
 	return lastCheckPropertyKey(owner, repo)
 }
 
+// codeHoldKey returns the entity property key of the code hold for the
+// poller's target, beside its lastCheck (see readCodeHold).
+func (p *Poller) codeHoldKey() string {
+	return strings.TrimSuffix(p.lastCheckKey(), ".lastCheck") + ".codeHold"
+}
+
+// readCodeHold reads the issue's code hold: with SharedJira, the time of a
+// code request this repository has not acted on because the issue had no
+// code target yet (ADR 0186 item 5). The poller reads the changelog again
+// from just before it until the request is acted on, while lastCheck moves
+// on as usual, so the request is not lost and nothing else is dispatched
+// twice. Like lastCheck the property is writable by issue editors, so it is
+// untrusted: an unset, null or unparsable value, or one in the future, is
+// no hold. One older than the backfill window has expired: expired is true
+// and the caller clears it, so a rewound hold replays nothing.
+func (p *Poller) readCodeHold(ctx context.Context, issueKey string) (hold time.Time, expired bool, err error) {
+	raw, err := p.client.GetEntityProperty(ctx, issueKey, p.codeHoldKey())
+	if err != nil {
+		if errors.Is(err, forge.ErrNotFound) {
+			return time.Time{}, false, nil
+		}
+		return time.Time{}, false, fmt.Errorf("get codeHold property: %w", err)
+	}
+	hold, expired = p.parseCodeHold(raw)
+	return hold, expired, nil
+}
+
+// parseCodeHold parses a stored code hold as readCodeHold describes.
+func (p *Poller) parseCodeHold(raw json.RawMessage) (hold time.Time, expired bool) {
+	var ts string
+	if len(raw) == 0 || json.Unmarshal(raw, &ts) != nil {
+		return time.Time{}, false
+	}
+	t, err := time.Parse(time.RFC3339Nano, ts)
+	const clockSkew = 2 * time.Minute
+	if err != nil || t.After(time.Now().Add(clockSkew)) {
+		return time.Time{}, false
+	}
+	return t, t.Before(time.Now().Add(-p.opts.FirstPollBackfillWindow))
+}
+
+// writeCodeHold stores the issue's code hold, or clears it when t is zero.
+func (p *Poller) writeCodeHold(ctx context.Context, issueKey string, t time.Time) error {
+	value := ""
+	if !t.IsZero() {
+		value = t.UTC().Format(time.RFC3339Nano)
+	}
+	return p.client.SetEntityProperty(ctx, issueKey, p.codeHoldKey(), value)
+}
+
 // splitOwnerRepo splits "owner/repo" into owner and repo.
 func splitOwnerRepo(slug string) (string, string) {
 	idx := strings.LastIndex(slug, "/")
@@ -200,6 +250,30 @@ func (p *Poller) parseLastCheck(raw json.RawMessage) storedLastCheck {
 		lc.value, lc.clamp = floor, clampFloor
 	}
 	return lc
+}
+
+// commitIssue saves an issue's checkpoint after its records are written:
+// its lastCheck when t is set and, when holdChanged, its code hold. A new
+// hold is saved before lastCheck moves past the request it holds, and a
+// cleared one after lastCheck covers the request, so a failed write never
+// loses the request; it can only read it again.
+func (p *Poller) commitIssue(ctx context.Context, pc pendingCheckpoint, holdChanged bool) error {
+	if holdChanged && !pc.codeHold.IsZero() {
+		if err := p.writeCodeHold(ctx, pc.issueKey, pc.codeHold); err != nil {
+			return fmt.Errorf("save codeHold: %w", err)
+		}
+	}
+	if !pc.t.IsZero() {
+		if err := p.advanceLastCheck(ctx, pc.issueKey, pc.t); err != nil {
+			return err
+		}
+	}
+	if holdChanged && pc.codeHold.IsZero() {
+		if err := p.writeCodeHold(ctx, pc.issueKey, time.Time{}); err != nil {
+			return fmt.Errorf("clear codeHold: %w", err)
+		}
+	}
+	return nil
 }
 
 // advanceLastCheck updates the lastCheck timestamp for an issue.

@@ -30,8 +30,8 @@ func repoIDFromURL(raw string) (string, error) {
 	case u.User != nil, u.RawQuery != "", u.ForceQuery, u.Fragment != "", u.Opaque != "":
 		return "", fmt.Errorf("%w %q: carries userinfo, a query or a fragment", errInvalidRepoField, raw)
 	}
-	path := strings.TrimSuffix(strings.Trim(u.EscapedPath(), "/"), ".git")
-	id := strings.ToLower(withoutDefaultPort(u.Host) + "/" + path)
+	path := strings.TrimSuffix(strings.ToLower(strings.Trim(u.EscapedPath(), "/")), ".git")
+	id := strings.ToLower(withoutDefaultPort(u.Host, u.Scheme) + "/" + path)
 	if !validRepoID(id) {
 		return "", fmt.Errorf("%w %q: not a <host>/<path> repository URL", errInvalidRepoField, raw)
 	}

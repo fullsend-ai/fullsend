@@ -128,6 +128,7 @@ func TestRepoIdentity(t *testing.T) {
 		{"self-managed GitLab with a path prefix", gitlab("https://GitLab.Example.com/GitLab/", "group/project"), "gitlab.example.com/gitlab/group/project"},
 		{"default HTTPS port", gitlab("https://gitlab.example.com:443/", "g/p"), "gitlab.example.com/g/p"},
 		{"default HTTP port with a path prefix", gitlab("http://gitlab.example.com:80/gl", "g/p"), "gitlab.example.com/gl/g/p"},
+		{"port 80 over HTTPS stays", gitlab("https://gitlab.example.com:80", "g/p"), "gitlab.example.com:80/g/p"},
 		{"other port kept", gitlab("https://gitlab.example.com:8443", "g/p"), "gitlab.example.com:8443/g/p"},
 		{"empty GitLab URL", gitlab("", "g/p"), ""},
 		{"GitHub repo without an owner", Options{TargetRepo: "platform"}, "github.com/platform"},
@@ -284,12 +285,13 @@ func TestRunSharedJira_PersonForceTargetStartsNothing(t *testing.T) {
 }
 
 // TestRunSharedJira_CoordinationLabelsLeaveDispatchedState covers ADR 0186
-// item 7: a request added in the same change as target: still dispatches,
-// and neither the transition nor state.labels carries a coordination label.
+// item 7: a request added in the same change as a person's force-target:
+// naming this repository still dispatches, and neither the transition nor
+// state.labels carries a coordination label.
 func TestRunSharedJira_CoordinationLabelsLeaveDispatchedState(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	person := jira.User{AccountID: "person-id", AccountType: "atlassian"}
-	current := []string{"ready-to-code", "target:github.com/acme/platform", "candidate:github.com/acme/other", "team-a"}
+	current := []string{"ready-to-code", "force-target:github.com/acme/platform", "candidate:github.com/acme/other", "team-a"}
 	entry := jira.ChangelogEntry{
 		ID: "100", Created: now.Add(-30 * time.Minute).Format(jiraTimeLayout), Author: person,
 		Items: []jira.ChangeItem{{Field: "labels", FromString: "team-a", ToString: strings.Join(current, " ")}},

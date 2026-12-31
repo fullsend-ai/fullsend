@@ -515,16 +515,21 @@ reading:
 	var advanceErrors, advanceAttempts int
 	var committed []pendingCheckpoint
 	for _, pc := range pending {
-		if pc.t.IsZero() || pc.dispatchFailed {
+		holdChanged := !pc.codeHold.Equal(pc.codeHoldWas)
+		if (pc.t.IsZero() && !holdChanged) || pc.dispatchFailed {
 			continue
 		}
 		advanceAttempts++
-		if err := p.advanceLastCheck(ctx, pc.issueKey, pc.t); err != nil {
+		if err := p.commitIssue(ctx, pc, holdChanged); err != nil {
 			log.Printf("WARNING: advancing lastCheck for %s: %v", pc.issueKey, err)
 			advanceErrors++
 			continue
 		}
-		committed = append(committed, pc)
+		// Only an issue whose lastCheck moved counts as committed: a hold
+		// write alone leaves its events to be read again.
+		if !pc.t.IsZero() {
+			committed = append(committed, pc)
+		}
 	}
 	// The removals stop RemoveLabelsTimeout after the reading budget at the
 	// latest, so they take at most that much of the time ADR 0085 leaves the
@@ -534,7 +539,7 @@ reading:
 	// With SharedJira, coordination labels are written after the commit,
 	// for every issue the cycle took, with time limits of their own.
 	if p.opts.SharedJira {
-		p.writeCoordLabels(ctx, pending)
+		p.writeCoordLabels(ctx, pending, committed)
 	}
 
 	log.Printf("poll complete: %d candidates, %d active, %d served, %d dispatches",
@@ -655,6 +660,11 @@ type pendingCheckpoint struct {
 	// With SharedJira: coordination labels to add to or remove from the
 	// issue after the commit (ADR 0186), whether or not t is committed.
 	coordWrites []coordWrite
+
+	// With SharedJira: the code hold read for the issue and the one to
+	// store, zero for none (see readCodeHold). Run writes codeHold with
+	// the commit when it differs from codeHoldWas.
+	codeHoldWas, codeHold time.Time
 }
 
 // maxRolePriority is the highest value jira.RolePriority can return
@@ -799,13 +809,18 @@ func (p *Poller) searchJQL() (string, error) {
 // searchCandidates runs the scoped search once and returns every issue that
 // changed within the backfill window, with no row limit, in the query's sort
 // order, or oldest change first when the query has none (ADR 0085, Decision
-// item 2). The client's pagination budget applies across the whole project
-// set, and repeated rows of the same canonical issue are dropped (see
-// uniqueIssues).
+// item 2). With SharedJira, the issues that carry this repository's
+// candidate: label come first, in their own search's order. The client's
+// pagination budget applies across the whole project set, and repeated rows
+// of the same canonical issue are dropped (see uniqueIssues).
 func (p *Poller) searchCandidates(ctx context.Context, scoped string) ([]jira.Issue, error) {
 	// The search returns each candidate's lastCheck, so the activity
 	// filter reads no property per candidate (ADR 0085, Decision item 2).
-	issues, err := p.client.SearchIssues(ctx, p.windowJQL(scoped), 0, p.lastCheckKey())
+	properties := []string{p.lastCheckKey()}
+	if p.opts.SharedJira {
+		properties = append(properties, p.codeHoldKey())
+	}
+	issues, err := p.client.SearchIssues(ctx, p.windowJQL(scoped), 0, properties...)
 	if errors.Is(err, jira.ErrSearchTruncated) {
 		log.Printf("WARNING: the search stopped after %d issues with more remaining; the issues beyond them were not examined this cycle. Narrow the poll query so that fewer issues match", len(issues))
 		err = nil
@@ -817,12 +832,14 @@ func (p *Poller) searchCandidates(ctx context.Context, scoped string) ([]jira.Is
 		// Every open step of a shared issue carries this repository's
 		// candidate: label, so a second search finds them all with no
 		// updated restriction, even after an outage longer than the
-		// backfill window (ADR 0186 item 2).
+		// backfill window (ADR 0186 item 2). They come first: their open
+		// steps have deadlines, so a cycle that runs out of time reaches
+		// them before the issues found only by the window search.
 		own, err := p.searchOwnCandidates(ctx)
 		if err != nil {
 			return nil, err
 		}
-		issues = append(issues, own...)
+		issues = append(own, issues...)
 	}
 	return uniqueIssues(issues), nil
 }
@@ -882,12 +899,13 @@ func (p *Poller) filterActive(issues []jira.Issue) []jira.Issue {
 		// With SharedJira, an issue that carries this repository's
 		// candidate: label is read every cycle: its open step can need a
 		// lease or deadline check with no change on the issue (ADR 0186
-		// item 2).
-		if p.candidateKeys[issue.Key] {
-			active = append(active, issue)
-			continue
-		}
-		if p.hasNewActivity(issue, &clamped) {
+		// item 2). So is one with a code hold, even when its candidate:
+		// label could not be written. hasNewActivity still runs for its
+		// clamp report.
+		newActivity := p.hasNewActivity(issue, &clamped)
+		hold, _ := p.parseCodeHold(issue.Properties[p.codeHoldKey()])
+		held := p.opts.SharedJira && !hold.IsZero()
+		if newActivity || p.candidateKeys[issue.Key] || held {
 			active = append(active, issue)
 		}
 	}
@@ -999,8 +1017,29 @@ func (p *Poller) processIssue(ctx context.Context, issue jira.Issue) (pendingChe
 	if err != nil {
 		return pendingCheckpoint{}, fmt.Errorf("read lastCheck for %s: %w", issue.Key, err)
 	}
+	// With SharedJira, a code request held for a target is read again: the
+	// changelog is read from just before it, and of the entries up to
+	// lastCheck only the held request is replayed (ADR 0186 item 5; see
+	// readCodeHold). The hold stays until gating decides about the request.
+	readFrom := lastCheck
+	if p.opts.SharedJira {
+		var expired bool
+		pc.codeHoldWas, expired, err = p.readCodeHold(ctx, issue.Key)
+		if err != nil {
+			return pendingCheckpoint{}, fmt.Errorf("read codeHold for %s: %w", issue.Key, err)
+		}
+		pc.codeHold = pc.codeHoldWas
+		if expired {
+			log.Printf("WARNING: %s: a code request held since %s waited for a target longer than the %s backfill window, so it is dropped; add the request label again once a target is set (ADR 0186)", issue.Key, pc.codeHoldWas.UTC().Format(time.RFC3339), p.opts.FirstPollBackfillWindow)
+			pc.codeHold = time.Time{}
+		} else if held := pc.codeHold.Add(-time.Millisecond); !pc.codeHold.IsZero() && !lastCheck.IsZero() && held.Before(lastCheck) {
+			readFrom = held
+		}
+	}
+	replayed := func(e JiraEvent) bool { return readFrom.Before(lastCheck) && !e.UpdatedAt.After(lastCheck) }
+
 	// Detect changes.
-	result, err := p.detectChanges(ctx, issue, lastCheck)
+	result, err := p.detectChanges(ctx, issue, readFrom)
 	if err != nil {
 		return pendingCheckpoint{}, fmt.Errorf("detect changes for %s: %w", issue.Key, err)
 	}
@@ -1048,6 +1087,12 @@ func (p *Poller) processIssue(ctx context.Context, issue jira.Issue) (pendingChe
 	// them through maxSeen, and admittedBotAdds leaves them out of the ADR
 	// 0172 count on its own.
 	if p.opts.SharedJira {
+		// Of the events replayed for a held code request, only the label
+		// additions of the held request's own change stay; the rest were
+		// handled when they were new.
+		result.events = slices.DeleteFunc(result.events, func(e JiraEvent) bool {
+			return replayed(e) && !(e.Type == "label_changed" && e.LabelAction == "added" && e.UpdatedAt.Equal(pc.codeHold))
+		})
 		result.events = dropReservedLabelEvents(result.events)
 	}
 
@@ -1161,9 +1206,13 @@ func (p *Poller) processIssue(ctx context.Context, issue jira.Issue) (pendingChe
 				pc.eventsMatchErrors++
 				continue
 			}
-			// Only an event that looks like a request (a person's label
-			// add) feeds the no-match warning.
-			if len(matched) == 0 && looksLikeRequest(&ne) {
+			// A replayed event was handled when it was new: only its
+			// code request is taken again, and nothing else is noted.
+			if replayed(event) {
+				matched = slices.DeleteFunc(matched, func(r DispatchRecord) bool { return r.Agent != agentCode })
+			} else if len(matched) == 0 && looksLikeRequest(&ne) {
+				// Only an event that looks like a request (a person's
+				// label add) feeds the no-match warning.
 				pc.unmatched = append(pc.unmatched, unmatchedEvent{issueKey: event.IssueKey, event: describeEvent(&ne)})
 				if lastChange[event.ChangedLabel] == event.ChangelogID {
 					p.noteRefusal(&pc, &ne, event.ChangelogID)
@@ -1175,11 +1224,24 @@ func (p *Poller) processIssue(ctx context.Context, issue jira.Issue) (pendingChe
 		}
 	}
 
-	// With SharedJira, a request for triage or code registers this
-	// repository as a candidate for the issue (ADR 0186 item 2), before any
-	// gating drops the records it matched.
-	if _, registered := coord.candidateAt(p.selfRepoID); coord != nil && !registered && hasRequest(records) {
-		pc.coordWrites = append(pc.coordWrites, coordWrite{kind: coordCandidate, add: true})
+	// With SharedJira, code runs only in target repositories, a code
+	// request with no target yet is held until it has one (ADR 0186 items
+	// 4 and 5), and this repository's candidate: label follows what it has
+	// left to do for the issue (item 2).
+	if coord != nil {
+		var code codeOutcome
+		var requestAt time.Time
+		records, code, requestAt, err = p.gateCodeRecords(ctx, issue.Key, coord, records)
+		if err != nil {
+			return pendingCheckpoint{}, fmt.Errorf("reading its code targets: %w", err)
+		}
+		switch {
+		case code == codeWaiting && !requestAt.IsZero() && (pc.codeHold.IsZero() || requestAt.Before(pc.codeHold)):
+			pc.codeHold = requestAt
+		case code == codeHere, code == codeElsewhere:
+			pc.codeHold = time.Time{}
+		}
+		p.planCandidate(&pc, coord, records, code)
 	}
 
 	// One poll cycle starts at most one run per agent for an issue: a new
@@ -1192,6 +1254,14 @@ func (p *Poller) processIssue(ctx context.Context, issue jira.Issue) (pendingChe
 	// 768 KB (ADR 0085, Decision item 3). The checkpoint advances past
 	// whatever is dropped, as with the event cap above.
 	pc.records = p.capIssueRecords(issue.Key, records)
+	// A code request the cap dropped has not been acted on: it stays held,
+	// and this repository stays a candidate.
+	if coord != nil && heldCodeDropped(records, pc.records) {
+		if r := firstLabelAddedCode(records); r != nil && (pc.codeHold.IsZero() || r.at.Before(pc.codeHold)) {
+			pc.codeHold = r.at
+		}
+		pc.coordWrites = slices.DeleteFunc(pc.coordWrites, func(w coordWrite) bool { return w.afterCommit })
+	}
 	return pc, nil
 }
 
