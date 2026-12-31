@@ -34,6 +34,7 @@ type IssueFields struct {
 	Labels      []string     `json:"labels"`
 	Components  []Component  `json:"components,omitempty"`
 	Reporter    User         `json:"reporter"`
+	Creator     User         `json:"creator"`  // the account that created the issue; unlike Reporter, nobody can change it
 	Assignee    User         `json:"assignee"` // zero value when unassigned (Jira returns null)
 	Created     string       `json:"created"`
 	Updated     string       `json:"updated"`

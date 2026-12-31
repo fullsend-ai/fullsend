@@ -43,6 +43,10 @@ type changeResult struct {
 	// changelog that admitsBotEvent admits from a bot, for
 	// limitBotLabelAdds.
 	botAdds []time.Time
+	// With SharedJira, the issue's whole changelog and whether the listing
+	// reached its newest entry, for the coordination state (ADR 0186).
+	changelog         []jira.ChangelogEntry
+	changelogComplete bool
 }
 
 // detectChanges finds all changes on an issue since lastCheck.
@@ -193,8 +197,15 @@ func (p *Poller) detectChanges(ctx context.Context, issue jira.Issue, lastCheck 
 		})
 	}
 
-	// Discover changelog entries.
-	changelog, err := p.client.ListChangelog(ctx, issue.Key)
+	// Discover changelog entries. With SharedJira the coordination state
+	// needs the whole history, and knowing whether it is whole.
+	var changelog []jira.ChangelogEntry
+	complete := false
+	if p.opts.SharedJira {
+		changelog, complete, err = p.client.ListChangelogWithCompleteness(ctx, issue.Key)
+	} else {
+		changelog, err = p.client.ListChangelog(ctx, issue.Key)
+	}
 	if err != nil {
 		return changeResult{}, fmt.Errorf("list changelog for %s: %w", issue.Key, err)
 	}
@@ -248,7 +259,11 @@ func (p *Poller) detectChanges(ctx context.Context, issue jira.Issue, lastCheck 
 		maxSeen = safeCeiling
 	}
 
-	return changeResult{events: events, maxSeen: maxSeen, botAdds: botAdds}, nil
+	result := changeResult{events: events, maxSeen: maxSeen, botAdds: botAdds}
+	if p.opts.SharedJira {
+		result.changelog, result.changelogComplete = changelog, complete
+	}
+	return result, nil
 }
 
 // mapChangelogItem maps a single changelog item to zero or more JiraEvents.
