@@ -837,10 +837,10 @@ func (p *Poller) searchJQL() (string, error) {
 func (p *Poller) searchCandidates(ctx context.Context, scoped string) ([]jira.Issue, error) {
 	// The search returns each candidate's lastCheck, so the activity
 	// filter reads no property per candidate (ADR 0085, Decision item 2).
-	properties := []string{p.lastCheckKey()}
-	if p.opts.SharedJira {
-		properties = append(properties, p.holdsKey())
-	}
+	// It also returns the request holds, with SharedJira off too, so a
+	// cycle with the setting off finds and clears holds left from when it
+	// was on (ADR 0186, Migration).
+	properties := []string{p.lastCheckKey(), p.holdsKey()}
 	issues, err := p.client.SearchIssues(ctx, p.windowJQL(scoped), 0, properties...)
 	if errors.Is(err, jira.ErrSearchTruncated) {
 		log.Printf("WARNING: the search stopped after %d issues with more remaining; the issues beyond them were not examined this cycle. Narrow the poll query so that fewer issues match", len(issues))
@@ -921,11 +921,12 @@ func (p *Poller) filterActive(issues []jira.Issue) []jira.Issue {
 		// candidate: label is read every cycle: its open step can need a
 		// lease or deadline check with no change on the issue (ADR 0186
 		// item 2). So is one with a code hold, even when its candidate:
-		// label could not be written. hasNewActivity still runs for its
-		// clamp report.
+		// label could not be written. With SharedJira off, an issue with
+		// holds is read so that processIssue clears them. hasNewActivity
+		// still runs for its clamp report.
 		newActivity := p.hasNewActivity(issue, &clamped)
 		holds, expired := p.parseHolds(issue.Properties[p.holdsKey()])
-		held := p.opts.SharedJira && len(holds)+len(expired) > 0
+		held := len(holds)+len(expired) > 0
 		if newActivity || p.candidateKeys[issue.Key] || held {
 			active = append(active, issue)
 		}
@@ -1055,6 +1056,17 @@ func (p *Poller) processIssue(ctx context.Context, issue jira.Issue) (pendingChe
 		pc.holds = held
 		if first := held.earliest(); !first.IsZero() && !lastCheck.IsZero() && first.Add(-time.Millisecond).Before(lastCheck) {
 			readFrom = first.Add(-time.Millisecond)
+		}
+	} else {
+		// With SharedJira off, holds left from when it was on are
+		// cleared with this issue's commit, so turning it on again later
+		// replays no request they held (ADR 0186, Migration). The search
+		// returned them, so this reads no property.
+		held, expired := p.parseHolds(issue.Properties[p.holdsKey()])
+		if len(held)+len(expired) > 0 {
+			pc.holdsWas = maps.Clone(held)
+			maps.Copy(pc.holdsWas, expired)
+			pc.holds = requestHolds{}
 		}
 	}
 	replayed := func(e JiraEvent) bool { return readFrom.Before(lastCheck) && !e.UpdatedAt.After(lastCheck) }

@@ -636,8 +636,8 @@ func TestRun_TakesLastCheckFromSearch(t *testing.T) {
 	if err := p.Run(context.Background()); err != nil {
 		t.Fatalf("Run() error: %v", err)
 	}
-	if got := mc.lastSearchProperties; len(got) != 1 || got[0] != lastCheckPropertyKey("acme", "platform") {
-		t.Errorf("search asked for properties %v, want only the lastCheck key", got)
+	if got := mc.lastSearchProperties; len(got) != 2 || got[0] != lastCheckPropertyKey("acme", "platform") || got[1] != "fullsend.poll.acme.platform.holds" {
+		t.Errorf("search asked for properties %v, want the lastCheck and holds keys", got)
 	}
 	if reads["PROJ-1"] != 0 {
 		t.Errorf("read %d properties of the idle PROJ-1, want 0", reads["PROJ-1"])

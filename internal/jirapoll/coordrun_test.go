@@ -2,6 +2,7 @@ package jirapoll
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"slices"
 	"strings"
@@ -21,6 +22,7 @@ type leaseFixture struct {
 	now     time.Time
 	request time.Time
 	leadAt  time.Time
+	turn    RunTurn // the turn the run was dispatched for
 }
 
 func newLeaseFixture(t *testing.T) *leaseFixture {
@@ -38,12 +40,17 @@ func newLeaseFixture(t *testing.T) *leaseFixture {
 	}
 	setHold(f.mc, "PROJ-1", agentTriage, f.request)
 	setHold(f.mc, "PROJ-1", runKey(agentTriage), f.leadAt)
+	f.turn = RunTurn{Request: f.request, LeadAt: f.leadAt}
 	return f
 }
 
+// byDispatchTime makes the run know its turn only by when its dispatch was
+// created, as a GitLab pipeline does.
+func (f *leaseFixture) byDispatchTime() { f.turn = RunTurn{DispatchedAt: f.leadAt.Add(time.Minute)} }
+
 func (f *leaseFixture) check(t *testing.T) Lease {
 	t.Helper()
-	lease, err := CheckLease(context.Background(), f.mc, leaseTarget, "PROJ-1", agentTriage, f.now)
+	lease, err := CheckLease(context.Background(), f.mc, leaseTarget, "PROJ-1", agentTriage, f.turn, f.now)
 	if err != nil {
 		t.Fatalf("CheckLease() error = %v", err)
 	}
@@ -74,19 +81,44 @@ func TestCheckLease_NotHeld(t *testing.T) {
 		setup  func(f *leaseFixture)
 		reason string
 	}{
-		{name: "no holds", setup: func(f *leaseFixture) { delete(f.mc.properties["PROJ-1"], holdsKey) },
-			reason: "the poller holds no step on PROJ-1"},
+		{name: "the dispatch names no turn", setup: func(f *leaseFixture) { f.turn = RunTurn{} },
+			reason: "the run's dispatch names no lead turn of the triage step on PROJ-1"},
+		{name: "the run was for another turn", setup: func(f *leaseFixture) { f.turn.LeadAt = f.leadAt.Add(-time.Minute) },
+			reason: "github.com/acme/platform no longer holds the lead of the triage step on PROJ-1"},
+		{name: "the run was for an earlier turn of the same repository", setup: func(f *leaseFixture) {
+			// The run of a turn whose lease ran out starts late, after the
+			// same repository took the lead again.
+			old := f.leadAt.Add(-leaseDuration - time.Minute)
+			f.request = old.Add(-registrationWindow - time.Minute)
+			f.mc.changelog["PROJ-1"] = []jira.ChangelogEntry{
+				labelAdd("100", coordPerson, f.request, triageRequest),
+				labelAdd("101", coordSelf, old, label(coordLead, selfRepo)),
+				labelRemove("102", coordOther, old.Add(leaseDuration), label(coordLead, selfRepo)),
+				labelAdd("103", coordSelf, f.leadAt, label(coordLead, selfRepo)),
+			}
+			f.turn = RunTurn{Request: f.request, LeadAt: old}
+		}, reason: "no longer holds the lead"},
+		{name: "no holds", setup: func(f *leaseFixture) {
+			f.byDispatchTime()
+			delete(f.mc.properties["PROJ-1"], holdsKey)
+		}, reason: "the poller holds no step on PROJ-1"},
 		{name: "no triage step", setup: func(f *leaseFixture) {
+			f.byDispatchTime()
 			delete(f.mc.properties["PROJ-1"], holdsKey)
 			setHold(f.mc, "PROJ-1", agentCode, f.request)
 		}, reason: "the poller holds no triage step on PROJ-1"},
 		{name: "no recorded run", setup: func(f *leaseFixture) {
+			f.byDispatchTime()
 			delete(f.mc.properties["PROJ-1"], holdsKey)
 			setHold(f.mc, "PROJ-1", agentTriage, f.request)
 		}, reason: "the poller recorded no triage run for PROJ-1"},
-		{name: "the run was for another turn", setup: func(f *leaseFixture) {
+		{name: "the recorded run was for another turn", setup: func(f *leaseFixture) {
+			f.byDispatchTime()
 			setHold(f.mc, "PROJ-1", runKey(agentTriage), f.leadAt.Add(-time.Minute))
 		}, reason: "github.com/acme/platform no longer holds the lead of the triage step on PROJ-1"},
+		{name: "dispatched before the recorded turn", setup: func(f *leaseFixture) {
+			f.turn = RunTurn{DispatchedAt: f.leadAt.Add(-dispatchClockSkew - time.Minute)}
+		}, reason: "before the triage lead turn of github.com/acme/platform on PROJ-1 began"},
 		{name: "another repository leads", setup: func(f *leaseFixture) {
 			f.mc.changelog["PROJ-1"] = slices.Insert(f.mc.changelog["PROJ-1"], 1,
 				labelAdd("99", coordSelf, f.leadAt.Add(-time.Minute), label(coordLead, otherRepo)))
@@ -126,6 +158,7 @@ func TestCheckLease_NotHeld(t *testing.T) {
 // a day still names the step.
 func TestCheckLease_OldHoldStillNamesTheStep(t *testing.T) {
 	f := newLeaseFixture(t)
+	f.byDispatchTime()
 	f.request = f.now.Add(-30 * time.Hour)
 	f.mc.changelog["PROJ-1"][0] = labelAdd("100", coordPerson, f.request, triageRequest)
 	setHold(f.mc, "PROJ-1", agentTriage, f.request)
@@ -147,7 +180,8 @@ func TestCheckLease_GitLab(t *testing.T) {
 	delete(f.mc.properties["PROJ-1"], holdsKey)
 	f.mc.changelog["PROJ-1"][1] = labelAdd("101", coordSelf, f.leadAt, label(coordLead, id))
 	f.mc.issues["PROJ-1"].Fields.Labels = []string{triageRequest, label(coordLead, id)}
-	lease, err := CheckLease(context.Background(), f.mc, target, "PROJ-1", agentTriage, f.now)
+	f.byDispatchTime()
+	lease, err := CheckLease(context.Background(), f.mc, target, "PROJ-1", agentTriage, f.turn, f.now)
 	if err != nil || !lease.Held {
 		t.Fatalf("CheckLease() = %+v, %v; want held", lease, err)
 	}
@@ -166,7 +200,10 @@ func TestCheckLease_Errors(t *testing.T) {
 		want   string
 	}{
 		{name: "no repository identity", target: RunTarget{Forge: TargetForgeGitLab, Repo: "group/proj"}, want: "gives no valid coordination identity"},
-		{name: "holds unreadable", setup: func(f *leaseFixture) { f.mc.propertyGetErr[holdsKey] = boom }, want: "get holds property: jira api: 500"},
+		{name: "holds unreadable", setup: func(f *leaseFixture) {
+			f.byDispatchTime()
+			f.mc.propertyGetErr[holdsKey] = boom
+		}, want: "get holds property: jira api: 500"},
 		{name: "account unreadable", setup: func(f *leaseFixture) { f.mc.myselfErr = boom }, want: "get the Jira account: jira api: 500"},
 		{name: "no account", setup: func(f *leaseFixture) { f.mc.myselfUser = nil }, want: "the Jira account has no account ID"},
 		{name: "account without an ID", setup: func(f *leaseFixture) { f.mc.myselfUser = &jira.User{} }, want: "the Jira account has no account ID"},
@@ -186,7 +223,7 @@ func TestCheckLease_Errors(t *testing.T) {
 			if tt.target.Forge != "" {
 				target = tt.target
 			}
-			lease, err := CheckLease(context.Background(), f.mc, target, "PROJ-1", agentTriage, f.now)
+			lease, err := CheckLease(context.Background(), f.mc, target, "PROJ-1", agentTriage, f.turn, f.now)
 			if err == nil || !strings.Contains(err.Error(), tt.want) || lease.Held {
 				t.Errorf("CheckLease() = %+v, %v; want error %q", lease, err, tt.want)
 			}
@@ -201,5 +238,104 @@ func TestLeaseRelease_Error(t *testing.T) {
 	f.mc.removeLabelErr = errors.New("jira api: 500")
 	if err := lease.Release(context.Background(), f.mc); err == nil || err.Error() != "jira api: 500" {
 		t.Errorf("Release() = %v", err)
+	}
+}
+
+// A run that confirmed its lease does not release a newer turn: once its
+// own lease ran out and the same repository took the lead again, Release
+// refuses and removes nothing.
+func TestLeaseRelease_RefusesANewerTurn(t *testing.T) {
+	f := newLeaseFixture(t)
+	lease := f.check(t)
+	f.mc.changelog["PROJ-1"] = append(f.mc.changelog["PROJ-1"],
+		labelRemove("102", coordPerson, f.now.Add(-time.Second), label(coordLead, selfRepo)),
+		labelAdd("103", coordSelf, f.now, label(coordLead, selfRepo)))
+	err := lease.Release(context.Background(), f.mc)
+	if err == nil || !strings.Contains(err.Error(), "the lead lease ended before its release") || len(f.mc.removedLabels) != 0 {
+		t.Errorf("Release() = %v, removed %v; want refused", err, f.mc.removedLabels)
+	}
+	f = newLeaseFixture(t)
+	lease = f.check(t)
+	f.mc.myselfErr = errors.New("jira api: 500")
+	if err := lease.Release(context.Background(), f.mc); err == nil || !strings.Contains(err.Error(), "confirm the lead lease again") {
+		t.Errorf("Release() = %v, want the re-check error", err)
+	}
+}
+
+// The poller names a run's lead turn in its event payload, and the run reads
+// it back for its own agent only.
+func TestRunTurnPayload(t *testing.T) {
+	request := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	leadAt := request.Add(20 * time.Minute)
+	payload, err := withRunTurn(json.RawMessage(`{"type":"jira","_normalized_event":{"a":1}}`), agentTriage, request, leadAt)
+	if err != nil {
+		t.Fatalf("withRunTurn() = %v", err)
+	}
+	if !strings.Contains(string(payload), `"_normalized_event":{"a":1}`) {
+		t.Errorf("payload %s lost its members", payload)
+	}
+	got, ok := ParseRunTurn(payload, agentTriage)
+	if !ok || !got.Request.Equal(request) || !got.LeadAt.Equal(leadAt) {
+		t.Errorf("ParseRunTurn() = %+v, %v", got, ok)
+	}
+	if _, ok := ParseRunTurn(payload, "repo-finder"); ok {
+		t.Error("ParseRunTurn() named a turn for another agent")
+	}
+	for _, bad := range []string{`{}`, `not json`, `{"_coordination":{"agent":"triage","request":"x","lead_at":"2026-12-01T10:20:00Z"}}`, `{"_coordination":{"agent":"triage","request":"2026-12-01T10:00:00Z","lead_at":"x"}}`} {
+		if _, ok := ParseRunTurn([]byte(bad), agentTriage); ok {
+			t.Errorf("ParseRunTurn(%s) named a turn", bad)
+		}
+	}
+	for _, bad := range []string{`[]`, `null`, `oops`} {
+		if _, err := withRunTurn(json.RawMessage(bad), agentTriage, request, leadAt); err == nil {
+			t.Errorf("withRunTurn(%s) succeeded", bad)
+		}
+	}
+}
+
+// Stop explains the stop first, then records it for this step and removes
+// the run's lead: label; it refuses when the turn is no longer held.
+func TestLeaseStop(t *testing.T) {
+	f := newLeaseFixture(t)
+	lease := f.check(t)
+	if err := lease.Stop(context.Background(), f.mc, "a reason"); err != nil {
+		t.Fatalf("Stop() = %v", err)
+	}
+	if len(f.mc.postedComments) != 1 || !strings.Contains(f.mc.postedComments[0].body, "a reason") {
+		t.Fatalf("posted %+v", f.mc.postedComments)
+	}
+	var mark stopMark
+	if err := json.Unmarshal(f.mc.postedComments[0].properties[0].Value, &mark); err != nil || mark.Agent != agentTriage || mark.Step != formatHold(f.request) {
+		t.Errorf("stop mark = %+v, %v", mark, err)
+	}
+	if !slices.Equal(f.mc.addedLabels, []string{"PROJ-1 fs:triage:needs-human"}) ||
+		!slices.Equal(f.mc.removedLabels, []string{"PROJ-1 fs:triage:needs-human", "PROJ-1 " + label(coordLead, selfRepo)}) {
+		t.Errorf("added %v, removed %v", f.mc.addedLabels, f.mc.removedLabels)
+	}
+
+	for _, tt := range []struct {
+		name  string
+		setup func(f *leaseFixture)
+		want  string
+	}{
+		{"comment fails", func(f *leaseFixture) { f.mc.createCommentErr = errors.New("boom") }, "explain the stop: boom"},
+		{"label fails", func(f *leaseFixture) { f.mc.addLabelErr = errors.New("boom") }, "add fs:triage:needs-human: boom"},
+		{"remove fails", func(f *leaseFixture) { f.mc.removeLabelErr = errors.New("boom") }, "remove an earlier fs:triage:needs-human: boom"},
+		{"re-check fails", func(f *leaseFixture) { f.mc.myselfErr = errors.New("boom") }, "confirm the lead lease again"},
+		{"turn lost", func(f *leaseFixture) {
+			f.mc.changelog["PROJ-1"] = append(f.mc.changelog["PROJ-1"], labelRemove("102", coordPerson, f.now.Add(-time.Second), label(coordLead, selfRepo)))
+		}, "the lead lease ended before the stop"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newLeaseFixture(t)
+			lease := f.check(t)
+			tt.setup(f)
+			if err := lease.Stop(context.Background(), f.mc, "r"); err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Errorf("Stop() = %v, want %q", err, tt.want)
+			}
+		})
+	}
+	if err := (Lease{}).Stop(context.Background(), newMockClient(), "r"); err == nil {
+		t.Error("Stop() of a lease not held succeeded")
 	}
 }

@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -29,6 +31,10 @@ type fakeLeaseClient struct {
 	holdsErr   error
 	removeErr  error
 	removed    []string
+	addErr     error
+	added      []string
+	commentErr error
+	comments   []string
 	properties map[string]json.RawMessage
 	issue      jira.Issue
 	changelog  []jira.ChangelogEntry
@@ -87,6 +93,16 @@ func (f *fakeLeaseClient) RemoveIssueLabel(_ context.Context, key, label string)
 	return f.removeErr
 }
 
+func (f *fakeLeaseClient) AddIssueLabel(_ context.Context, key, label string) error {
+	f.added = append(f.added, key+" "+label)
+	return f.addErr
+}
+
+func (f *fakeLeaseClient) CreateCommentWithProperties(_ context.Context, key, body string, props []jira.CommentProperty) (*jira.Comment, error) {
+	f.comments = append(f.comments, key+" "+body)
+	return &jira.Comment{ID: "1", Body: body, Properties: props}, f.commentErr
+}
+
 // sharedLeaseSetup turns shared_jira on and answers the lease reads from
 // client.
 func sharedLeaseSetup(t *testing.T, client jirapoll.LeaseClient, clientErr error) {
@@ -95,6 +111,12 @@ func sharedLeaseSetup(t *testing.T, client jirapoll.LeaseClient, clientErr error
 	sharedJiraEnabled = func(jiraConn) bool { return true }
 	newJiraLeaseClient = func(config.ResolvedConnection) (jirapoll.LeaseClient, error) { return client, clientErr }
 	t.Cleanup(func() { sharedJiraEnabled, newJiraLeaseClient = oldShared, oldClient })
+}
+
+// leaseTurn is the turn of a run that knows it only by its dispatch time,
+// which came just after the fake's lead turn began.
+func leaseTurn(now time.Time) jirapoll.RunTurn {
+	return jirapoll.RunTurn{DispatchedAt: now.Add(-19 * time.Minute)}
 }
 
 var leaseRunOpts = statusOpts{trackerSource: "jira", trackerProject: "PROJ", statusNum: 7, statusRepo: "acme/platform"}
@@ -109,7 +131,7 @@ func TestConfirmJiraLease_HeldThenReleased(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	client := newFakeLeaseClient(now, "fullsend.poll.acme.platform.holds", "github.com/acme/platform")
 	sharedLeaseSetup(t, client, nil)
-	lease, refusal := confirmJiraLease(context.Background(), leaseConn(), "triage", leaseRunOpts, repos.ForgeGitHub, now)
+	lease, refusal := confirmJiraLease(context.Background(), leaseConn(), "triage", leaseRunOpts, repos.ForgeGitHub, leaseTurn(now), now)
 	require.Empty(t, refusal)
 	require.NotNil(t, lease)
 	var out bytes.Buffer
@@ -129,7 +151,7 @@ func TestConfirmJiraLease_GitLab(t *testing.T) {
 	sharedLeaseSetup(t, client, nil)
 	opts := leaseRunOpts
 	opts.statusRepo = "group/proj"
-	lease, refusal := confirmJiraLease(context.Background(), leaseConn(), "triage", opts, repos.ForgeGitLab, now)
+	lease, refusal := confirmJiraLease(context.Background(), leaseConn(), "triage", opts, repos.ForgeGitLab, leaseTurn(now), now)
 	require.Empty(t, refusal)
 	require.NotNil(t, lease)
 }
@@ -146,7 +168,7 @@ func TestConfirmJiraLease_NotShared(t *testing.T) {
 	}
 	t.Cleanup(func() { newJiraLeaseClient = oldClient })
 
-	lease, refusal := confirmJiraLease(context.Background(), leaseConn(), "triage", leaseRunOpts, repos.ForgeGitHub, now)
+	lease, refusal := confirmJiraLease(context.Background(), leaseConn(), "triage", leaseRunOpts, repos.ForgeGitHub, leaseTurn(now), now)
 	assert.Nil(t, lease)
 	assert.Empty(t, refusal, "shared_jira is off until it is wired")
 
@@ -157,10 +179,10 @@ func TestConfirmJiraLease_NotShared(t *testing.T) {
 	github.trackerSource = "github"
 	for name, run := range map[string]func() (*jiraRunLease, string){
 		"other tracker": func() (*jiraRunLease, string) {
-			return confirmJiraLease(context.Background(), leaseConn(), "triage", github, repos.ForgeGitHub, now)
+			return confirmJiraLease(context.Background(), leaseConn(), "triage", github, repos.ForgeGitHub, leaseTurn(now), now)
 		},
 		"agent not led": func() (*jiraRunLease, string) {
-			return confirmJiraLease(context.Background(), leaseConn(), "code", leaseRunOpts, repos.ForgeGitHub, now)
+			return confirmJiraLease(context.Background(), leaseConn(), "code", leaseRunOpts, repos.ForgeGitHub, leaseTurn(now), now)
 		},
 	} {
 		lease, refusal := run()
@@ -211,7 +233,7 @@ func TestConfirmJiraLease_Refused(t *testing.T) {
 			if tt.forge != "" {
 				forgeName = tt.forge
 			}
-			lease, refusal := confirmJiraLease(context.Background(), conn, "triage", opts, forgeName, now)
+			lease, refusal := confirmJiraLease(context.Background(), conn, "triage", opts, forgeName, leaseTurn(now), now)
 			assert.Nil(t, lease)
 			assert.Contains(t, refusal, tt.want)
 			assert.Empty(t, client.removed)
@@ -224,7 +246,7 @@ func TestJiraRunLease_ReleaseFailureWarns(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	client := newFakeLeaseClient(now, "fullsend.poll.acme.platform.holds", "github.com/acme/platform")
 	sharedLeaseSetup(t, client, nil)
-	lease, refusal := confirmJiraLease(context.Background(), leaseConn(), "triage", leaseRunOpts, repos.ForgeGitHub, now)
+	lease, refusal := confirmJiraLease(context.Background(), leaseConn(), "triage", leaseRunOpts, repos.ForgeGitHub, leaseTurn(now), now)
 	require.Empty(t, refusal)
 	client.removeErr = errors.New("jira api: 500")
 	var out bytes.Buffer
@@ -241,7 +263,7 @@ func TestJiraRunLease_FinishReleasesOnlyAfterSuccess(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	client := newFakeLeaseClient(now, "fullsend.poll.acme.platform.holds", "github.com/acme/platform")
 	sharedLeaseSetup(t, client, nil)
-	lease, refusal := confirmJiraLease(context.Background(), leaseConn(), "triage", leaseRunOpts, repos.ForgeGitHub, now)
+	lease, refusal := confirmJiraLease(context.Background(), leaseConn(), "triage", leaseRunOpts, repos.ForgeGitHub, leaseTurn(now), now)
 	require.Empty(t, refusal)
 
 	var out bytes.Buffer
@@ -268,12 +290,100 @@ func TestConfirmJiraLease_GitLabURL(t *testing.T) {
 	}
 	client := newFakeLeaseClient(now, "fullsend.poll.gitlab.gitlab%2Ecom.group.proj.holds", "gitlab.com/group/proj")
 	sharedLeaseSetup(t, client, nil)
-	lease, refusal := confirmJiraLease(context.Background(), leaseConn(), "triage", opts, repos.ForgeGitLab, now)
+	lease, refusal := confirmJiraLease(context.Background(), leaseConn(), "triage", opts, repos.ForgeGitLab, leaseTurn(now), now)
 	require.Empty(t, refusal)
 	require.NotNil(t, lease)
 
 	t.Setenv("CI_SERVER_URL", "http://gitlab.internal")
-	lease, refusal = confirmJiraLease(context.Background(), leaseConn(), "triage", opts, repos.ForgeGitLab, now)
+	lease, refusal = confirmJiraLease(context.Background(), leaseConn(), "triage", opts, repos.ForgeGitLab, leaseTurn(now), now)
 	assert.Nil(t, lease)
 	assert.Contains(t, refusal, "must be an https URL")
+}
+
+// A run whose dispatch names no turn does not write.
+func TestConfirmJiraLease_NoTurn(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	sharedLeaseSetup(t, newFakeLeaseClient(now, "fullsend.poll.acme.platform.holds", "github.com/acme/platform"), nil)
+	lease, refusal := confirmJiraLease(context.Background(), leaseConn(), "triage", leaseRunOpts, repos.ForgeGitHub, jirapoll.RunTurn{}, now)
+	assert.Nil(t, lease)
+	assert.Contains(t, refusal, "names no lead turn")
+}
+
+// The run reads its turn from the dispatch payload; a GitLab pipeline,
+// whose payload names none, gives its creation time; otherwise there is
+// none.
+func TestDispatchRunTurn(t *testing.T) {
+	t.Setenv("GITHUB_EVENT_PATH", "")
+	t.Setenv("CI_PIPELINE_CREATED_AT", "2026-12-01T10:30:00Z")
+	dir := t.TempDir()
+	assert.Equal(t, jirapoll.RunTurn{}, dispatchRunTurn(dir, "triage", repos.ForgeGitHub))
+	assert.Equal(t, jirapoll.RunTurn{DispatchedAt: time.Date(2026, 12, 1, 10, 30, 0, 0, time.UTC)}, dispatchRunTurn(dir, "triage", repos.ForgeGitLab))
+
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "dispatch"), 0o755))
+	payload := `{"type":"jira","_coordination":{"agent":"triage","request":"2026-12-01T10:00:00Z","lead_at":"2026-12-01T10:20:00Z"}}`
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "dispatch", "event-payload.json"), []byte(payload), 0o600))
+	want := jirapoll.RunTurn{Request: time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC), LeadAt: time.Date(2026, 12, 1, 10, 20, 0, 0, time.UTC)}
+	got := dispatchRunTurn(dir, "triage", repos.ForgeGitLab)
+	assert.True(t, got.Request.Equal(want.Request) && got.LeadAt.Equal(want.LeadAt) && got.DispatchedAt.IsZero(), "got %+v", got)
+
+	t.Setenv("CI_PIPELINE_CREATED_AT", "not a time")
+	assert.Equal(t, jirapoll.RunTurn{}, dispatchRunTurn(dir, "repo-finder", repos.ForgeGitLab))
+}
+
+// A fatal failure of a lead's run stops the step for a person: the comment
+// names only the class of failure, then needs-human is added and the lead:
+// label removed. Other failures, and runs that do not lead, change nothing.
+func TestStopJiraStepOnFatal(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	t.Setenv("GITHUB_EVENT_PATH", "")
+	t.Setenv("CI_PIPELINE_CREATED_AT", now.Add(-19*time.Minute).UTC().Format(time.RFC3339))
+	opts := statusOpts{trackerSource: "jira", trackerProject: "PROJ", statusNum: 7, statusRepo: "group/proj"}
+	newClient := func() *fakeLeaseClient {
+		return newFakeLeaseClient(now, "fullsend.poll.gitlab.gitlab%2Ecom.group.proj.holds", "gitlab.com/group/proj")
+	}
+	t.Setenv("GITLAB_API_URL", "")
+	run := func(t *testing.T, client *fakeLeaseClient, runErr error) string {
+		t.Helper()
+		sharedLeaseSetup(t, client, nil)
+		var out bytes.Buffer
+		stopJiraStepOnFatal(context.Background(), runErr, leaseConn(), "triage", opts, repos.ForgeGitLab, t.TempDir(), ui.New(&out))
+		return out.String()
+	}
+
+	base := errors.New("base")
+	marked := fatalStep("x", base)
+	assert.ErrorIs(t, marked, base)
+	assert.Equal(t, "base", marked.Error())
+
+	client := newClient()
+	out := run(t, client, fatalStep("the agent's harness or configuration could not be resolved", errors.New("secret detail")))
+	assert.Contains(t, out, "Stopped the shared Jira step for a person")
+	require.Len(t, client.comments, 1)
+	assert.Contains(t, client.comments[0], "could not be resolved")
+	assert.NotContains(t, client.comments[0], "secret detail")
+	assert.Equal(t, []string{"PROJ-7 fs:triage:needs-human"}, client.added)
+	assert.Equal(t, []string{"PROJ-7 fs:triage:needs-human", "PROJ-7 lead:gitlab.com/group/proj"}, client.removed)
+
+	client = newClient()
+	run(t, client, fmt.Errorf("get issue: %w", forge.ErrForbidden))
+	assert.Equal(t, []string{"PROJ-7 fs:triage:needs-human"}, client.added, "a refused credential is fatal")
+
+	for _, notFatal := range []error{nil, errors.New("agent failed"), fatalStep("x", context.DeadlineExceeded)} {
+		client = newClient()
+		run(t, client, notFatal)
+		assert.Empty(t, client.comments, "%v is a failed turn", notFatal)
+		assert.Empty(t, client.added)
+	}
+
+	client = newClient()
+	client.commentErr = errors.New("jira api: 500")
+	out = run(t, client, fatalStep("x", errors.New("y")))
+	assert.Contains(t, out, "Failed to stop the shared Jira step")
+	assert.Empty(t, client.added, "no label without its comment")
+
+	client = newClient()
+	delete(client.properties, client.holdsKey)
+	out = run(t, client, fatalStep("x", errors.New("y")))
+	assert.Contains(t, out, "not stopped for a person: the lead lease is not held")
+	assert.Empty(t, client.comments)
 }

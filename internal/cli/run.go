@@ -630,6 +630,13 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 		printer.StepFail("Invalid --forge flag")
 		return err
 	}
+	// In a shared Jira project, a lead whose run fails in a way another
+	// turn would repeat stops the step for a person (ADR 0186 item 3).
+	defer func() {
+		if fatalStepClass(runErr) != "" {
+			stopJiraStepOnFatal(ctx, runErr, lookupJiraConn(orgCfg), agentName, sOpts, forgePlatform, absFullsendDir, printer)
+		}
+	}()
 
 	// Fallback for absent config; EnsureDefaultAllowedRemoteResources
 	// handles the omitted-field case when a config is present.
@@ -832,7 +839,7 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 		composeOpts:    composeOpts,
 	}, printer)
 	if err != nil {
-		return err
+		return fatalStep("the agent's harness or configuration could not be resolved", err)
 	}
 	h, harnessPath, fetchDeps, baseDeps, lockState := composed.h, composed.harnessPath, composed.fetchDeps, composed.baseDeps, composed.lockState
 	orgCfg, composeOpts = composed.orgCfg, composed.composeOpts
@@ -2780,7 +2787,7 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 			// In a shared Jira project only the step's lead writes: the
 			// lease is confirmed just before the post-script and released
 			// once it succeeds (ADR 0186).
-			jiraLease, leaseRefusal := confirmJiraLease(ctx, runJiraConn, agentName, sOpts, forgePlatform, time.Now())
+			jiraLease, leaseRefusal := confirmJiraLease(ctx, runJiraConn, agentName, sOpts, forgePlatform, dispatchRunTurn(absFullsendDir, agentName, forgePlatform), time.Now())
 			if leaseRefusal != "" {
 				printer.StepFail(fmt.Sprintf("Skipping post-script %s: the Jira lead lease is not held: %s", h.PostScript, leaseRefusal))
 				if runErr == nil {

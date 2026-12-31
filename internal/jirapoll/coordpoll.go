@@ -2,6 +2,7 @@ package jirapoll
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -155,8 +156,12 @@ func (p *Poller) writeCoordLabels(ctx context.Context, pending, committed []pend
 			continue
 		}
 		added := map[string]bool{} // labels this pass added
+		blocked := p.postStopComments(ctx, pc)
 		for _, w := range pc.coordWrites {
 			if w.afterCommit && !done[pc.issueKey] {
+				continue
+			}
+			if w.label != "" && blocked[w.label] {
 				continue
 			}
 			label := w.label
@@ -198,7 +203,7 @@ func (p *Poller) writeCoordLabels(ctx context.Context, pending, committed []pend
 		for _, c := range pc.coordComments {
 			// A comment goes with its label: posted only once the label is
 			// on, so a failed label write does not repeat the comment.
-			if c.label != "" && !added[c.label] {
+			if c.stopLabel != "" || c.label != "" && !added[c.label] {
 				continue
 			}
 			if ctx.Err() != nil {
@@ -213,6 +218,74 @@ func (p *Poller) writeCoordLabels(ctx context.Context, pending, committed []pend
 			}
 		}
 	}
+}
+
+// postStopComments posts the stop comments of pc (see stopStep) before
+// their labels are written, and returns the labels not to write: those
+// whose comment could not be posted, so the stop is not recorded without
+// its explanation and the next cycle makes it again. A step the shared
+// account already explained, by a comment that carries the step in
+// stopProperty, is not explained again.
+func (p *Poller) postStopComments(ctx context.Context, pc pendingCheckpoint) map[string]bool {
+	blocked := map[string]bool{}
+	var comments []jira.Comment
+	listed := false
+	for _, c := range pc.coordComments {
+		if c.stopLabel == "" {
+			continue
+		}
+		if ctx.Err() != nil {
+			log.Printf("WARNING: commenting on %s: no time was left (%v)", pc.issueKey, ctx.Err())
+			blocked[c.stopLabel] = true
+			continue
+		}
+		if !listed {
+			wctx, cancel := context.WithTimeout(ctx, p.opts.RemoveLabelTimeout)
+			var err error
+			comments, err = p.client.ListComments(wctx, pc.issueKey)
+			cancel()
+			if err != nil {
+				log.Printf("WARNING: listing the comments of %s to explain a stop failed: %v; the stop is made again next cycle", pc.issueKey, err)
+				blocked[c.stopLabel] = true
+				continue
+			}
+			listed = true
+		}
+		if p.stopExplained(comments, c.properties) {
+			continue
+		}
+		wctx, cancel := context.WithTimeout(ctx, p.opts.RemoveLabelTimeout)
+		_, err := p.client.CreateCommentWithProperties(wctx, pc.issueKey, c.body, c.properties)
+		cancel()
+		if err != nil {
+			log.Printf("WARNING: commenting on %s failed: %v; %s is not added, and the stop is made again next cycle", pc.issueKey, err, c.stopLabel)
+			blocked[c.stopLabel] = true
+		}
+	}
+	return blocked
+}
+
+// stopExplained reports whether one of comments, by the shared account,
+// carries the stopProperty of properties for the same agent and step.
+func (p *Poller) stopExplained(comments []jira.Comment, properties []jira.CommentProperty) bool {
+	var want stopMark
+	for _, prop := range properties {
+		if prop.Key == stopProperty {
+			_ = json.Unmarshal(prop.Value, &want)
+		}
+	}
+	for _, c := range comments {
+		if p.selfAccountID == "" || userID(c.Author) != p.selfAccountID {
+			continue
+		}
+		for _, prop := range c.Properties {
+			var got stopMark
+			if prop.Key == stopProperty && json.Unmarshal(prop.Value, &got) == nil && got.Agent == want.Agent && got.Step == want.Step {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // targetSet is the repositories the code of an issue goes to, and which

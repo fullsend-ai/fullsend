@@ -33,7 +33,7 @@ func (m requestMatcher) Match(_ context.Context, ev *normevent.Event) ([]Dispatc
 		return nil, nil
 	}
 	agent := m[l.Name]
-	return []DispatchRecord{{Agent: agent, Role: agent, SourceRepo: ev.Repo, EventType: ev.Source.RawType, StatusRepo: ev.Repo}}, nil
+	return []DispatchRecord{{Agent: agent, Role: agent, SourceRepo: ev.Repo, EventType: ev.Source.RawType, StatusRepo: ev.Repo, EventPayload: json.RawMessage(`{"type":"jira"}`)}}, nil
 }
 
 var shippedRequests = requestMatcher{codeRequest: agentCode, triageRequest: agentTriage, reviewRequest: "review"}
@@ -494,17 +494,20 @@ func TestRunSharedJira_CodeHoldWriteOrder(t *testing.T) {
 	}
 }
 
-// Without shared_jira, the code hold is neither read nor written.
-func TestRunSharedJira_NoCodeHoldWithoutTheSetting(t *testing.T) {
+// Without shared_jira, holds left from when it was on are cleared with the
+// issue's commit and hold nothing, so turning the setting on again replays
+// no request they held (ADR 0186, Migration).
+func TestRunSharedJira_HoldsClearedWithoutTheSetting(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	r := newTargetRun(t, false, []string{codeRequest}, labelAdd("100", coordPerson, now.Add(-50*time.Minute), codeRequest))
 	setCodeHold(r.mc, "PROJ-1", now.Add(-70*time.Minute))
+	setHold(r.mc, "PROJ-1", agentTriage, now.Add(-60*time.Minute))
 	r.run(t)
-	if slices.Contains(r.mc.lastSearchProperties, holdsKey) {
-		t.Errorf("search properties = %v", r.mc.lastSearchProperties)
+	if !slices.Contains(r.mc.lastSearchProperties, holdsKey) {
+		t.Errorf("search properties = %v, want the holds key", r.mc.lastSearchProperties)
 	}
-	if got, _ := storedCodeHold(t, r.mc, "PROJ-1"); !got.Equal(now.Add(-70 * time.Minute)) {
-		t.Errorf("codeHold changed to %v", got)
+	if holds := storedHolds(t, r.mc, "PROJ-1"); len(holds) != 0 {
+		t.Errorf("holds = %v, want them cleared", holds)
 	}
 	if got := dispatchedAgents(r.p); !slices.Equal(got, []string{"code"}) {
 		t.Errorf("dispatched %v", got)
@@ -764,5 +767,21 @@ func TestRunSharedJira_HoldOnlyCommitKeepsCandidate(t *testing.T) {
 	}
 	if len(r.mc.removedLabels) != 0 {
 		t.Errorf("removed %v though lastCheck did not move", r.mc.removedLabels)
+	}
+}
+
+// Without shared_jira, an issue with holds but no new activity is still read,
+// so its holds are cleared in the first cycle with the setting off.
+func TestRunSharedJira_IdleHeldIssueClearedWithoutTheSetting(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	r := newTargetRun(t, false, []string{codeRequest}, labelAdd("100", coordPerson, now.Add(-50*time.Minute), codeRequest))
+	setLastCheck(r.mc, "PROJ-1", "acme", "platform", now.Add(-time.Minute))
+	setCodeHold(r.mc, "PROJ-1", now.Add(-50*time.Minute))
+	r.run(t)
+	if holds := storedHolds(t, r.mc, "PROJ-1"); len(holds) != 0 {
+		t.Errorf("holds = %v, want them cleared", holds)
+	}
+	if got := dispatchedAgents(r.p); len(got) != 0 {
+		t.Errorf("dispatched %v, want the held request not replayed", got)
 	}
 }

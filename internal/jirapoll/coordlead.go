@@ -153,8 +153,7 @@ func (p *Poller) gateTriage(pc *pendingCheckpoint, issue jira.Issue, st *coordSt
 	if t, ok := expiredHolds[agentTriage]; ok {
 		// The step's requests, including any of this cycle, end with it;
 		// the comment asks for a new request.
-		p.stopStep(pc, issue, st, agentTriage, fmt.Sprintf("the step opened at %s was not done within the %s backfill window", t.UTC().Format(time.RFC3339), p.opts.FirstPollBackfillWindow))
-		p.endStep(pc, st, now)
+		p.stopTriage(pc, issue, st, t, fmt.Sprintf("the step opened at %s was not done within the %s backfill window", t.UTC().Format(time.RFC3339), p.opts.FirstPollBackfillWindow), now)
 		return kept
 	}
 	request, held := pc.holds[agentTriage]
@@ -189,8 +188,7 @@ func (p *Poller) gateTriage(pc *pendingCheckpoint, issue jira.Issue, st *coordSt
 		p.endStep(pc, st, now)
 		return kept
 	case stepExhausted:
-		p.stopStep(pc, issue, st, agentTriage, v.reason)
-		p.endStep(pc, st, now)
+		p.stopTriage(pc, issue, st, request, v.reason, now)
 		return kept
 	}
 	pc.holds[agentTriage] = request
@@ -218,6 +216,17 @@ func (p *Poller) gateTriage(pc *pendingCheckpoint, issue jira.Issue, st *coordSt
 				return kept
 			}
 		}
+		// Each run carries its turn, which it confirms before it writes
+		// (CheckLease), so a run that starts late never writes for a
+		// newer turn.
+		for i := range run {
+			payload, err := withRunTurn(run[i].record.EventPayload, agentTriage, request, v.leader.addedAt)
+			if err != nil {
+				log.Printf("WARNING: %s: the triage run cannot name its lead turn: %v; it waits", issue.Key, err)
+				return kept
+			}
+			run[i].record.EventPayload = payload
+		}
 		pc.holds[runKey(agentTriage)] = v.leader.addedAt
 		log.Printf("%s: this repository leads the triage step (turn %d) and starts triage", issue.Key, v.failed+1)
 		return append(kept, run...)
@@ -228,15 +237,13 @@ func (p *Poller) gateTriage(pc *pendingCheckpoint, issue jira.Issue, st *coordSt
 	// taken the lead for a whole lease.
 	if _, registered := st.candidateAt(p.selfRepoID); !registered {
 		if v.overdue {
-			p.stopStep(pc, issue, st, agentTriage, "no eligible repository took the lead within one lease")
-			p.endStep(pc, st, now)
+			p.stopTriage(pc, issue, st, request, "no eligible repository took the lead within one lease", now)
 		}
 		return kept
 	}
 	for _, r := range run {
 		if need := runNeeds(r.record); need > leaseDuration {
-			p.stopStep(pc, issue, st, agentTriage, fmt.Sprintf("a triage run can take up to %s, longer than the %s lead lease", need, leaseDuration))
-			p.endStep(pc, st, now)
+			p.stopTriage(pc, issue, st, request, fmt.Sprintf("a triage run can take up to %s, longer than the %s lead lease", need, leaseDuration), now)
 			return kept
 		}
 	}
@@ -329,28 +336,73 @@ func (p *Poller) markRetry(pc *pendingCheckpoint, st *coordState, failed int) {
 	}
 }
 
-// stopStep stops the step of agent for a person (ADR 0186 item 3): it adds
-// fs:<agent>:needs-human after the commit and, only while the label is not
-// on the issue, a comment that says why, and logs a WARNING. Adding the
-// label again changes nothing.
-func (p *Poller) stopStep(pc *pendingCheckpoint, issue jira.Issue, st *coordState, agent, reason string) {
+// stopProperty is the comment property that marks the comment explaining
+// a stop, with the step it stopped (ADR 0186 item 3).
+const stopProperty = "fullsend.coordination.stopped"
+
+// stopStep stops the step of agent opened at request for a person (ADR 0186
+// item 3): it posts a comment that says why and then adds
+// fs:<agent>:needs-human, after the commit, and logs a WARNING. The comment
+// carries the step in stopProperty and goes first, so a failed label write
+// never leaves a stop unexplained, and a step that was explained already is
+// not explained again (see writeCoordLabels). A label left on the issue
+// from an earlier step is removed and added again, so the stop is recorded
+// for this step. Callers keep the step open until the stop is recorded
+// (stopRecorded), so a stop whose writes failed is made again.
+func (p *Poller) stopStep(pc *pendingCheckpoint, issue jira.Issue, agent string, request time.Time, reason string) {
 	label := needsHumanLabel(agent)
 	log.Printf("WARNING: %s: the shared %s step stops for a person: %s; adding %s (ADR 0186)", issue.Key, agent, reason, label)
+	value, _ := json.Marshal(stopMark{Agent: agent, Step: request.UTC().Format(time.RFC3339Nano), Reason: reason})
+	pc.coordComments = append(pc.coordComments, coordComment{
+		stopLabel:  label,
+		body:       stopCommentBody(agent, reason),
+		properties: []jira.CommentProperty{{Key: stopProperty, Value: value}},
+	})
 	if slices.ContainsFunc(issue.Fields.Labels, func(l string) bool { a, ok := parseNeedsHumanLabel(l); return ok && a == agent }) {
-		return
+		pc.coordWrites = append(pc.coordWrites, coordWrite{label: label})
 	}
 	pc.coordWrites = append(pc.coordWrites, coordWrite{label: label, add: true})
-	value, _ := json.Marshal(map[string]string{"agent": agent, "reason": reason})
-	pc.coordComments = append(pc.coordComments, coordComment{
-		label:      label,
-		body:       fmt.Sprintf("Fullsend stopped the %s step for this issue and needs a person: %s. Ask for %s again to start a new step.", agent, reason, agent),
-		properties: []jira.CommentProperty{{Key: "fullsend.coordination.stopped", Value: value}},
-	})
+}
+
+// stopCommentBody is the comment that explains the stop of agent's step.
+func stopCommentBody(agent, reason string) string {
+	return fmt.Sprintf("Fullsend stopped the %s step for this issue and needs a person: %s. Ask for %s again to start a new step.", agent, reason, agent)
+}
+
+// stopRecorded reports whether the step of agent opened at request is
+// stopped on the issue: fs:<agent>:needs-human was added after it.
+func stopRecorded(st *coordState, agent string, request time.Time) bool {
+	t, ok := st.needsHuman[agent]
+	return ok && !t.Before(request)
+}
+
+// stopTriage stops the triage step opened at request, or ends it once its
+// stop is recorded.
+func (p *Poller) stopTriage(pc *pendingCheckpoint, issue jira.Issue, st *coordState, request time.Time, reason string, now time.Time) {
+	if stopRecorded(st, agentTriage, request) {
+		p.endStep(pc, st, now)
+		return
+	}
+	p.stopStep(pc, issue, agentTriage, request, reason)
+	pc.holds[agentTriage] = request
+	delete(pc.holds, runKey(agentTriage))
+	p.cleanOwnLead(pc, st, nil, now)
+}
+
+// stopMark is the value of stopProperty.
+type stopMark struct {
+	Agent  string `json:"agent"`
+	Step   string `json:"step"`
+	Reason string `json:"reason,omitempty"`
 }
 
 // coordComment is a comment the poller posts on an issue after the commit.
 type coordComment struct {
-	label      string // posted only once this label was added in the same pass
+	label string // posted only once this label was added in the same pass
+	// stopLabel marks a stop comment (stopStep): it is posted before its
+	// label, unless the shared account already explained the step, and
+	// the label is not written when the comment could not be posted.
+	stopLabel  string
 	body       string
 	properties []jira.CommentProperty
 }
