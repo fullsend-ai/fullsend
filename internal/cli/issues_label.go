@@ -14,6 +14,7 @@ import (
 	"github.com/fullsend-ai/fullsend/internal/config"
 	"github.com/fullsend-ai/fullsend/internal/forge"
 	gl "github.com/fullsend-ai/fullsend/internal/forge/gitlab"
+	"github.com/fullsend-ai/fullsend/internal/jirapoll"
 	"github.com/fullsend-ai/fullsend/internal/tracker"
 	"github.com/fullsend-ai/fullsend/internal/ui"
 )
@@ -219,6 +220,14 @@ func runIssuesLabel(ctx context.Context, cfg *issuesLabelConfig, op labelOp) err
 		}
 		if err := checkJiraIssueTarget(project, cfg.fullsendDir, cfg.testConfigReader); err != nil {
 			return err
+		}
+		// In a shared Jira project the coordination labels are written
+		// only by fullsend's host code or, for force-target:, by a
+		// person; this command, which agents' scripts call, never
+		// changes one (ADR 0186 item 1). Removing a lead: label would
+		// end another run's lease.
+		if jirapoll.IsReservedLabel(strings.TrimSpace(label)) && sharedJiraEnabled(lookupJiraConnFromModel(ec)) {
+			return fmt.Errorf("--label %q is a shared Jira coordination label; only fullsend writes those, so this command does not %s it", label, op.verb)
 		}
 	} else {
 		if strings.TrimSpace(project) == "" {

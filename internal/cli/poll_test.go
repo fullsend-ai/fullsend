@@ -75,6 +75,22 @@ func TestBuildRouter_NoConfigFile(t *testing.T) {
 	}
 }
 
+// Only the Jira poller starts repo-finder: a GitLab comment cannot.
+func TestBuildRouter_PollerOnlyAgentNotRouted(t *testing.T) {
+	router, err := buildRouter(t.TempDir())
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	stages, reason, err := router.RouteWithReason(&dispatch.NormalizedEvent{
+		Entity:     dispatch.Entity{Kind: "work_item", ID: 1},
+		Transition: dispatch.Transition{Kind: "comment_added", Comment: &dispatch.TransitionComment{Command: "/fs-repo-finder", Body: "/fs-repo-finder"}},
+		Actor:      dispatch.Actor{ID: "alice", Role: "write"},
+	})
+	if err != nil || len(stages) != 0 || !strings.Contains(reason, `agent "repo-finder" is not installed`) {
+		t.Fatalf("RouteWithReason(/fs-repo-finder) = %v, %q, %v; want no stage", stages, reason, err)
+	}
+}
+
 func TestBuildRouter_WithConfigAgents(t *testing.T) {
 	dir := t.TempDir()
 	configYAML := `agents:

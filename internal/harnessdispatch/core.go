@@ -98,7 +98,8 @@ func dropGitHubRoutedBuiltins(matched []TriggeredHarness, event *normevent.Event
 	builtins := config.ValidAgentNames()
 	var kept []TriggeredHarness
 	for _, m := range matched {
-		if slices.Contains(builtins, strings.ToLower(m.Name)) {
+		// A poller-only built-in has no stage route, so it is not dropped.
+		if slices.Contains(builtins, strings.ToLower(m.Name)) && !config.IsPollerOnlyAgent(m.Name) {
 			log.Printf("harness dispatch: %s is a built-in agent; its GitHub stage routing handles this event", m.Name)
 			continue
 		}

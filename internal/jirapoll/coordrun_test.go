@@ -444,4 +444,7 @@ func TestExportedLabelHelpers(t *testing.T) {
 	if got := NeedsHumanLabel("repo-finder"); got != "fs:repo-finder:needs-human" {
 		t.Errorf("NeedsHumanLabel() = %q", got)
 	}
+	if !IsReservedLabel("Lead:github.com/acme/app") || !IsReservedLabel("force-target:x") || IsReservedLabel("fs:repo-finder:needs-human") {
+		t.Error("IsReservedLabel misjudged")
+	}
 }

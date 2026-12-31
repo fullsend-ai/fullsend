@@ -116,7 +116,8 @@ agent; see
 [Choosing when retro runs](guides/user/customizing-agents.md#choosing-when-retro-runs)
 and
 [Choosing when triage and prioritize run](guides/user/customizing-agents.md#choosing-when-triage-and-prioritize-run)).
-A built-in agent (`triage`, `code`, `review`, `fix`, `retro`, `prioritize`) is
+A built-in agent (`triage`, `code`, `review`, `fix`, `retro`, `prioritize`,
+`repo-finder`) is
 tuned with a name-only entry; a custom agent carries the settings on its
 `source:` entry.
 

@@ -309,6 +309,12 @@ func ValidRepositoryIdentity(id string) bool { return validRepoID(id) }
 // may add it.
 func TargetLabel(repoID string) (string, error) { return formatCoordLabel(coordTarget, repoID) }
 
+// IsReservedLabel reports whether label is a coordination label that only
+// fullsend's host code writes (candidate:, lead:, retry:, target:) or a
+// person writes (force-target:), matched case-insensitively, malformed
+// values included (ADR 0186 items 1 and 8).
+func IsReservedLabel(label string) bool { return isReservedLabel(label) }
+
 // NeedsHumanLabel returns fs:<agent>:needs-human, the label that stops a
 // step of agent for a person (ADR 0186 item 3).
 func NeedsHumanLabel(agent string) string { return needsHumanLabel(agent) }
