@@ -33,7 +33,9 @@ type fakeEngine struct {
 	removed    []string
 	jobLabeled []string // extra labelled containers (job containers)
 
-	pullErr   error
+	pullErr error
+	// pullErrs are returned by successive pulls before pullErr is.
+	pullErrs  []error
 	createErr map[string]error // by role suffix
 	execFn    func(cmd []string) (ExecResult, error)
 	listErr   error
@@ -79,6 +81,11 @@ func (f *fakeEngine) PullImage(_ context.Context, ref string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.pulled = append(f.pulled, ref)
+	if len(f.pullErrs) > 0 {
+		err := f.pullErrs[0]
+		f.pullErrs = f.pullErrs[1:]
+		return err
+	}
 	return f.pullErr
 }
 
@@ -477,6 +484,7 @@ func TestStart_DefaultsNameAndPort(t *testing.T) {
 	_, err := Start(context.Background(), Config{Engine: engine, SocketPath: "/s"})
 	require.ErrorContains(t, err, "forgejo stack fullsend-forgejo-dev-")
 	require.ErrorContains(t, err, "startup: registry unreachable")
+	assert.Len(t, engine.pulled, 1, "a permanent pull failure is not retried")
 	assert.Empty(t, engine.created)
 }
 
