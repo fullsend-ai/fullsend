@@ -61,11 +61,11 @@ Git change tracking: pull and merge requests, CI execution and code review.
 | Capability area | GitHub | GitLab | Forgejo |
 | --- | --- | --- | --- |
 | code | 2 ✅ | 2 ❌ | 2 ❌ |
-| dispatch | 25 ✅ · 1 🟡 | 10 ⏭ · 16 ❌ | 26 ❌ |
+| dispatch | 27 ✅ · 1 🟡 | 12 ⏭ · 16 ❌ | 2 ⏭ · 26 ❌ |
 | platform | 18 ✅ | 16 ⏭ · 2 ❌ | 18 ❌ |
 | review | 1 ✅ | 1 ⏭ | 1 ❌ |
 | runtime | 8 ✅ · 7 🟡 | 15 ❌ | 15 ❌ |
-| **Total** | **54 ✅ · 8 🟡** | **27 ⏭ · 35 ❌** | **62 ❌** |
+| **Total** | **56 ✅ · 8 🟡** | **29 ⏭ · 35 ❌** | **2 ⏭ · 62 ❌** |
 
 ### Work-item tracker layer
 
@@ -113,6 +113,8 @@ Work-item tracking: issues, slash commands, labels and status notifications.
 | [an on-demand review trigger skips the automatic review and keeps /fs-review](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/review-cel-route.feature#L14) | ✅ | ❌ | ❌ |  |
 | [An overlay that reads a shadowed .event is refused](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/runner-secret-overlay-guard.feature#L23) | ✅ | ⏭ | ❌ | `runner-secret-overlay-guard` |
 | [An overlay guarded on runtime.forge runs](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/runner-secret-overlay-guard.feature#L54) | ✅ | ⏭ | ❌ |  |
+| [Review runs on command and can still start Fix automatically](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/trigger-modes.feature#L10) | ✅ | ⏭ | ⏭ |  |
+| [Review runs when a person opens a PR and ignores commands and bot labels](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/trigger-modes.feature#L34) | ✅ | ⏭ | ⏭ |  |
 | [URL-sourced harness with CEL trigger dispatches agent](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/url-dispatch.feature#L8) | ✅ | ❌ | ❌ |  |
 | [Config mixes URL-sourced and local harnesses](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/url-dispatch.feature#L30) | ✅ | ❌ | ❌ |  |
 | [URL source with bad integrity hash is skipped and dispatch continues](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/url-dispatch.feature#L65) | ✅ | ❌ | ❌ |  |
