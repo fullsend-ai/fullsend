@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -314,16 +315,23 @@ func TestDispatchRouteOpts_ConfiguredHostClient(t *testing.T) {
 			githubServerBaseURLFn = func() string { return tc.server }
 			t.Cleanup(func() { githubServerBaseURLFn = old })
 
+			// Refuse requests to api.github.com locally so the test never
+			// reaches the network. Install the blocker before building the
+			// client: gh.New copies http.DefaultTransport when it is an
+			// *http.Transport, and otherwise follows it at request time, so
+			// either way the client the route uses goes through the blocker.
+			blocked := blockGitHubComTransport(t)
+
 			opts := buildOpts(t, srv)
 			client, ok := opts.forgeClient.(*gh.LiveClient)
 			require.True(t, ok)
 			assert.Equal(t, "https://api.github.com", client.BaseURL())
 
-			// Route for real, with requests to api.github.com refused
-			// locally so the test never reaches the network. The old wiring
-			// sent the ref lookup, with the token, to the test server.
-			blockGitHubComTransport(t)
+			// Route for real. The old wiring sent the ref lookup, with the
+			// token, to the test server.
 			_, _ = routeBuiltinAgent(context.Background(), opts)
+			assert.Positive(t, blocked.Load(),
+				"the route's api.github.com request must have reached the blocker")
 			paths, auth := srv.requests()
 			assert.Empty(t, paths, "GITHUB_API_URL alone must not receive the route's requests")
 			assert.Empty(t, auth, "GITHUB_API_URL alone must not receive the token")
@@ -354,19 +362,25 @@ func TestDispatchRouteOpts_ConfiguredHostClient(t *testing.T) {
 
 // blockGitHubComTransport makes requests to api.github.com fail locally for
 // the rest of the test, so a route that addresses github.com never reaches
-// the network; every other host goes through the original transport. The
-// LiveClient's http.Client has no Transport of its own, so it uses
-// http.DefaultTransport. Not for use from parallel tests.
-func blockGitHubComTransport(t *testing.T) {
+// the network; every other host goes through the original transport. It
+// returns a counter of the requests it refused. Call it before creating the
+// LiveClient: gh.New clones http.DefaultTransport only when it is an
+// *http.Transport, so a client created after this call follows the blocker at
+// request time, while one created before keeps its own earlier clone and
+// bypasses it. Not for use from parallel tests.
+func blockGitHubComTransport(t *testing.T) *atomic.Int64 {
 	t.Helper()
+	var blocked atomic.Int64
 	orig := http.DefaultTransport
 	http.DefaultTransport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		if strings.EqualFold(r.URL.Hostname(), "api.github.com") {
+			blocked.Add(1)
 			return nil, errors.New("api.github.com blocked in test")
 		}
 		return orig.RoundTrip(r)
 	})
 	t.Cleanup(func() { http.DefaultTransport = orig })
+	return &blocked
 }
 
 // roundTripFunc adapts a function to http.RoundTripper.

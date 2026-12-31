@@ -3479,6 +3479,41 @@ func TestNew(t *testing.T) {
 	assert.NotNil(t, client.http)
 }
 
+// TestNew_OwnTransport checks that each client has its own transport
+// rather than sharing http.DefaultTransport, whose CloseIdleConnections
+// (called by httptest.Server.Close) would otherwise break connections of
+// unrelated clients.
+func TestNew_OwnTransport(t *testing.T) {
+	a := New("token-a")
+	b := New("token-b")
+	require.NotNil(t, a.http.Transport)
+	require.NotNil(t, b.http.Transport)
+	assert.NotSame(t, http.DefaultTransport, a.http.Transport)
+	assert.NotSame(t, a.http.Transport, b.http.Transport)
+	transport := a.http.Transport
+	assert.Same(t, transport, a.WithSameOriginRedirects().http.Transport)
+}
+
+// roundTripperFunc adapts a function to http.RoundTripper.
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// TestNew_NonStandardDefaultTransport checks that New does not panic when
+// http.DefaultTransport has been replaced by something other than an
+// *http.Transport, and that the client then follows the replacement.
+func TestNew_NonStandardDefaultTransport(t *testing.T) {
+	orig := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = orig })
+	http.DefaultTransport = roundTripperFunc(func(*http.Request) (*http.Response, error) {
+		return nil, errors.New("replaced default transport")
+	})
+
+	var client *LiveClient
+	require.NotPanics(t, func() { client = New("token") })
+	assert.Nil(t, client.http.Transport)
+}
+
 func TestWithBaseURL(t *testing.T) {
 	client := New("token").WithBaseURL("https://custom.api.com/")
 	// Trailing slash should be trimmed
