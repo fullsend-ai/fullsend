@@ -508,7 +508,7 @@ func (b *openBao) startNamedTunnel(ctx context.Context, metricsPort int, suffix 
 		"--metrics", fmt.Sprintf("127.0.0.1:%d", metricsPort),
 		"run",
 	); err != nil {
-		return "", fmt.Errorf("starting tunnel container: %w: %s", err, strings.TrimSpace(string(out)))
+		return "", markCloudflaredPullFailure(fmt.Errorf("starting tunnel container: %w: %s", err, strings.TrimSpace(string(out))), out)
 	}
 	metricsURL := fmt.Sprintf("http://127.0.0.1:%d", metricsPort)
 	if err := b.poll(ctx, "cloudflared named tunnel", b.tunnelTimeout, func() (bool, error) {
