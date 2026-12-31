@@ -96,7 +96,7 @@ jobs:
   stop-fix:
     # Job-level if: is intentionally coarse — it only screens for a
     # /fs-fix-stop prefix on a PR from a non-bot. The step below trims the
-    # comment body and rejects anything other than the exact command. The
+    # comment body and rejects anything other than the command, ignoring case. The
     # authoritative authorization decision (collaborator permission API +
     # PR-author escape hatch) is also made in the step, so a maintainer whose
     # author_association is not MEMBER (e.g. private org membership) is not
@@ -124,7 +124,7 @@ jobs:
           set -euo pipefail
           trimmed_body="${COMMENT_BODY#"${COMMENT_BODY%%[![:space:]]*}"}"
           trimmed_body="${trimmed_body%"${trimmed_body##*[![:space:]]}"}"
-          if [[ "${trimmed_body}" != "/fs-fix-stop" ]]; then
+          if [[ "${trimmed_body,,}" != "/fs-fix-stop" ]]; then
             exit 0
           fi
           # ADR 0054: authorize via the collaborator permission API

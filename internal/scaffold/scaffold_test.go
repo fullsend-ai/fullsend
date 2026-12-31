@@ -340,6 +340,13 @@ func TestShimStopFixAuthorizationRuntime(t *testing.T) {
 					"/fs-fix-stop with surrounding whitespace must stop the fix agent")
 			})
 
+			t.Run("mixed case accepted", func(t *testing.T) {
+				_, labeled := runScenario(t, script, "alice", "alice",
+					`{"role_name":"read"}`, "/FS-FIX-STOP")
+				assert.True(t, labeled,
+					"/fs-fix-stop must remain case-insensitive")
+			})
+
 			t.Run("extra text rejected", func(t *testing.T) {
 				_, labeled := runScenario(t, script, "alice", "alice",
 					`{"role_name":"read"}`, "/fs-fix-stop please")

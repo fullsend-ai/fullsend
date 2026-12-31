@@ -1581,7 +1581,7 @@ func TestShimPerRepoSlashCommandFilter(t *testing.T) {
 	assert.Contains(t, stopFix.If, "github.event.comment.user.type != 'Bot'",
 		"/fs-fix-stop must remain human-only")
 	assert.Contains(t, stopFix.If, "contains(github.event.comment.body, '/fs-fix-stop')",
-		"stop-fix must reach the authoritative exact-command check for whitespace-padded bodies")
+		"stop-fix must reach the authoritative case-insensitive command check for whitespace-padded bodies")
 }
 
 // TestShimPerRepoNoFullsendAlias validates that the per-repo dispatch
@@ -1627,7 +1627,7 @@ func TestLiveShimSlashCommandFilter(t *testing.T) {
 	assert.Contains(t, stopFix.If, "github.event.comment.user.type != 'Bot'",
 		"/fs-fix-stop must remain human-only")
 	assert.Contains(t, stopFix.If, "contains(github.event.comment.body, '/fs-fix-stop')",
-		"stop-fix must reach the authoritative exact-command check for whitespace-padded bodies")
+		"stop-fix must reach the authoritative case-insensitive command check for whitespace-padded bodies")
 }
 
 func TestShimDispatchConditionCopiesMatch(t *testing.T) {
