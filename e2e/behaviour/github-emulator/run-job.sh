@@ -380,7 +380,7 @@ if [ -n "${prepull_pid:-}" ]; then
   phase prepull-wait
 fi
 if ! wait "$supervisor_ca_pid"; then
-  echo "::error::supervisor CA image failed: $(tail -c 1500 "$STATE/supervisor-ca.log")" >&2
+  echo "::error::infrastructure: supervisor CA image failed before any scenario ran (image pull or build on the runner, not a behaviour failure): $(tail -c 1500 "$STATE/supervisor-ca.log")" >&2
   exit 1
 fi
 cat "$STATE/supervisor-ca.log"
