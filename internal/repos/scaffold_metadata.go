@@ -26,7 +26,7 @@ const (
 	gettingStartedCatalog = "\n\n## Getting started\n\n" +
 		"Once this PR is merged, interact with fullsend by commenting one of these " +
 		"slash commands. The supported target (issue and/or pull request) is shown for each:\n\n" +
-		"- `/fs-triage` (issue or PR) — Invoke the [triage](https://fullsend.sh/docs/agents/triage) agent to categorize, label, and assess an issue.\n" +
+		"- `/fs-triage` (issue only) — Invoke the [triage](https://fullsend.sh/docs/agents/triage) agent to categorize, label, and assess an issue.\n" +
 		"- `/fs-code` (issue only) — Invoke the [code](https://fullsend.sh/docs/agents/code) agent to implement a fix for an issue and open a PR.\n" +
 		"- `/fs-review` (PR only) — Invoke the [review](https://fullsend.sh/docs/agents/review) agent to review a pull request.\n" +
 		"- `/fs-fix` (PR only) — Invoke the [fix](https://fullsend.sh/docs/agents/fix) agent to address review feedback on a pull request.\n" +

@@ -151,7 +151,7 @@ func TestTriagePrioritizeRouteParity(t *testing.T) {
 			name: "/fs-triage on a PR by a write user", agent: "triage",
 			eventName: "issue_comment", action: "created",
 			payload: commentPayload(true, "writer", "User", "/fs-triage"),
-			bash:    true, cel: true,
+			bash:    false, cel: false,
 		},
 		{
 			name: "/fs-triage on an issue by a triage user", agent: "triage",
