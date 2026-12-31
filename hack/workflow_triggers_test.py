@@ -10,6 +10,7 @@ so a workflow that only compares github.event_name strings (reusable-dispatch.ym
 """
 
 import re
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -99,3 +100,46 @@ def test_trigger_parser_reads_on_keys(tmp_path: Path) -> None:
         "on: workflow_call\njobs:\n  a:\n    if: github.event_name == 'pull_request_target'\n"
     )
     assert triggers(wf) == {"workflow_call"}
+
+
+@pytest.mark.parametrize(
+    ("elapsed", "build_status", "limit"),
+    [(0, 0, 3000), (40, 0, 2960), (75, 1, 2925), (301, 1, 2700)],
+)
+def test_runner_warmup_charges_only_elapsed_time(
+    tmp_path: Path, elapsed: int, build_status: int, limit: int
+) -> None:
+    jobs = yaml.safe_load((WORKFLOWS / "e2e.yml").read_text())["jobs"]
+    steps = jobs["behaviour"]["steps"]
+    warmup = next(step for step in steps if step.get("id") == "runner-warmup")
+    run_behaviour = next(step for step in steps if step.get("name") == "Run behaviour tests")
+    assert warmup["continue-on-error"] and warmup["timeout-minutes"] == 5
+    assert warmup["env"]["GOTOOLCHAIN"] == "auto"
+    assert "github.event_name == 'merge_group'" in warmup["if"]
+    assert "vars.E2E_RUNNER_WARMUP == 'true'" in warmup["if"]
+    retry_limit = run_behaviour["env"]["INFRA_RETRY_MAX_ATTEMPT1_SECONDS"]
+    assert "steps.runner-warmup.outputs.retry_limit" in retry_limit
+    assert "steps.runner-warmup.outcome == 'skipped' && '3000'" in retry_limit
+    assert retry_limit.endswith("|| '2700' }}")
+
+    output = tmp_path / "output"
+    # Run the actual workflow script with a fake Go command and clock.
+    # It never builds the runner or invokes the live suite.
+    stub = """go() {
+      [ "$1" = build ] || return 99
+      SECONDS=$((SECONDS + WARMUP_SECONDS))
+      return "$BUILD_STATUS"
+    }
+"""
+    script = stub + warmup["run"]
+    result = subprocess.run(
+        ["/bin/bash", "-e", "-o", "pipefail", "-c", script],
+        env={
+            "GITHUB_OUTPUT": str(output),
+            "WARMUP_SECONDS": str(elapsed),
+            "BUILD_STATUS": str(build_status),
+        },
+        check=False,
+    )
+    assert result.returncode == build_status
+    assert output.read_text() == f"retry_limit={limit}\n"
