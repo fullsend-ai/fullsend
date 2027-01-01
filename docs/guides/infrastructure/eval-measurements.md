@@ -194,7 +194,7 @@ newer `agents@v0` manifest this binary does not implement yet) also writes
 GitHub Actions job
 ├── fullsend run
 ├── fullsend eval-measure      # reads output/<runDir>/run-telemetry.jsonl; never fails the job
-├── fullsend prepare-artifacts # copy of output/ per config.yaml artifacts (ADR 0161)
+├── fullsend prepare-artifacts # stages the snapshot or selected metadata (ADR 0161)
 └── upload-artifact            # uploads that copy (skipped for artifacts level none)
 
 GitLab CI agent job
@@ -204,10 +204,11 @@ GitLab CI agent job
 └── artifacts: fullsend-artifact/ # when: always (parity with the GHA upload)
 ```
 
-Both JSONL files reach the artifact under the `all` and `metadata`
-[artifact levels](../../reference/config-reference.md#artifacts). Under
-`metadata`, the uploaded `run-telemetry.jsonl` has its content-capture
-attributes, span status messages, exception text and pre-script skip reason
+The CI `all` [artifact](../../reference/config-reference.md#artifacts) is a
+snapshot taken before this step. It does not include later eval measurements
+or the final telemetry flush. Choose `metadata` to include measured scores
+and final telemetry without the conversation. The uploaded `run-telemetry.jsonl`
+has its content-capture attributes, span status messages, exception text and pre-script skip reason
 removed, and every `skip` row in the uploaded `eval-measurements.jsonl` gets a
 fixed explanation. A file that cannot be parsed is left out. The files in
 `output/` are not changed.

@@ -2,6 +2,7 @@ package cli
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -24,6 +25,7 @@ func newPrepareArtifactsCmd() *cobra.Command {
 		artifactDir string
 		fullsendDir string
 		eventFile   string
+		snapshotDir string
 	)
 	cmd := &cobra.Command{
 		Use:   "prepare-artifacts",
@@ -33,13 +35,24 @@ artifacts.by_source, ADR 0161) for the run's source, then copy what that
 level allows from --output-dir into --artifact-dir. CI uploads only the
 artifact directory; --output-dir is never modified.
 
-  all       everything in --output-dir (the default), except temporary
-            download files (names matching .fullsend-download-*,
-            .*.fullsend-staging or .*.redact-*, at any depth)
+  all       regular files (the default); omits symlinks and temporary
+            download entries (names matching .fullsend-download-*,
+            .*.fullsend-staging or .*.redact-*, at any depth).
   metadata  only metrics.json, eval-measurements.jsonl and
             run-telemetry.jsonl (with content capture stripped) from
-            each run directory
+            the selected run directory (every run when no handoff is supplied)
   none      nothing; CI skips the upload
+
+Both all and metadata refuse files larger than 256 MiB.
+
+CI passes --scan-snapshot-dir to identify the current run. At all, it stages
+only the snapshot taken after the output scan and before post-scripts. If no
+valid snapshot is available, it falls back to current-run metadata. At metadata,
+it stages only the current run's metadata without needing a captured snapshot.
+Both levels fail if the supplied handoff cannot identify a run (including an
+empty flag value). Omitting --scan-snapshot-dir
+does not require a scan: all eligible files from every run in --output-dir
+are staged. Omit it only for deliberate local or manual use.
 
 The run's source is the normalized event's source.system (trimmed and
 lowercased), read from --event-file or, without it, from the dispatch
@@ -52,12 +65,17 @@ artifacts.by_source entry, with a warning when that is stricter than
 artifacts.content. A known source with no by_source entry gets
 artifacts.content. The rule applied is printed on stderr.
 
-Prints the resolved level on stdout. Fails closed: when the level cannot
-be resolved or the copy fails, --artifact-dir is left empty and the command
-exits non-zero.`,
+Prints the staged level on stdout. If preparation fails, the command exits
+non-zero without printing a level. It clears --artifact-dir when it can do so
+safely, but refuses to clear a directory that overlaps the raw output or
+snapshot. Do not upload --artifact-dir after a non-zero exit.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			level, err := runPrepareArtifacts(outputDir, artifactDir, fullsendDir, eventFile, cmd.ErrOrStderr())
+			var snapshot *string
+			if cmd.Flags().Changed("scan-snapshot-dir") {
+				snapshot = &snapshotDir
+			}
+			level, err := prepareRunArtifacts(outputDir, artifactDir, fullsendDir, eventFile, cmd.ErrOrStderr(), snapshot)
 			if err != nil {
 				return err
 			}
@@ -66,9 +84,10 @@ exits non-zero.`,
 		},
 	}
 	cmd.Flags().StringVar(&outputDir, "output-dir", "", "run output directory written by fullsend run (required)")
-	cmd.Flags().StringVar(&artifactDir, "artifact-dir", "", "directory to build the copy CI uploads in; emptied first (required)")
+	cmd.Flags().StringVar(&artifactDir, "artifact-dir", "", "staging directory to clear and build the upload copy in; must be separate from input directories (required)")
 	cmd.Flags().StringVar(&fullsendDir, "fullsend-dir", ".", "fullsend config directory holding config.yaml")
 	cmd.Flags().StringVar(&eventFile, "event-file", "", "normalized event JSON passed to fullsend run, if any")
+	cmd.Flags().StringVar(&snapshotDir, "scan-snapshot-dir", "", "scope staging to this invocation; stage full artifacts only from its post-scan snapshot (CI)")
 	_ = cmd.MarkFlagRequired("output-dir")
 	_ = cmd.MarkFlagRequired("artifact-dir")
 	return cmd
@@ -78,12 +97,25 @@ exits non-zero.`,
 // prepares the copy. Any failure after the directory is emptied leaves it
 // empty, so the raw output is never uploaded in its place.
 func runPrepareArtifacts(outputDir, artifactDir, fullsendDir, eventFile string, stderr io.Writer) (string, error) {
-	if err := artifacts.ResetArtifactDir(outputDir, artifactDir); err != nil {
-		return "", err
+	return prepareRunArtifacts(outputDir, artifactDir, fullsendDir, eventFile, stderr, nil)
+}
+
+func prepareRunArtifacts(outputDir, artifactDir, fullsendDir, eventFile string, stderr io.Writer, snapshot *string) (string, error) {
+	if snapshot != nil {
+		if err := artifacts.CheckSnapshotPaths(outputDir, artifactDir, *snapshot); err != nil {
+			if clearErr := artifacts.ResetArtifactDirAfterSnapshotError(outputDir, artifactDir, *snapshot); clearErr != nil {
+				return "", &artifactStagingError{cause: errors.Join(err, clearErr), cleanupFailed: true}
+			}
+			return "", &artifactStagingError{cause: err}
+		}
 	}
 	printer := ui.New(stderr)
 	res, err := resolveArtifactLevel(fullsendDir, eventFile)
 	if err != nil {
+		// No staging entry point will run, so clear stale staging here.
+		if clearErr := artifacts.ResetArtifactDir(outputDir, artifactDir); clearErr != nil {
+			return "", &artifactStagingError{cause: errors.Join(err, clearErr)}
+		}
 		fmt.Fprintf(stderr, "fullsend: artifact level could not be resolved; nothing is prepared: %v\n", err)
 		return "", fmt.Errorf("resolving artifact level: %w", err)
 	}
@@ -91,25 +123,62 @@ func runPrepareArtifacts(outputDir, artifactDir, fullsendDir, eventFile string, 
 	if res.strictened {
 		// An operator should see why a manual or scheduled run published
 		// less than artifacts.content allows.
-		printer.StepWarn(ruleLine)
-		if os.Getenv("GITHUB_ACTIONS") == "true" {
-			fmt.Fprintf(stderr, "::warning::%s\n", ruleLine)
-		}
+		warnArtifact(printer, stderr, ruleLine)
 	} else {
 		printer.StepInfo(ruleLine)
 	}
-	if msg := publicTranscriptWarning(res); msg != "" {
-		printer.StepWarn(msg)
-		if os.Getenv("GITHUB_ACTIONS") == "true" {
-			fmt.Fprintf(stderr, "::warning::%s\n", msg)
+	switch {
+	case snapshot != nil && res.level == config.ArtifactContentAll:
+		err = artifacts.PrepareScanSnapshot(outputDir, artifactDir, *snapshot)
+		if errors.Is(err, artifacts.ErrMissingScanSnapshot) {
+			if err := artifacts.PrepareRunMetadata(outputDir, artifactDir, *snapshot); err != nil {
+				return "", &artifactStagingError{cause: err}
+			}
+			warnArtifact(printer, stderr, "No post-scan snapshot is available; staging metadata only")
+			return config.ArtifactContentMetadata, nil
 		}
+	case snapshot != nil && res.level == config.ArtifactContentMetadata:
+		err = artifacts.PrepareRunMetadata(outputDir, artifactDir, *snapshot)
+	default:
+		err = artifacts.Prepare(outputDir, artifactDir, res.level)
 	}
-	if err := artifacts.Prepare(outputDir, artifactDir, res.level); err != nil {
-		fmt.Fprintf(stderr, "fullsend: preparing run artifact failed; nothing is prepared: %v\n", err)
-		return "", fmt.Errorf("preparing artifacts: %w", err)
+	if err != nil {
+		// Filesystem errors can contain names chosen by the agent. Report a
+		// fixed message in CI without discarding the wrapped cause.
+		return "", &artifactStagingError{cause: err}
+	}
+	if msg := publicTranscriptWarning(res); msg != "" {
+		warnArtifact(printer, stderr, msg)
 	}
 	return res.level, nil
 }
+
+func warnArtifact(printer *ui.Printer, stderr io.Writer, msg string) {
+	printer.StepWarn(msg)
+	if os.Getenv("GITHUB_ACTIONS") == "true" {
+		fmt.Fprintf(stderr, "::warning::%s\n", msg)
+	}
+}
+
+type artifactStagingError struct {
+	cause         error
+	cleanupFailed bool
+}
+
+func (e *artifactStagingError) Error() string {
+	switch {
+	case e.cleanupFailed:
+		return "preparing artifacts failed; the staging directory could not be safely cleared and must not be uploaded"
+	case errors.Is(e.cause, artifacts.ErrMissingRunIdentity):
+		return artifacts.ErrMissingRunIdentity.Error()
+	case errors.Is(e.cause, artifacts.ErrOutputFileTooLarge):
+		return "preparing artifacts: an output file exceeds the 256 MiB limit"
+	default:
+		return "preparing artifacts failed; nothing is prepared"
+	}
+}
+
+func (e *artifactStagingError) Unwrap() error { return e.cause }
 
 // artifactResolution is the resolved level plus what it was resolved from.
 type artifactResolution struct {

@@ -3,6 +3,7 @@ package artifacts
 import (
 	"encoding/json"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -52,12 +53,25 @@ func TestStripMeasurements_Errors(t *testing.T) {
 func TestStripMeasurements_PrepareLeavesFileOutOnError(t *testing.T) {
 	out := t.TempDir()
 	artifactDir := filepath.Join(t.TempDir(), "artifact")
+	// Make the parser quote a character from the input in its error. Staging
+	// must omit the whole file, even though the first records are valid.
+	const unfilterable = testMeasurements + "@\n"
+	if _, err := StripMeasurements([]byte(unfilterable)); err == nil || !strings.Contains(err.Error(), "'@'") {
+		t.Fatalf("filter error = %v, want an error quoting the invalid input character", err)
+	}
 	writeTree(t, out, map[string]string{
 		testRunDir + "/metrics.json":            `{}`,
-		testRunDir + "/eval-measurements.jsonl": testMeasurements + `{"label":"pass"} trailing` + "\n",
+		testRunDir + "/eval-measurements.jsonl": unfilterable,
 	})
-	require.NoError(t, Prepare(out, artifactDir, "metadata"))
-	assert.Equal(t, []string{testRunDir + "/metrics.json"}, listTree(t, artifactDir))
+	stderr := captureStagingStderr(t, func() error { return Prepare(out, artifactDir, "metadata") })
+	const warning = "fullsend: leaving eval-measurements.jsonl out of the artifact: metadata could not be filtered\n"
+	if stderr != warning {
+		t.Errorf("stderr = %q, want %q", stderr, warning)
+	}
+	wantFiles := []string{testRunDir + "/metrics.json"}
+	if got := listTree(t, artifactDir); !slices.Equal(got, wantFiles) {
+		t.Errorf("staged files = %v, want %v", got, wantFiles)
+	}
 }
 
 // Every filter targets an allowlisted file, and every allowlisted file is

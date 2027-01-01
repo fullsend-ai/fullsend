@@ -2,13 +2,18 @@ package cli
 
 import (
 	"bytes"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/fullsend-ai/fullsend/internal/artifacts"
 )
 
 const (
@@ -18,6 +23,29 @@ const (
 	prepareJiraEvent   = `{"repo":"org/repo","entity":{"kind":"work_item","id":10042,"key":"PROJ-1","url":"https://example.atlassian.net/browse/PROJ-1"},"transition":{"kind":"comment_added","comment":{"body":"/fs-code","command":"/fs-code"}},"actor":{"id":"u1","kind":"human","role":"write","is_entity_author":false},"state":{"labels":[]},"source":{"system":"jira","raw_type":"comment"}}`
 	prepareGitHubEvent = `{"repo":"org/repo","entity":{"kind":"work_item","id":10,"url":"https://github.com/org/repo/issues/10"},"transition":{"kind":"label_changed","label":{"name":"ready-to-code","action":"added"}},"actor":{"id":"u1","kind":"human","role":"write","is_entity_author":false},"state":{"labels":["ready-to-code"]},"source":{"system":"github","raw_type":"issues"}}`
 )
+
+func TestArtifactStagingError(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		cause error
+		want  string
+	}{
+		{"missing run identity", artifacts.ErrMissingRunIdentity, "no scan snapshot is available and no current run directory could be identified; nothing is prepared"},
+		{"oversized file", artifacts.ErrOutputFileTooLarge, "preparing artifacts: an output file exceeds the 256 MiB limit"},
+		{"generic failure", os.ErrPermission, "preparing artifacts failed; nothing is prepared"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cause := fmt.Errorf("output/private-report.json: %w", tc.cause)
+			err := &artifactStagingError{cause: cause}
+			if got := err.Error(); got != tc.want {
+				t.Errorf("public error = %q, want %q", got, tc.want)
+			}
+			if !errors.Is(err, cause) || !errors.Is(err, tc.cause) {
+				t.Error("staging error must retain its underlying cause")
+			}
+		})
+	}
+}
 
 // prepareFixture lays out a fullsend dir with config, and a run output dir
 // holding run-level metadata plus transcript files.
@@ -356,8 +384,144 @@ func TestPublicTranscriptWarning_SanitizesSource(t *testing.T) {
 	assert.NotContains(t, msg, "\x1b")
 }
 
+func newSnapshotTestDir(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp(t.TempDir(), "snapshot-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+func TestPrepareArtifactsCmd_SnapshotPathFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		artifact string
+		snapshot string
+		clear    bool
+	}{
+		{name: "snapshot overlaps output", artifact: "staging", snapshot: "output/snapshot", clear: true},
+		{name: "snapshot overlaps staging through symlink", artifact: "staging", snapshot: "alias/snapshot"},
+		{name: "staging also overlaps output", artifact: "output/staging", snapshot: "output/snapshot"},
+		{name: "unresolvable snapshot", artifact: "staging", snapshot: "loop"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			outputDir := filepath.Join(root, "output")
+			artifactDir := filepath.Join(root, tc.artifact)
+			snapshotDir := filepath.Join(root, tc.snapshot)
+			require.NoError(t, os.MkdirAll(outputDir, 0o755))
+			require.NoError(t, os.MkdirAll(artifactDir, 0o755))
+			require.NoError(t, os.Symlink(artifactDir, filepath.Join(root, "alias")))
+			require.NoError(t, os.Symlink("loop", filepath.Join(root, "loop")))
+			protected := map[string]string{filepath.Join(outputDir, "raw"): "raw output"}
+			if tc.snapshot != "loop" {
+				require.NoError(t, os.MkdirAll(snapshotDir, 0o700))
+				protected[filepath.Join(snapshotDir, "marker")] = "snapshot contents"
+			}
+			for path, content := range protected {
+				require.NoError(t, os.WriteFile(path, []byte(content), 0o600))
+			}
+			stale := filepath.Join(artifactDir, "previous")
+			require.NoError(t, os.WriteFile(stale, []byte("stale artifact"), 0o600))
+
+			level, err := runPrepareCmd(t, "--output-dir", outputDir, "--artifact-dir", artifactDir,
+				"--scan-snapshot-dir", snapshotDir, "--fullsend-dir", root)
+			require.Error(t, err)
+			assert.Empty(t, level)
+			if tc.clear {
+				assert.EqualError(t, err, "preparing artifacts failed; nothing is prepared")
+				entries, err := os.ReadDir(artifactDir)
+				require.NoError(t, err)
+				assert.Empty(t, entries)
+			} else {
+				assert.EqualError(t, err, "preparing artifacts failed; the staging directory could not be safely cleared and must not be uploaded")
+				protected[stale] = "stale artifact"
+			}
+			for path, content := range protected {
+				got, err := os.ReadFile(path)
+				require.NoError(t, err)
+				assert.Equal(t, content, string(got), path)
+			}
+		})
+	}
+}
+
+func TestPrepareArtifactsCmd_ScanSnapshot(t *testing.T) {
+	for _, tc := range []struct {
+		name, level, want   string
+		cleared, identified bool
+		emptyFlag           bool
+	}{
+		{name: "complete snapshot", level: "all", want: "all", cleared: true, identified: true},
+		{name: "missing snapshot without a current run", level: "all"},
+		{name: "explicitly empty snapshot flag", level: "all", identified: true, emptyFlag: true},
+		// Preparation sees the run identity and snapshot, not why capture was skipped.
+		{name: "identified run without captured snapshot", level: "all", want: "metadata", identified: true},
+		{name: "metadata with complete snapshot", level: "metadata", want: "metadata", cleared: true, identified: true},
+		{name: "metadata needs only run identity", level: "metadata", want: "metadata", identified: true},
+		{name: "metadata without a current run", level: "metadata"},
+		{name: "metadata with explicitly empty flag", level: "metadata", identified: true, emptyFlag: true},
+		{name: "none needs no snapshot", level: "none", want: "none"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fullsendDir, out, dest := prepareFixture(t, "version: \"1\"\nartifacts:\n  content: "+tc.level+"\n")
+			writeTestFiles(t, out, map[string]string{
+				"fs-cod-def456/notes.txt":    "another run",
+				"fs-cod-def456/metrics.json": `{"stale":true}`,
+			})
+			snapshot := newSnapshotTestDir(t)
+			run := filepath.Join(out, prepareTestRunDir)
+			if tc.identified {
+				if err := artifacts.RecordSnapshotRun(snapshot, run); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.cleared {
+				if err := artifacts.CaptureScanSnapshot(snapshot, run); err != nil {
+					t.Fatal(err)
+				}
+			}
+			writeTestFiles(t, dest, map[string]string{"stale.txt": "stale"})
+			if tc.emptyFlag {
+				snapshot = ""
+			}
+			level, log, err := runPrepareCmdStderr(t, "--output-dir", out, "--artifact-dir", dest, "--fullsend-dir", fullsendDir, "--scan-snapshot-dir="+snapshot)
+			if tc.want == "" {
+				if !errors.Is(err, artifacts.ErrMissingRunIdentity) {
+					t.Fatalf("prepare error = %v, want %v", err, artifacts.ErrMissingRunIdentity)
+				}
+			} else if err != nil {
+				t.Fatal(err)
+			}
+			if level != tc.want {
+				t.Errorf("staging level = %q, want %q", level, tc.want)
+			}
+			if tc.want != "" {
+				if got, want := strings.Contains(log, "No post-scan snapshot is available; staging metadata only"), tc.level != tc.want; got != want {
+					t.Errorf("metadata fallback warning present = %t, want %t; log: %s", got, want, log)
+				}
+			}
+			var wantFiles []string
+			switch tc.want {
+			case "all":
+				wantFiles = preparedFiles(t, run)
+				for i := range wantFiles {
+					wantFiles[i] = prepareTestRunDir + "/" + wantFiles[i]
+				}
+			case "metadata":
+				wantFiles = []string{prepareTestRunDir + "/metrics.json", prepareTestRunDir + "/run-telemetry.jsonl"}
+			}
+			if got := preparedFiles(t, dest); !slices.Equal(got, wantFiles) {
+				t.Errorf("staged files = %v, want %v", got, wantFiles)
+			}
+		})
+	}
+}
+
 func TestPrepareArtifactsCmd_UnsetCopiesEverything(t *testing.T) {
 	fullsendDir, outputDir, artifactDir := prepareFixture(t, "")
+	writeTestFiles(t, outputDir, map[string]string{"fs-cod-def456/notes.txt": "another run"})
 	level, err := runPrepareCmd(t, "--output-dir", outputDir, "--artifact-dir", artifactDir, "--fullsend-dir", fullsendDir)
 	require.NoError(t, err)
 	assert.Equal(t, "all", level)
@@ -366,10 +530,12 @@ func TestPrepareArtifactsCmd_UnsetCopiesEverything(t *testing.T) {
 
 func TestPrepareArtifactsCmd_ContentMetadata(t *testing.T) {
 	fullsendDir, outputDir, artifactDir := prepareFixture(t, "version: \"1\"\nartifacts:\n  content: metadata\n")
+	writeTestFiles(t, outputDir, map[string]string{"fs-cod-def456/metrics.json": `{"stale":true}`})
 	level, err := runPrepareCmd(t, "--output-dir", outputDir, "--artifact-dir", artifactDir, "--fullsend-dir", fullsendDir)
 	require.NoError(t, err)
 	assert.Equal(t, "metadata", level)
 	assert.ElementsMatch(t, []string{
+		"fs-cod-def456/metrics.json",
 		prepareTestRunDir + "/metrics.json",
 		prepareTestRunDir + "/run-telemetry.jsonl",
 	}, preparedFiles(t, artifactDir))
@@ -484,8 +650,26 @@ func TestPrepareArtifactsCmd_RejectsOverlappingDirs(t *testing.T) {
 	assert.Equal(t, before, preparedFiles(t, outputDir))
 }
 
+func TestPrepareArtifactsCmd_FailsClosedWithoutClearingSource(t *testing.T) {
+	fullsendDir, outputDir, _ := prepareFixture(t, "artifacts: [\n")
+	before := preparedFiles(t, outputDir)
+	alias := filepath.Join(t.TempDir(), "alias")
+	if err := os.Symlink(outputDir, alias); err != nil {
+		t.Fatal(err)
+	}
+	_, err := runPrepareCmd(t, "--output-dir", outputDir, "--artifact-dir", filepath.Join(alias, "artifact"),
+		"--fullsend-dir", fullsendDir)
+	var stagingErr *artifactStagingError
+	if !errors.As(err, &stagingErr) {
+		t.Fatalf("want staging error when cleanup is refused; got %v", err)
+	}
+	if after := preparedFiles(t, outputDir); !slices.Equal(after, before) {
+		t.Errorf("output changed: before %v, after %v", before, after)
+	}
+}
+
 // action.yml builds the copy CI uploads after eval-measure and uploads only
-// that copy, skipping the upload for none or an unresolved level.
+// that copy, skipping the upload for none or a preparation failure.
 func TestActionYML_UploadsPreparedCopy(t *testing.T) {
 	b, err := os.ReadFile(filepath.Join("..", "..", "action.yml"))
 	require.NoError(t, err)
@@ -502,18 +686,17 @@ func TestActionYML_UploadsPreparedCopy(t *testing.T) {
 	assert.Contains(t, prepare, "if: always() && inputs.agent != '__install_only__'")
 	assert.Contains(t, prepare, "fullsend prepare-artifacts")
 	assert.Contains(t, prepare, `--output-dir "${GITHUB_WORKSPACE}/output"`)
-	assert.Contains(t, prepare, `LEVEL="unresolved"`)
+	assert.Contains(t, prepare, `LEVEL="skipped"`)
+	// Check that skip and failure paths warn without pinning the warning copy.
+	assert.GreaterOrEqual(t, strings.Count(prepare, "::warning::"), 4)
 	assert.Contains(t, prepare, `rm -rf -- "${ARTIFACT_DIR}"`)
-	// A CLI older than the command gets its own warning, still with no
-	// upload; the probe runs only in the failure branch.
-	elseIdx := strings.Index(prepare, `LEVEL="unresolved"`)
+	// The wrapper checks compatibility before attempting to stage anything.
+	stageIdx := strings.Index(prepare, `--output-dir "${GITHUB_WORKSPACE}/output"`)
 	missingIdx := strings.Index(prepare, "if ! command -v fullsend >/dev/null 2>&1; then")
-	probeIdx := strings.Index(prepare, "elif ! fullsend prepare-artifacts --help >/dev/null 2>&1; then")
-	require.Greater(t, missingIdx, elseIdx, "the binary check runs only after prepare failed")
-	require.Greater(t, probeIdx, missingIdx, "a missing binary is told apart before the version probe")
-	assert.Contains(t, prepare, "::warning::The fullsend CLI is not installed")
-	assert.Contains(t, prepare, "::warning::The installed fullsend CLI predates prepare-artifacts, so no run artifact is uploaded. Set the version input")
-	assert.Contains(t, prepare, "::warning::Run artifact level could not be resolved; no run artifact is uploaded")
+	probeIdx := strings.Index(prepare, `elif [[ "${PREPARE_HELP}" != *--scan-snapshot-dir* ]]; then`)
+	if missingIdx < 0 || probeIdx <= missingIdx || stageIdx <= probeIdx {
+		t.Error("preparation must check for a missing binary, then probe snapshot support, then stage artifacts")
+	}
 
 	upload := s[uploadIdx:]
 	if end := strings.Index(upload, "\n    - name:"); end > 0 {

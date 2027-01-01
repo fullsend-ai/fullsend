@@ -5,10 +5,10 @@
 // read the full run. Prepare then copies what the resolved level allows
 // into a separate directory, and only that directory is uploaded:
 //
-//   - all: everything in output/ except, at any depth, the working files
+//   - all: regular files in output/ except, at any depth, the working files
 //     the runner uses while downloading from the sandbox: names matching
 //     .fullsend-download-*, .*.fullsend-staging or .*.redact-*
-//     (runtime.IsDownloadLeftover).
+//     (runtime.IsDownloadLeftover). CI stages the post-scan snapshot.
 //   - metadata: only metrics.json, eval-measurements.jsonl and
 //     run-telemetry.jsonl from the top of each host run directory, with
 //     content-capture attributes and events and the pre-script skip
@@ -18,6 +18,7 @@
 package artifacts
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -35,6 +36,14 @@ import (
 // MetricsFile is the behavioral metrics file the runner writes at the
 // top of each run directory.
 const MetricsFile = "metrics.json"
+
+// MaxOutputFileBytes is the per-file limit for host output scanning and
+// staging regular files. It preserves the 256 MiB Codex
+// rollout allowance. It is not a total run-directory or memory limit.
+const MaxOutputFileBytes = 256 << 20
+
+// ErrOutputFileTooLarge indicates that an output file exceeded the byte limit.
+var ErrOutputFileTooLarge = errors.New("output file exceeds the size limit")
 
 // MetadataFiles is the metadata-level allowlist: the run-level files a
 // metadata artifact may hold. A file added to output/ later stays out
@@ -66,21 +75,29 @@ func ResetArtifactDir(outputDir, artifactDir string) error {
 // which is emptied first. On error, artifactDir is emptied again so a partial
 // copy is never uploaded. A missing outputDir copies nothing.
 func Prepare(outputDir, artifactDir, level string) error {
+	return prepare(outputDir, artifactDir, level, MaxOutputFileBytes)
+}
+
+func prepare(outputDir, artifactDir, level string, maxFileBytes int64) error {
+	return prepareCopy(outputDir, artifactDir, func() error {
+		switch level {
+		case config.ArtifactContentAll:
+			return prepareAll(outputDir, artifactDir, maxFileBytes)
+		case config.ArtifactContentMetadata:
+			return prepareMetadata(outputDir, artifactDir, maxFileBytes)
+		case config.ArtifactContentNone:
+			return nil
+		default:
+			return fmt.Errorf("unknown artifact content level %q", level)
+		}
+	})
+}
+
+func prepareCopy(outputDir, artifactDir string, stage func() error) error {
 	if err := ResetArtifactDir(outputDir, artifactDir); err != nil {
 		return err
 	}
-	var err error
-	switch level {
-	case config.ArtifactContentAll:
-		err = prepareAll(outputDir, artifactDir)
-	case config.ArtifactContentMetadata:
-		err = prepareMetadata(outputDir, artifactDir)
-	case config.ArtifactContentNone:
-		err = nil
-	default:
-		err = fmt.Errorf("unknown artifact content level %q", level)
-	}
-	if err != nil {
+	if err := stage(); err != nil {
 		if clearErr := ResetArtifactDir(outputDir, artifactDir); clearErr != nil {
 			return errors.Join(err, clearErr)
 		}
@@ -147,17 +164,14 @@ func within(parent, child string) bool {
 	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
 }
 
-// prepareAll copies the whole output tree. Symlinks are recreated as
-// symlinks with the same target, so the upload sees what it saw when it
-// uploaded output/ directly. The working files a transcript or debug-log
-// download uses before its file is final (runtime.IsDownloadLeftover) are
-// skipped at any depth: a run that stopped mid-download, or a working
-// directory the runner could not remove, leaves them in place, and this copy
-// is what both forges upload.
-func prepareAll(outputDir, artifactDir string) error {
+// prepareAll copies eligible regular files with a per-file size limit. It
+// skips download working entries at any depth and omits symlinks, which an
+// uploader might follow outside the staging directory.
+func prepareAll(outputDir, artifactDir string, maxFileBytes int64) error {
 	if _, err := os.Lstat(outputDir); errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}
+	warnedSymlink := false
 	return filepath.WalkDir(outputDir, func(path string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
@@ -167,6 +181,9 @@ func prepareAll(outputDir, artifactDir string) error {
 			return err
 		}
 		if rel == "." {
+			if !d.IsDir() {
+				return errors.New("output root is not a directory")
+			}
 			return nil
 		}
 		if agentruntime.IsDownloadLeftover(d.Name()) {
@@ -178,11 +195,12 @@ func prepareAll(outputDir, artifactDir string) error {
 		dst := filepath.Join(artifactDir, rel)
 		switch {
 		case d.Type()&fs.ModeSymlink != 0:
-			target, err := os.Readlink(path)
-			if err != nil {
-				return err
+			// Warn once without exposing agent-chosen names or targets in CI.
+			if !warnedSymlink {
+				fmt.Fprintln(os.Stderr, "fullsend: skipping symlinks when staging artifacts")
+				warnedSymlink = true
 			}
-			return os.Symlink(target, dst)
+			return nil
 		case d.IsDir():
 			info, err := d.Info()
 			if err != nil {
@@ -190,7 +208,10 @@ func prepareAll(outputDir, artifactDir string) error {
 			}
 			return os.MkdirAll(dst, info.Mode().Perm()|0o700)
 		case d.Type().IsRegular():
-			return copyFile(path, dst)
+			if err := copyFile(path, dst, maxFileBytes); err != nil {
+				return fmt.Errorf("staging output file: %w", err)
+			}
+			return nil
 		default:
 			// Sockets, devices and pipes are not artifact content.
 			return nil
@@ -217,7 +238,7 @@ var unfilteredMetadataFiles = map[string]string{
 // content capture and pre-script free text stripped, and the measurements
 // copy has skip explanations replaced; a file that cannot be filtered is
 // left out.
-func prepareMetadata(outputDir, artifactDir string) error {
+func prepareMetadata(outputDir, artifactDir string, maxFileBytes int64) error {
 	entries, err := os.ReadDir(outputDir)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
@@ -232,49 +253,70 @@ func prepareMetadata(outputDir, artifactDir string) error {
 		}
 		srcDir := filepath.Join(outputDir, e.Name())
 		dstDir := filepath.Join(artifactDir, e.Name())
-		for _, name := range MetadataFiles() {
-			src := filepath.Join(srcDir, name)
-			info, err := os.Lstat(src)
-			if errors.Is(err, fs.ErrNotExist) {
-				continue
-			}
-			if err != nil {
-				return err
-			}
-			if !info.Mode().IsRegular() {
-				continue
-			}
-			if err := os.MkdirAll(dstDir, 0o755); err != nil {
-				return err
-			}
-			dst := filepath.Join(dstDir, name)
-			strip, filtered := metadataFilters[name]
-			if !filtered {
-				if err := copyFile(src, dst); err != nil {
-					return err
-				}
-				continue
-			}
-			data, err := os.ReadFile(src)
-			if err != nil {
-				return err
-			}
-			stripped, err := strip(data)
-			if err != nil {
-				// Fail closed for this file only: the rest of the
-				// metadata is still useful without it.
-				fmt.Fprintf(os.Stderr, "fullsend: leaving %s out of the artifact: %v\n", filepath.Join(e.Name(), name), err)
-				continue
-			}
-			if err := os.WriteFile(dst, stripped, 0o644); err != nil {
-				return err
-			}
+		if err := copyRunMetadata(srcDir, dstDir, maxFileBytes); err != nil {
+			return err
 		}
 	}
 	return nil
 }
 
-func copyFile(src, dst string) error {
+func copyRunMetadata(srcDir, dstDir string, maxBytes int64) error {
+	for _, name := range MetadataFiles() {
+		src := filepath.Join(srcDir, name)
+		info, err := os.Lstat(src)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() {
+			continue
+		}
+		if err := os.MkdirAll(dstDir, 0o755); err != nil {
+			return err
+		}
+		dst := filepath.Join(dstDir, name)
+		strip, filtered := metadataFilters[name]
+		if !filtered {
+			if err := copyFile(src, dst, maxBytes); err != nil {
+				return err
+			}
+			continue
+		}
+		var data bytes.Buffer
+		if err := readArtifactFile(src, &data, maxBytes); err != nil {
+			return err
+		}
+		stripped, err := strip(data.Bytes())
+		if err != nil {
+			// Do not print the filter error: it may quote input text.
+			fmt.Fprintf(os.Stderr, "fullsend: leaving %s out of the artifact: metadata could not be filtered\n", name)
+			continue
+		}
+		if err := os.WriteFile(dst, stripped, 0o644); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func readArtifactFile(path string, dst io.Writer, maxBytes int64) error {
+	in, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	info, err := in.Stat()
+	if err != nil {
+		return err
+	}
+	return CopyOutputBounded(dst, in, info.Size(), maxBytes)
+}
+
+// copyFile streams a file up to the supplied limit.
+// Prepare clears staging on any error, including a file growing past the cap.
+func copyFile(src, dst string, maxBytes int64) error {
 	in, err := os.Open(src)
 	if err != nil {
 		return err
@@ -288,9 +330,23 @@ func copyFile(src, dst string) error {
 	if err != nil {
 		return err
 	}
-	if _, err := io.Copy(out, in); err != nil {
-		_ = out.Close()
+	err = CopyOutputBounded(out, in, info.Size(), maxBytes)
+	return errors.Join(err, out.Close())
+}
+
+// CopyOutputBounded rejects an oversized file based on its reported size,
+// then checks the actual byte count in case the file grew. On error the
+// destination may hold partial data; callers must discard it.
+func CopyOutputBounded(dst io.Writer, src io.Reader, size, maxBytes int64) error {
+	if size > maxBytes {
+		return ErrOutputFileTooLarge
+	}
+	n, err := io.Copy(dst, io.LimitReader(src, maxBytes+1))
+	if err != nil {
 		return err
 	}
-	return out.Close()
+	if n > maxBytes {
+		return ErrOutputFileTooLarge
+	}
+	return nil
 }

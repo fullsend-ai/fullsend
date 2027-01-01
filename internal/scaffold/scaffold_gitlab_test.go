@@ -116,7 +116,7 @@ func TestGitLabAgentArtifactIsPreparedCopy(t *testing.T) {
 
 	s := gitlabPerRepoText(t, gitlabRunAgentJobScriptPath)
 	measureIdx := strings.Index(s, `fullsend eval-measure "${MEASURE_ARGS[@]}"`)
-	prepareIdx := strings.Index(s, "fullsend prepare-artifacts")
+	prepareIdx := strings.Index(s, `_FS_ARTIFACT_LEVEL="skipped"`)
 	exitIdx := strings.LastIndex(s, `exit "${RUN_STATUS}"`)
 	require.Greater(t, measureIdx, 0)
 	require.Greater(t, prepareIdx, measureIdx, "prepare runs after eval-measure")
@@ -124,6 +124,14 @@ func TestGitLabAgentArtifactIsPreparedCopy(t *testing.T) {
 	prepare := s[prepareIdx:exitIdx]
 	assert.Contains(t, prepare, `--output-dir "${CI_PROJECT_DIR}/output"`)
 	assert.Contains(t, prepare, `--artifact-dir "${_FS_ARTIFACT_DIR}"`)
+	assert.Contains(t, prepare, `--scan-snapshot-dir "${_FS_SCAN_SNAPSHOT_DIR}"`)
+	tempFallback := strings.Index(s, `export RUNNER_TEMP="${RUNNER_TEMP:-/tmp}"`)
+	snapshotCreate := strings.Index(s, `mktemp -d "${RUNNER_TEMP}/fullsend-snapshot.XXXXXX"`)
+	if tempFallback < 0 || snapshotCreate <= tempFallback || snapshotCreate >= measureIdx {
+		t.Error("the GitLab wrapper must set the RUNNER_TEMP fallback before allocating the scan snapshot")
+	}
+	assert.Contains(t, s[:measureIdx], `FULLSEND_ARTIFACT_SCAN_SNAPSHOT_DIR="${_FS_SCAN_SNAPSHOT_DIR}"`+" \\\n"+`fullsend run`)
+	assert.Contains(t, s, `rm -rf -- "${_FS_SCAN_SNAPSHOT_DIR}"`)
 	assert.Contains(t, prepare, "--fullsend-dir .fullsend")
 	assert.NotContains(t, prepare, "--forge", "the source never falls back to the forge platform")
 	assert.Contains(t, prepare, `${_FS_RUN_EVENT_ARGS[@]+"${_FS_RUN_EVENT_ARGS[@]}"}`)
@@ -131,11 +139,14 @@ func TestGitLabAgentArtifactIsPreparedCopy(t *testing.T) {
 	// The EXIT trap removes the event file after prepare; no manual rm.
 	assert.NotContains(t, prepare, `rm -f "${GITLAB_EVENT_FILE}"`)
 	missingIdx := strings.Index(prepare, "if ! command -v fullsend >/dev/null 2>&1; then")
-	probeIdx := strings.Index(prepare, "elif ! fullsend prepare-artifacts --help >/dev/null 2>&1; then")
+	probeIdx := strings.Index(prepare, `elif [[ "${_FS_PREPARE_HELP}" != *--scan-snapshot-dir* ]]; then`)
 	require.Greater(t, missingIdx, 0)
 	require.Greater(t, probeIdx, missingIdx, "a missing binary is told apart before the version probe")
+	require.Greater(t, strings.Index(prepare, `--output-dir "${CI_PROJECT_DIR}/output"`), probeIdx)
 	assert.Contains(t, prepare, "WARNING: the fullsend CLI is not installed")
 	assert.Contains(t, prepare, "WARNING: the installed fullsend CLI predates prepare-artifacts, so no run artifact is uploaded")
+	assert.Contains(t, prepare, "WARNING: the installed fullsend CLI lacks --scan-snapshot-dir")
+	assert.Contains(t, prepare, "WARNING: run artifact preparation failed")
 	assert.Contains(t, s, `_FS_ARTIFACT_DIR="${CI_PROJECT_DIR}/fullsend-artifact"`)
 
 	// The stale artifact directory is cleared at the very top, before the
@@ -153,7 +164,7 @@ func TestGitLabAgentArtifactIsPreparedCopy(t *testing.T) {
 	// directory that matches artifacts: paths.
 	assert.NotContains(t, s, `mkdir -p -- "${CI_PROJECT_DIR}/fullsend-artifact"`)
 	assert.NotContains(t, s, `mkdir -p -- "${_FS_ARTIFACT_DIR}"`)
-	assert.Contains(t, s, `if [ "${_FS_ARTIFACT_LEVEL}" = "none" ]; then`+"\n    rm -rf -- \"${_FS_ARTIFACT_DIR}\"")
+	assert.Contains(t, s, `if [[ "${_FS_ARTIFACT_LEVEL}" != "all" && "${_FS_ARTIFACT_LEVEL}" != "metadata" ]]; then`+"\n  rm -rf -- \"${_FS_ARTIFACT_DIR}\"")
 
 	// The job template clears it too, before the installer can fail.
 	tmpl = gitlabPerRepoText(t, ".gitlab/ci/fullsend-agent.yml")

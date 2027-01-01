@@ -74,7 +74,6 @@ func resetRuntimeSecrets() {
 type SecretRedactor struct {
 	prefixPatterns     []secretPattern
 	structuralPatterns []secretPattern
-	runtimeSecrets     func() []string // nil uses the live shared registry
 }
 
 type secretPattern struct {
@@ -121,11 +120,7 @@ func (s *SecretRedactor) scan(text string, wholeValueOnly bool) ScanResult {
 
 	// Exact runtime values first: they are the highest-confidence match
 	// and must not be partially consumed by a looser pattern.
-	runtimeSecrets := s.runtimeSecrets
-	if runtimeSecrets == nil {
-		runtimeSecrets = runtimeSecretSnapshot
-	}
-	for _, secret := range runtimeSecrets() {
+	for _, secret := range runtimeSecretSnapshot() {
 		if !strings.Contains(current, secret) {
 			continue
 		}
@@ -262,11 +257,7 @@ func (s *SecretRedactor) scan(text string, wholeValueOnly bool) ScanResult {
 // so each match falls wholly in one part.
 func (s *SecretRedactor) MatchSpans(text string) [][2]int {
 	var spans [][2]int
-	runtimeSecrets := s.runtimeSecrets
-	if runtimeSecrets == nil {
-		runtimeSecrets = runtimeSecretSnapshot
-	}
-	for _, secret := range runtimeSecrets() {
+	for _, secret := range runtimeSecretSnapshot() {
 		for off := 0; ; {
 			i := strings.Index(text[off:], secret)
 			if i < 0 {

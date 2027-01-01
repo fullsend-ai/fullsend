@@ -29,6 +29,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/fullsend-ai/fullsend/internal/artifacts"
 	"github.com/fullsend-ai/fullsend/internal/binary"
 	"github.com/fullsend-ai/fullsend/internal/botidentity"
 	"github.com/fullsend-ai/fullsend/internal/config"
@@ -546,11 +547,26 @@ func newRunCmd() *cobra.Command {
 }
 
 func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRepo, fullsendBinary string, envFiles []string, noPostScript bool, debug string, forgeFlag string, eventFile string, rFlags resolveFlags, sOpts statusOpts, printer *ui.Printer, keepSandbox bool, oFlags runOverrideFlags) (runErr error) {
+	// Only the wrapper can choose the handoff. Do not let env files or child
+	// scripts inherit or redirect it.
+	snapshotDir := os.Getenv(artifacts.ScanSnapshotEnv)
+	_ = os.Unsetenv(artifacts.ScanSnapshotEnv)
 	printer.Banner(Version())
 	printer.Blank()
 	printer.Header("Running agent: " + agentName)
 	printer.Blank()
 
+	if snapshotDir != "" {
+		var err error
+		outputBase, err = resolveOutputBase(outputBase)
+		if err != nil {
+			return err
+		}
+		if err := artifacts.ResetScanSnapshot(outputBase, snapshotDir); err != nil {
+			printer.StepWarn("Could not initialize the artifact snapshot; a full artifact will not be uploaded")
+			snapshotDir = ""
+		}
+	}
 	if rFlags.maxDepth < 0 {
 		return fmt.Errorf("--max-depth must be >= 0, got %d", rFlags.maxDepth)
 	}
@@ -560,7 +576,9 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 
 	// 0. Load env files before anything else so vars are available for harness expansion.
 	for _, ef := range envFiles {
-		if err := envfile.Load(ef); err != nil {
+		err := envfile.Load(ef)
+		_ = os.Unsetenv(artifacts.ScanSnapshotEnv)
+		if err != nil {
 			return fmt.Errorf("loading env file %s: %w", ef, err)
 		}
 	}
@@ -1013,6 +1031,11 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 	if err := os.MkdirAll(runDir, 0o755); err != nil {
 		return fmt.Errorf("creating run directory: %w", err)
 	}
+	if snapshotDir != "" {
+		if err := artifacts.RecordSnapshotRun(snapshotDir, runDir); err != nil {
+			printer.StepWarn("Could not record the current run for artifact metadata fallback")
+		}
+	}
 	runSkillDirs, err := stageRunSkills(h, runDir, absFullsendDir, agentName, printer)
 	if err != nil {
 		return err
@@ -1286,7 +1309,7 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 	// the root span starts carry no agent text and print as before.
 	var runErrRecorded bool
 	defer func() {
-		runErr = quietRunError(runErr, runErrRecorded, progressVerbosity)
+		runErr = finalRunError(runErr, runErrRecorded, progressVerbosity)
 	}()
 	// resolvedModel is the alias-table target when models.aliases remaps
 	// h.Model, h.Model otherwise. It is what the echo and the Claude Code
@@ -1803,7 +1826,11 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 					status = "cancelled"
 				} else if runErr != nil {
 					status = "failure"
-					detail = runErr.Error()
+					// Actions log masking does not apply to this comment, so an
+					// error that can quote text the agent chose supplies fixed
+					// wording at quiet (failureStatusDetail). Telemetry and the
+					// root span keep the full error.
+					detail = failureStatusDetail(runErr, progressVerbosity)
 				} else if runSkipped {
 					status = "skipped"
 					detail = runSkipReason
@@ -2733,11 +2760,18 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 				printer.StepWarn(fmt.Sprintf("Skipping post-script %s: --no-post-script", h.PostScript))
 				return
 			}
-			gate := postScriptGate(h, validationPassed, transcriptErrorOverride, runErr, filepath.Join(runDir, fmt.Sprintf("iteration-%d", runCount), "output"))
+			postRepoDir, postValidatedIterDir := postScriptRepoEnv(h, runDir, hostRepositoryDownloadDir, repoExtractedOK, validatedIterNum)
+			gate := postScriptGate(h, validationPassed, transcriptErrorOverride, runErr, postScriptOutputDir(runDir, runCount, postValidatedIterDir))
 			if gate.message != "" {
 				printer.StepWarn(gate.message)
 			}
 			if !gate.run {
+				// A removed result blocks posting even after a clean scan. Let
+				// the earlier status defers report failure, without replacing an
+				// existing terminal, scan or audit error.
+				if runErr == nil {
+					runErr = gate.failure
+				}
 				return
 			}
 			postStart := time.Now()
@@ -2808,14 +2842,6 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 			// iteration's repo state — it fails closed with "Extracted repo
 			// not found" instead of pushing. See #5393 follow-up.
 			//
-			// FULLSEND_VALIDATED_ITERATION_DIR (set below) is set for
-			// forward compatibility, but the scaffold-embedded post-scripts
-			// don't consume it yet — that port is tracked separately in
-			// fullsend-ai/agents#411, since agent scripts now live in that
-			// repo, not internal/scaffold/fullsend-repo/. Until that lands,
-			// post-review.sh/post-triage.sh/post-retro.sh/post-prioritize.sh
-			// still scan for the last iteration-*/output blindly.
-			postRepoDir, postValidatedIterDir := postScriptRepoEnv(h, runDir, hostRepositoryDownloadDir, repoExtractedOK, validatedIterNum)
 			postCmd.Env = append(postCmd.Env, fmt.Sprintf("REPO_DIR=%s", postRepoDir))
 			// FULLSEND_VALIDATED_ITERATION_DIR tells the post-script which
 			// iteration's output was validated. The path is always absolute
@@ -2848,10 +2874,14 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 					runErr = fmt.Errorf("post-script %s failed: %w", h.PostScript, err)
 				}
 			} else {
+				if gate.scanOnly {
+					rootSpan.SetAttributes(attribute.Bool("fullsend.post_script.completed_after_scan_failure", true))
+				}
 				printer.StepDone(fmt.Sprintf("Post-script completed (%.1fs)", time.Since(postStart).Seconds()))
 			}
 		}()
 	}
+	logsCollected := false
 	defer func() {
 		// The gateway refreshers re-seed this sandbox; stop them before it
 		// goes, and before the post-script and its remint run. The Jira
@@ -2863,7 +2893,9 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 			stop()
 		}
 		// Collect OpenShell logs before sandbox deletion for post-mortem debugging.
-		collectOpenshellLogs(sandboxName, runDir, printer)
+		if !logsCollected {
+			collectOpenshellLogs(sandboxName, runDir, printer)
+		}
 
 		if keepSandbox {
 			printer.StepWarn(fmt.Sprintf("Sandbox kept (--keep-sandbox): %s", sandboxName))
@@ -3782,34 +3814,25 @@ bootstrapSandbox:
 
 	// 9f. Post-agent output scan — redact secrets from extracted output.
 	if h.SecurityEnabled() {
+		// Download and verify the sandbox chain before adding host findings to it.
+		auditErr := collectPostScanSecurityArtifacts(runDir, sandboxName, printer, progressVerbosity, nil, sandbox.Download)
+		// Include sandbox logs in the scan, rather than adding them afterward.
+		collectOpenshellLogs(sandboxName, runDir, printer)
+		logsCollected = true
 		printer.StepStart("Running post-agent output scan")
-		if err := scanOutputFiles(runDir, securityTraceID, progressVerbosity, printer); err != nil {
-			printer.StepWarn(failureLine("Output scan error", err, progressVerbosity))
+		scanErr := scanOutputFiles(runDir, securityTraceID, progressVerbosity, printer)
+		if scanErr != nil {
+			printer.StepFail("Output scan failed")
 		}
-
-		// Extract sandbox-side security findings for audit trail.
-		findingsDir := filepath.Join(runDir, "security")
-		if err := os.MkdirAll(findingsDir, 0o755); err == nil {
-			remoteFindingsDir := sandbox.SandboxWorkspace + "/.security/"
-			if dlErr := sandbox.Download(sandboxName, remoteFindingsDir, findingsDir); dlErr != nil {
-				printer.StepInfo("No sandbox security findings to extract")
-			} else {
-				printer.StepDone("Security findings extracted")
-			}
-		}
-
-		findingsJSONL := filepath.Join(runDir, "security", "findings.jsonl")
-		if _, statErr := os.Stat(findingsJSONL); statErr == nil {
-			cv, verifyErr := security.VerifyChain(findingsJSONL)
-			if verifyErr != nil {
-				printer.StepWarn(failureLine("Audit log verification error", verifyErr, progressVerbosity))
-			} else if !cv.Valid {
-				line, chainErr := auditChainFailure(cv.BrokenMsg, progressVerbosity)
-				printer.StepFail(line)
-				return chainErr
-			} else if cv.Entries > 0 {
-				printer.StepDone(fmt.Sprintf("Audit log integrity verified (%d entries)", cv.Entries))
-			}
+		outcome := postScanArtifactsOutcome(scanErr, auditErr)
+		captureArtifactScanSnapshot(snapshotDir, runDir, outcome, printer)
+		if err := outcome; err != nil {
+			// Join the terminal outcome rather than return the scan failure
+			// alone. A run whose agent also failed keeps its agentFailedError,
+			// so the post-script gate still runs the post-script with
+			// FULLSEND_AGENT_EXIT_CODE set and the run error names both causes
+			// (#5705).
+			return postScanRunError(runTerminalError(h.ValidationLoop != nil, validationPassed, lastIterTimedOut, lastExitCode, agentExitReason, runCount, lastIterElapsed, timeout), err)
 		}
 	}
 
@@ -4514,7 +4537,7 @@ func jiraCredentialConfigured(runnerEnv map[string]string) bool {
 // (OTEL_EXPORTER_OTLP_HEADERS and the per-signal OTEL_EXPORTER_OTLP_*_HEADERS),
 // which carry trace collector credentials only fullsend's own exporter needs.
 func isInheritedScriptDenyKey(key string) bool {
-	if inheritedScriptDenyKeys[key] {
+	if inheritedScriptDenyKeys[key] || key == artifacts.ScanSnapshotEnv {
 		return true
 	}
 	return strings.HasPrefix(key, "OTEL_EXPORTER_OTLP_") && strings.HasSuffix(key, "_HEADERS")
@@ -4540,7 +4563,7 @@ func inheritedScriptEnv() []string {
 // env.sandbox, host_files, validation_loop.schema) and stripped from
 // pre/post/validation child environments.
 func harnessExpansionDenied(key string) bool {
-	return oidcDenyKeys[key] || providerOnlyKeys[key] || isBotRoleHelperSecretKey(key)
+	return oidcDenyKeys[key] || providerOnlyKeys[key] || isBotRoleHelperSecretKey(key) || key == artifacts.ScanSnapshotEnv
 }
 
 // isBotRoleHelperSecretKey reports whether key is the bot-role helper's
@@ -4667,15 +4690,16 @@ func harnessEnvLookupForSource(key, source string, jiraFiling, oauthConfigured b
 // Entries are matched case-insensitively; every name in the map is uppercase.
 // NOTE: keep in sync with bootstrapEnv exports below for FULLSEND_* keys.
 var reservedSandboxKeys = map[string]bool{
-	"PATH":                 true,
-	"HOME":                 true,
-	"SHELL":                true,
-	"LD_PRELOAD":           true,
-	"LD_LIBRARY_PATH":      true,
-	"BASH_ENV":             true,
-	"ENV":                  true,
-	"FULLSEND_FETCH_URL":   true,
-	"FULLSEND_FETCH_TOKEN": true,
+	artifacts.ScanSnapshotEnv: true,
+	"PATH":                    true,
+	"HOME":                    true,
+	"SHELL":                   true,
+	"LD_PRELOAD":              true,
+	"LD_LIBRARY_PATH":         true,
+	"BASH_ENV":                true,
+	"ENV":                     true,
+	"FULLSEND_FETCH_URL":      true,
+	"FULLSEND_FETCH_TOKEN":    true,
 	// The bot-role helper's address and credential are runner-owned and
 	// host-side only (#9602): the sandbox never receives a genuine value,
 	// so an env.sandbox entry can only impersonate the helper.
@@ -5026,86 +5050,6 @@ func runTerminalError(hasLoop, validationPassed, timedOut bool, exitCode int, ex
 		return &agentFailedError{exitCode: exitCode}
 	}
 	return nil
-}
-
-// agentFailedError ends a run without a validation_loop whose agent failed
-// (#8305). The post-script gate tells it apart from other run errors.
-type agentFailedError struct {
-	exitCode int
-}
-
-func (e *agentFailedError) Error() string {
-	return fmt.Sprintf("agent failed with exit code %d", e.exitCode)
-}
-
-// postScriptDecision says whether the post-script runs, with the warning to
-// print. agentExitCode is set when it runs after a failed agent.
-type postScriptDecision struct {
-	run           bool
-	message       string
-	agentExitCode int
-}
-
-// postScriptGate decides whether the post-script runs once the agent is done.
-// With a validation_loop it needs a validated result (ADR 0022). Without one
-// it runs after a successful agent, and after a failed agent only when the
-// agent left a result file that parses (#8305), so the result is still
-// reported while the run fails. --no-post-script is checked by the caller.
-func postScriptGate(h *harness.Harness, validationPassed, transcriptErrorOverride bool, runErr error, outputDir string) postScriptDecision {
-	if h.ValidationLoop != nil && !validationPassed {
-		return postScriptDecision{message: "Skipping post-script: validation did not pass"}
-	}
-	var agentErr *agentFailedError
-	if errors.As(runErr, &agentErr) {
-		resultFile, ok := agentResultFile(h, outputDir)
-		if !ok {
-			return postScriptDecision{message: fmt.Sprintf("Skipping post-script: agent failed with exit code %d and left no result file that parses", agentErr.exitCode)}
-		}
-		return postScriptDecision{
-			run:           true,
-			message:       fmt.Sprintf("Agent failed with exit code %d but left %s: running the post-script; the run still fails", agentErr.exitCode, filepath.Base(resultFile)),
-			agentExitCode: agentErr.exitCode,
-		}
-	}
-	if runErr != nil {
-		return postScriptDecision{message: "Skipping post-script: agent run failed"}
-	}
-	if transcriptErrorOverride {
-		return postScriptDecision{message: "Skipping post-script: agent reported error via transcript"}
-	}
-	return postScriptDecision{run: true}
-}
-
-// agentResultMaxBytes caps how much of the sandbox-written result file the
-// runner reads; a larger file counts as no result.
-const agentResultMaxBytes = 4 << 20
-
-// agentResultFile returns the agent's result file in outputDir when it exists
-// and holds a JSON object. The name is the harness's FULLSEND_OUTPUT_FILE,
-// defaulting to agent-result.json as fullsend-check-output does.
-func agentResultFile(h *harness.Harness, outputDir string) (string, bool) {
-	name := h.RunnerEnv["FULLSEND_OUTPUT_FILE"]
-	if name == "" {
-		name = "agent-result.json"
-	}
-	if name != filepath.Base(name) || name == "." || name == ".." {
-		return "", false
-	}
-	path := filepath.Join(outputDir, name)
-	f, err := os.Open(path)
-	if err != nil {
-		return "", false
-	}
-	defer f.Close()
-	data, err := io.ReadAll(io.LimitReader(f, agentResultMaxBytes+1))
-	if err != nil || len(data) > agentResultMaxBytes {
-		return "", false
-	}
-	var obj map[string]any
-	if json.Unmarshal(data, &obj) != nil || obj == nil {
-		return "", false
-	}
-	return path, true
 }
 
 func bootstrapEnv(sandboxName, remoteRepositoryDir string, h *harness.Harness, runtimeEnvExports []string, fetchEnv ...fetchServiceEnv) error {
@@ -5786,6 +5730,13 @@ func postScriptRepoEnv(h *harness.Harness, runDir, hostRepositoryDownloadDir str
 	return repoDir, validatedIterDir
 }
 
+func postScriptOutputDir(runDir string, runCount int, validatedOutputDir string) string {
+	if validatedOutputDir != "" {
+		return validatedOutputDir
+	}
+	return filepath.Join(runDir, fmt.Sprintf("iteration-%d", runCount), "output")
+}
+
 // sweepResult holds the outcome of a post-loop validation sweep.
 type sweepResult struct {
 	passed          bool // true if any iteration's validation passed
@@ -5888,12 +5839,38 @@ func auditChainFailure(brokenMsg, progressVerbosity string) (string, error) {
 // the quiet progress level.
 const quietRunErrorMessage = "agent run failed (error details are not printed at progress level quiet; see telemetry or the run artifact)"
 
-// quietRunErr is the run's final error at quiet: it prints as
-// quietRunErrorMessage and keeps the original for errors.Is, errors.As and
-// the exit code.
-type quietRunErr struct{ err error }
+// quietStatusDetailer lets an error state the fixed text the completion comment
+// may carry for it at the quiet progress level, such as a count of affected
+// files in place of their agent-chosen names.
+type quietStatusDetailer interface {
+	QuietStatusDetail() string
+}
 
-func (e *quietRunErr) Error() string { return quietRunErrorMessage }
+// failureStatusDetail returns the failure detail the completion comment posts
+// for err. Actions log masking does not apply to that comment, so at quiet an
+// error whose text can carry something the agent chose supplies a fixed wording
+// through quietStatusDetailer. Every other error posts its message as before:
+// ADR 0163 covers the job log only, and applying the level to the whole comment
+// is tracked in #9627. The run error keeps the full text for telemetry and the
+// root span at every level.
+func failureStatusDetail(err error, progressVerbosity string) string {
+	if config.ProgressIsQuiet(progressVerbosity) {
+		var detailer quietStatusDetailer
+		if errors.As(err, &detailer) {
+			return detailer.QuietStatusDetail()
+		}
+	}
+	return err.Error()
+}
+
+// quietRunErr displays a safe final message while retaining the original for
+// errors.Is, errors.As and the exit code.
+type quietRunErr struct {
+	err     error
+	message string
+}
+
+func (e *quietRunErr) Error() string { return e.message }
 func (e *quietRunErr) Unwrap() error { return e.err }
 
 // ExitCode keeps the exit code the original error asks main for, and 1
@@ -5906,15 +5883,26 @@ func (e *quietRunErr) ExitCode() int {
 	return 1
 }
 
-// quietRunError returns the error runAgent hands back to main. At quiet
-// (ADR 0163) an error the root span has recorded is replaced by a fixed
-// message; any other level, or an error telemetry has not recorded, is
-// returned unchanged.
+// finalRunError preserves terminal diagnostics at non-quiet levels while
+// summarizing post-scan causes that can contain agent-chosen text.
+func finalRunError(err error, recorded bool, progressVerbosity string) error {
+	if config.ProgressIsQuiet(progressVerbosity) {
+		return quietRunError(err, recorded, progressVerbosity)
+	}
+	var postScan *postScanError
+	if errors.As(err, &postScan) {
+		return &quietRunErr{err: err, message: postScan.consoleDetail()}
+	}
+	return err
+}
+
+// quietRunError replaces a recorded error with a fixed message at quiet
+// (ADR 0163). Other levels and unrecorded errors are unchanged.
 func quietRunError(err error, recorded bool, progressVerbosity string) error {
 	if err == nil || !recorded || !config.ProgressIsQuiet(progressVerbosity) {
 		return err
 	}
-	return &quietRunErr{err: err}
+	return &quietRunErr{err: err, message: quietRunErrorMessage}
 }
 
 // emitTranscriptErrorsAt writes the transcript error annotations at the
@@ -8020,110 +8008,7 @@ func printExtractedOutputFiles(printer *ui.Printer, extracted []string, elapsed 
 	printer.StepDone(fmt.Sprintf("Extracted %d output file(s) (%.1fs)", len(extracted), elapsed.Seconds()))
 }
 
-// scanOutputFiles runs the output security pipeline (unicode normalization and
-// secret redaction) on extracted output files, recursively walking all
-// subdirectories (iteration-N/output/, etc.). At the quiet progress level
-// (ADR 0163) it prints counts only: file paths and finding details, which
-// can carry agent-chosen names and matched text, stay in findings.jsonl.
-func scanOutputFiles(outputDir, traceID, progressVerbosity string, printer *ui.Printer) error {
-	quiet := config.ProgressIsQuiet(progressVerbosity)
-	if _, err := os.Stat(outputDir); os.IsNotExist(err) {
-		printer.StepInfo("No output files to scan")
-		return nil
-	}
-
-	pipeline := security.OutputPipeline()
-	findingCount := 0
-	// At quiet, unreadable and unwritable files are counted, not named.
-	unreadable, unwritable := 0, 0
-	findingsPath := filepath.Join(outputDir, "security", "findings.jsonl")
-
-	err := filepath.WalkDir(outputDir, func(path string, d os.DirEntry, err error) error {
-		if err != nil {
-			return nil // skip unreadable entries
-		}
-		if d.IsDir() {
-			// Skip the security findings directory itself.
-			if d.Name() == "security" {
-				return filepath.SkipDir
-			}
-			// The staged skill trees are runner input, not agent output.
-			if path == filepath.Join(outputDir, "skills") {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		// The persona manifest is runner-written input as well (#6158).
-		if path == filepath.Join(outputDir, personasFileName) {
-			return nil
-		}
-		// Skip the telemetry JSONL: it is still open for append, and any
-		// Level 3 conversation content in it was already redacted at
-		// assembly (contentCollector) before reaching a span, as were the
-		// tool names and call ids on execute_tool spans (toolSpanTracker), so
-		// it needs no post-hoc sweep.
-		if path == filepath.Join(outputDir, telemetry.TelemetryFile) {
-			return nil
-		}
-		content, readErr := os.ReadFile(path)
-		if readErr != nil {
-			if quiet {
-				unreadable++
-				return nil
-			}
-			relPath, _ := filepath.Rel(outputDir, path)
-			printer.StepWarn(fmt.Sprintf("Could not read %s: %v", relPath, readErr))
-			return nil
-		}
-
-		text := string(content)
-		result := pipeline.Scan(text)
-		if len(result.Findings) > 0 {
-			findingCount += len(result.Findings)
-			relPath, _ := filepath.Rel(outputDir, path)
-			for _, f := range result.Findings {
-				if !quiet {
-					printer.StepWarn(fmt.Sprintf("Sanitized [%s] in %s: %s", f.Name, relPath, f.Detail))
-				}
-				security.AppendFinding(findingsPath,
-					security.TracedFinding{
-						TraceID:   traceID,
-						Timestamp: time.Now().UTC().Format(time.RFC3339),
-						Phase:     "host_output",
-						Finding:   f,
-					})
-			}
-			// Sanitized may be empty when all content was invisible characters.
-			out := result.Sanitized
-			if writeErr := os.WriteFile(path, []byte(out), 0o644); writeErr != nil {
-				if quiet {
-					unwritable++
-				} else {
-					printer.StepWarn(fmt.Sprintf("Could not write sanitized %s: %v", relPath, writeErr))
-				}
-			}
-		}
-		return nil
-	})
-	if err != nil {
-		return err
-	}
-
-	if unreadable > 0 {
-		printer.StepWarn(fmt.Sprintf("Could not read %d output file(s)", unreadable))
-	}
-	if unwritable > 0 {
-		printer.StepWarn(fmt.Sprintf("Could not write %d sanitized output file(s)", unwritable))
-	}
-	if findingCount > 0 {
-		printer.StepWarn(fmt.Sprintf("Sanitized %d finding(s) in output files", findingCount))
-	} else {
-		printer.StepDone("Output files clean — no issues found")
-	}
-	return nil
-}
-
-// injectTraceID appends the FULLSEND_TRACE_ID to the sandbox .env file.
+// injectTraceID appends FULLSEND_TRACE_ID to the sandbox .env file.
 func injectTraceID(sandboxName, traceID string) error {
 	if !security.IsShellSafeTraceID(traceID) {
 		return fmt.Errorf("invalid trace ID format: %q", traceID)

@@ -1767,6 +1767,44 @@ func TestActionArtifactNameInput(t *testing.T) {
 		name, "upload must prefer the exact artifact-name and keep the legacy fallback")
 }
 
+func TestActionArtifactScanSnapshot(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("..", "..", "action.yml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var action struct {
+		Runs struct {
+			Steps []struct {
+				ID   string            `yaml:"id"`
+				Name string            `yaml:"name"`
+				Env  map[string]string `yaml:"env"`
+				Run  string            `yaml:"run"`
+			} `yaml:"steps"`
+		} `yaml:"runs"`
+	}
+	if err := yaml.Unmarshal(data, &action); err != nil {
+		t.Fatal(err)
+	}
+	const dir = "${{ steps.artifact-snapshot.outputs.dir }}"
+	var allocated, runUses, prepareUses bool
+	for _, step := range action.Runs.Steps {
+		switch step.ID {
+		case "artifact-snapshot":
+			allocated = strings.Contains(step.Run, `mktemp -d "${RUNNER_TEMP:-/tmp}/fullsend-snapshot.`) &&
+				strings.Contains(step.Run, `echo "dir=${dir}" >> "${GITHUB_OUTPUT}"`)
+		case "run":
+			runUses = allocated && step.Env["FULLSEND_ARTIFACT_SCAN_SNAPSHOT_DIR"] == dir
+		case "prepare-artifacts":
+			prepareUses = step.Env["SCAN_SNAPSHOT_DIR"] == dir &&
+				strings.Contains(step.Run, `--scan-snapshot-dir "${SCAN_SNAPSHOT_DIR}"`) &&
+				strings.Contains(step.Run, `rm -rf -- "${SCAN_SNAPSHOT_DIR}"`)
+		}
+	}
+	if !runUses || !prepareUses {
+		t.Errorf("action snapshot wiring: run uses = %t, prepare uses = %t; want both true", runUses, prepareUses)
+	}
+}
+
 func TestReusableDispatchArtifactNamesUseCompactAgentList(t *testing.T) {
 	content, err := os.ReadFile(filepath.Join("..", "..", ".github", "workflows", "reusable-dispatch.yml"))
 	require.NoError(t, err)
