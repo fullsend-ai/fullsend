@@ -23,24 +23,41 @@ var (
 )
 
 const (
-	// preflightGitHubTimeout is the maximum time to wait for the GitHub API
-	// connectivity check inside the sandbox. Short because this is a fast
-	// pre-flight — if the proxy is blocking, the connection attempt fails
-	// quickly (HTTP 403 on CONNECT).
+	// preflightGitHubTimeout is the maximum time to wait for a single GitHub
+	// API connectivity check inside the sandbox. Short because this is a
+	// fast pre-flight — if the proxy is blocking, the connection attempt
+	// fails quickly (HTTP 403 on CONNECT).
 	preflightGitHubTimeout = 30 * time.Second
-)
 
-// preflightGitHubRetryDelays is the wait after each retryable failure of
-// the sandbox GitHub API connectivity check, before the next attempt.
-// Four attempts total: the initial try plus one retry after each delay.
-// The waits add up to 17 s, which covers OpenShell publishing the policy DNS
-// mapping for the GitHub host up to about 15 s after the sandbox starts on
-// a loaded runner.
-var preflightGitHubRetryDelays = []time.Duration{
-	2 * time.Second,
-	5 * time.Second,
-	10 * time.Second,
-}
+	// preflightGitHubWaitTimeout bounds how long retryable failures of the
+	// connectivity check are retried before the pre-flight gives up. Under
+	// load the sandbox network can take 7 to 15 seconds to accept
+	// connections after the sandbox starts, and OpenShell can take about 15
+	// seconds to publish the policy DNS mapping for the GitHub host, so
+	// failures right after start are expected and must be waited out. The
+	// last wait is shortened to end at this deadline, and one final attempt
+	// runs when the wait window ends (slightly after it if the sleep
+	// overshoots); no attempt starts after that. Any attempt may take up to
+	// preflightGitHubTimeout. See #9612.
+	preflightGitHubWaitTimeout = 60 * time.Second
+
+	// preflightGitHubDNSWaitTimeout is the shorter wait limit that applies
+	// when the latest failure is gh's DNS lookup failure. It still covers the
+	// roughly 15 second window for OpenShell to publish the policy DNS
+	// mapping, but a DNS fault that lasts as long as the sandbox does is
+	// answered with a fresh sandbox (shouldReplaceSandboxAfterPreflight), so
+	// it must not spend the full preflightGitHubWaitTimeout on each sandbox.
+	// See #10206, #10474.
+	preflightGitHubDNSWaitTimeout = 20 * time.Second
+
+	// preflightGitHubInitialDelay is the wait after the first retryable
+	// failure. Each later wait doubles, up to preflightGitHubMaxDelay.
+	preflightGitHubInitialDelay = 2 * time.Second
+
+	// preflightGitHubMaxDelay caps the wait between attempts so the check
+	// notices a newly ready sandbox network promptly.
+	preflightGitHubMaxDelay = 5 * time.Second
+)
 
 // errPreflightGitHubDNS marks the connectivity check's DNS diagnosis. The
 // run replaces its sandbox on it (shouldReplaceSandboxAfterPreflight).
@@ -49,6 +66,12 @@ var errPreflightGitHubDNS = errors.New("GitHub API unreachable from sandbox (DNS
 // preflightGitHubSleep is the wait between retryable connectivity-check
 // failures. Tests replace it to skip real delays and to record the waits.
 var preflightGitHubSleep = time.Sleep
+
+// preflightGitHubNowFn is the clock used to enforce
+// preflightGitHubWaitTimeout. Override in tests to return a fake clock that
+// advances when preflightGitHubSleep is called or when the test advances it
+// explicitly, for example to simulate slow attempts.
+var preflightGitHubNowFn = time.Now
 
 // preflightGitHubExec runs commands inside the sandbox for the connectivity
 // check. Tests replace it with a fake runner.
@@ -74,10 +97,13 @@ type preflightGitHubResult struct {
 //
 // Transient proxy 403s, connection-refused, connect permission-denied,
 // timeout, connection-level EOF, connection-reset, and gh's DNS lookup
-// failures ("error connecting to <host>") are retried
-// with backoff (see preflightGitHubRetryDelays). Auth and config failures
-// (HTTP 401/404) fail immediately. printer, when non-nil, logs each retry so self-resolving
-// transients remain visible in the run log.
+// failures ("error connecting to <host>") are retried with capped backoff
+// until preflightGitHubWaitTimeout has passed (preflightGitHubDNSWaitTimeout
+// for the DNS lookup failure), so a sandbox network that is still coming up
+// is waited for rather than treated as unreachable. Auth and
+// config failures (HTTP 401/404) fail immediately. printer, when non-nil,
+// logs each retry so self-resolving transients remain visible in the run
+// log.
 //
 // Returns a non-nil error when the API is unreachable (proxy 403, connection
 // refused, DNS failure, etc.). Returns a nil error with Skipped=true when the
@@ -120,9 +146,13 @@ func checkSandboxGitHubConnectivity(sandboxName string, hooksEnabled bool, print
 	// GH_TOKEN is set and gh is available — test actual connectivity.
 	// Use /rate_limit as the lightest authenticated endpoint.
 	checkCmd := envLoad + " && " + trustedPath + " gh api /rate_limit --silent 2>&1"
-	maxAttempts := len(preflightGitHubRetryDelays) + 1
+	start := preflightGitHubNowFn()
+	delay := preflightGitHubInitialDelay
 	var lastErr error
-	for attempt := 1; attempt <= maxAttempts; attempt++ {
+	attempt := 0
+	waitTimeout := preflightGitHubWaitTimeout
+	for {
+		attempt++
 		stdout, stderr, exitCode, err := preflightGitHubExec(sandboxName, checkCmd, preflightGitHubTimeout)
 		if err == nil && exitCode == 0 {
 			return &preflightGitHubResult{}, nil
@@ -132,18 +162,26 @@ func checkSandboxGitHubConnectivity(sandboxName string, hooksEnabled bool, print
 		if !isRetryablePreflightGitHubFailure(exitCode, err, output) {
 			return nil, lastErr
 		}
-		if attempt == maxAttempts {
+		// The wait limit follows the latest failure, measured from the first
+		// attempt, so time already spent on other failures counts toward it.
+		waitTimeout = preflightGitHubWaitLimit(exitCode, err, output)
+		remaining := start.Add(waitTimeout).Sub(preflightGitHubNowFn())
+		if remaining <= 0 {
 			break
 		}
-		delay := preflightGitHubRetryDelays[attempt-1]
+		wait := min(delay, remaining)
 		if printer != nil {
 			printer.StepWarn(fmt.Sprintf(
-				"GitHub API connectivity check failed (attempt %d/%d): %s — retrying in %s",
-				attempt, maxAttempts, preflightGitHubRetryReason(exitCode, err, output), delay))
+				"GitHub API connectivity check failed (attempt %d): %s — retrying in %s (gives up after %s)",
+				attempt, preflightGitHubRetryReason(exitCode, err, output), wait.Round(100*time.Millisecond), waitTimeout))
 		}
-		preflightGitHubSleep(delay)
+		preflightGitHubSleep(wait)
+		delay = min(delay*2, preflightGitHubMaxDelay)
 	}
-	return nil, fmt.Errorf("GitHub API connectivity check failed after %d attempts: %w", maxAttempts, lastErr)
+	waited := preflightGitHubNowFn().Sub(start).Round(time.Second)
+	return nil, fmt.Errorf(
+		"GitHub API connectivity check failed after %d attempts over %s (wait timeout %s exceeded): %w",
+		attempt, waited, waitTimeout, lastErr)
 }
 
 // diagnosePreflightGitHubFailure turns a failed gh api /rate_limit invocation
@@ -210,7 +248,8 @@ func isPreflightAuthOrConfigFailure(output string) bool {
 
 // isRetryablePreflightGitHubFailure reports whether a failed connectivity
 // check should be retried. HTTP 403 and network-level errors (connection
-// refused, timeout, connection-level EOF, connection reset, gh's DNS
+// refused, timeout (including Go's i/o timeout, TLS handshake timeout and
+// Client.Timeout exceeded), connection-level EOF, connection reset, gh's DNS
 // lookup failure, and a connect denied before OpenShell publishes the
 // policy DNS mapping) are transient proxy/gateway issues. HTTP 401/404
 // indicate real auth or config problems and must not be retried. See #6855,
@@ -240,7 +279,7 @@ func isRetryablePreflightGitHubFailure(exitCode int, err error, output string) b
 	if isPreflightConnectDenied(combined) {
 		return true
 	}
-	if exitCode == 124 || strings.Contains(combined, "timed out") {
+	if isPreflightTimeout(exitCode, combined) {
 		return true
 	}
 	// OpenShell 0.1 policy DNS can drop the first request to an unmapped
@@ -257,6 +296,31 @@ func isRetryablePreflightGitHubFailure(exitCode int, err error, output string) b
 		return true
 	}
 	return false
+}
+
+// isPreflightTimeout reports whether a failed check timed out: the exec
+// timeout (exit 124 or "timed out"), or the timeout text of Go's HTTP client,
+// which gh reports as `dial tcp ...: i/o timeout`, `net/http: TLS handshake
+// timeout` or `Client.Timeout exceeded while awaiting headers`.
+func isPreflightTimeout(exitCode int, output string) bool {
+	if exitCode == 124 {
+		return true
+	}
+	lower := strings.ToLower(output)
+	return strings.Contains(lower, "timed out") ||
+		strings.Contains(lower, "i/o timeout") ||
+		strings.Contains(lower, "tls handshake timeout") ||
+		strings.Contains(lower, "client.timeout exceeded")
+}
+
+// preflightGitHubWaitLimit returns how long a retryable failure is retried
+// from the first attempt: preflightGitHubDNSWaitTimeout for gh's DNS lookup
+// failure, preflightGitHubWaitTimeout for every other failure.
+func preflightGitHubWaitLimit(exitCode int, err error, output string) time.Duration {
+	if preflightGitHubRetryReason(exitCode, err, output) == preflightRetryReasonDNS {
+		return preflightGitHubDNSWaitTimeout
+	}
+	return preflightGitHubWaitTimeout
 }
 
 // isPreflightGhDNSError reports whether output is gh's report of a failed
@@ -292,6 +356,9 @@ func isPreflightConnectDenied(output string) bool {
 	return strings.Contains(strings.ToLower(output), "connect: permission denied")
 }
 
+// preflightRetryReasonDNS is the retry label of gh's DNS lookup failure.
+const preflightRetryReasonDNS = "DNS lookup failed"
+
 // preflightGitHubRetryReason is a short label for the retry log line.
 func preflightGitHubRetryReason(exitCode int, err error, output string) string {
 	combined := output
@@ -305,14 +372,14 @@ func preflightGitHubRetryReason(exitCode int, err error, output string) string {
 		return "connection refused"
 	case isPreflightConnectDenied(combined):
 		return "connect permission denied"
-	case exitCode == 124 || strings.Contains(combined, "timed out") || strings.Contains(combined, "Connection timed out"):
+	case isPreflightTimeout(exitCode, combined):
 		return "timeout"
 	case preflightConnEOFPattern.MatchString(combined):
 		return "EOF"
 	case strings.Contains(strings.ToLower(combined), "connection reset by peer"):
 		return "connection reset"
 	case isPreflightGhDNSError(combined):
-		return "DNS lookup failed"
+		return preflightRetryReasonDNS
 	default:
 		return "transient network error"
 	}

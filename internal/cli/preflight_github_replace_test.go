@@ -23,11 +23,8 @@ import (
 func persistentPreflightError(t *testing.T, r fakeExecResult) error {
 	t.Helper()
 	useNoSleepPreflightGitHub(t)
-	checks := make([]fakeExecResult, len(preflightGitHubRetryDelays)+1)
-	for i := range checks {
-		checks[i] = r
-	}
-	usePreflightGitHubExec(t, connectivityExec(t, checks))
+	calls := 0
+	usePreflightGitHubExec(t, alwaysFailingConnectivityExec(t, r, &calls))
 	_, err := checkSandboxGitHubConnectivity("sb", true, nil)
 	require.Error(t, err)
 	return err
