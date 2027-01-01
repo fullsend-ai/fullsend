@@ -202,12 +202,14 @@ func withoutDefaultPort(segment, scheme string) string {
 // A label with a coordination prefix that is not a valid coordination
 // label, such as target:prod, is dropped too; its addition logs a WARNING,
 // because a trigger that matched it before SharedJira no longer fires.
-func dropReservedLabelEvents(events []JiraEvent) []JiraEvent {
+// The warning withholds the label's value unless this repository may name
+// other repositories (see showLabel).
+func (p *Poller) dropReservedLabelEvents(events []JiraEvent) []JiraEvent {
 	var kept []JiraEvent
 	for _, e := range events {
 		if e.Type == "label_changed" && isReservedLabel(e.ChangedLabel) {
 			if _, _, ok := parseCoordLabel(e.ChangedLabel); !ok && e.LabelAction == "added" {
-				log.Printf("WARNING: %s: label %q starts with a coordination prefix reserved by shared_jira (ADR 0186) but is not a coordination label; it starts no agent", e.IssueKey, e.ChangedLabel)
+				log.Printf("WARNING: %s: label %q starts with a coordination prefix reserved by shared_jira (ADR 0186) but is not a coordination label; it starts no agent", e.IssueKey, p.showLabel(e.ChangedLabel))
 			}
 			continue
 		}

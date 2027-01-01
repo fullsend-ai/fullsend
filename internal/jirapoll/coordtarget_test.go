@@ -111,7 +111,7 @@ func TestRunSharedJira_CodeTargets(t *testing.T) {
 			extra: []jira.ChangelogEntry{add("200", coordPerson, label(coordForceTarget, selfRepo))}, want: []string{"code", "review"}},
 		{name: "invalid repository field holds code", shared: true, wantAdd: []string{"PROJ-1 " + ownCandidate}, field: raw(`"git@github.com:acme/platform"`),
 			extra: []jira.ChangelogEntry{add("201", coordSelf, label(coordTarget, selfRepo))}, want: []string{"review"}, held: true,
-			wantLog: "WARNING: repository field " + repoField + " of PROJ-1: invalid repository URL"},
+			wantLog: "WARNING: repository field " + repoField + " of PROJ-1: invalid repository URL <withheld>: does not parse as a URL; code waits"},
 		{name: "empty repository field falls back to target:", shared: true, field: raw(`null`),
 			extra: []jira.ChangelogEntry{add("201", coordSelf, label(coordTarget, selfRepo))}, want: []string{"code", "review"}},
 		{name: "target: names this repository", shared: true,

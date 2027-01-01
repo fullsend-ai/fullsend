@@ -13,6 +13,25 @@ import (
 // set but is not a repository URL the poller accepts.
 var errInvalidRepoField = errors.New("invalid repository URL")
 
+// repoFieldError is a repository field value repoIDFromURL rejects, and
+// why. It wraps errInvalidRepoField.
+type repoFieldError struct {
+	value  string
+	reason string
+}
+
+func (e *repoFieldError) Error() string {
+	return fmt.Sprintf("%s %q: %s", errInvalidRepoField, e.value, e.reason)
+}
+
+func (e *repoFieldError) Unwrap() error { return errInvalidRepoField }
+
+// withheld is the error without the value, which may name a private
+// repository (ADR 0186 item 7).
+func (e *repoFieldError) withheld() string {
+	return fmt.Sprintf("%s <withheld>: %s", errInvalidRepoField, e.reason)
+}
+
 // repoIDFromURL turns the repository URL of the ADR 0176 field into a
 // repository identity for coordination labels: https://<host>/<path>
 // becomes <host>/<path>, lowercase. It accepts the variations ADR 0176
@@ -22,18 +41,18 @@ var errInvalidRepoField = errors.New("invalid repository URL")
 func repoIDFromURL(raw string) (string, error) {
 	u, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil {
-		return "", fmt.Errorf("%w %q: %v", errInvalidRepoField, raw, err)
+		return "", &repoFieldError{raw, "does not parse as a URL"}
 	}
 	switch {
 	case !strings.EqualFold(u.Scheme, "https"):
-		return "", fmt.Errorf("%w %q: not an https URL", errInvalidRepoField, raw)
+		return "", &repoFieldError{raw, "not an https URL"}
 	case u.User != nil, u.RawQuery != "", u.ForceQuery, u.Fragment != "", u.Opaque != "":
-		return "", fmt.Errorf("%w %q: carries userinfo, a query or a fragment", errInvalidRepoField, raw)
+		return "", &repoFieldError{raw, "carries userinfo, a query or a fragment"}
 	}
 	path := strings.TrimSuffix(strings.ToLower(strings.Trim(u.EscapedPath(), "/")), ".git")
 	id := strings.ToLower(withoutDefaultPort(u.Host, u.Scheme) + "/" + path)
 	if !validRepoID(id) {
-		return "", fmt.Errorf("%w %q: not a <host>/<path> repository URL", errInvalidRepoField, raw)
+		return "", &repoFieldError{raw, "not a <host>/<path> repository URL"}
 	}
 	return id, nil
 }
