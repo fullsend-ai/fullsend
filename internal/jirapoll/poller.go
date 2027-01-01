@@ -66,6 +66,8 @@ type Poller struct {
 	eventsInvalid       int                             // events skipped this cycle because they failed validation
 	eventsMatchErrors   int                             // events dropped this cycle because matcher.Match errored
 	unmatched           []unmatchedEvent                // validated events this cycle that matched no agent
+	selfRepoID          string                          // with SharedJira: this repository's identity in coordination labels (ADR 0186)
+	candidateKeys       map[string]bool                 // with SharedJira: issues the cycle found by this repository's candidate: label, read even without new activity
 
 	// withTimeout derives the cycle's and each issue's read contexts
 	// (context.WithTimeout). Tests override it with a fake clock, so a time
@@ -154,6 +156,18 @@ func (p *Poller) Run(ctx context.Context) error {
 	// label additions go on to the dispatch gate, as one agent's hand-off
 	// to another (ADR 0172).
 	p.selfAccountID = userID(*myself)
+
+	// With SharedJira, this repository's identity names it in coordination
+	// labels; without a valid one it cannot take part, so the cycle stops
+	// before reading anything.
+	p.candidateKeys = nil
+	if p.opts.SharedJira {
+		id, err := repoIdentity(p.opts)
+		if err != nil {
+			return fmt.Errorf("shared_jira: %w", err)
+		}
+		p.selfRepoID = id
+	}
 
 	// Step 1: Search for the issues that changed within the backfill
 	// window.
@@ -299,6 +313,17 @@ reading:
 		if held > 0 && (held+len(pc.records) > p.opts.MaxDispatchesPerCycle || newSize > maxMatrixOutputBytes) {
 			log.Printf("the cycle holds %d dispatch records and the %d of %s do not fit in the room left (limit: %s); it and the %d active issue(s) behind it wait for the next cycle", held, len(pc.records), issue.Key, limits, len(active)-i-1)
 			break
+		}
+		// This repository's candidate: label goes on before the issue's
+		// records are sent or its checkpoint is saved: a cycle that could
+		// not add it takes nothing from the issue, so the next cycle reads
+		// it again (ADR 0186 item 2).
+		if p.opts.SharedJira {
+			if err := p.registerCandidate(ctx, &pc); err != nil {
+				log.Printf("WARNING: %s: %v; none of its records were sent and its lastCheck was not advanced, so the next cycle reads it again (ADR 0186)", issue.Key, err)
+				failed++
+				continue reading
+			}
 		}
 		batchSize = newSize
 		p.dispatches = append(p.dispatches, pc.records...)
@@ -506,6 +531,11 @@ reading:
 	// poll job after reading, and none of it once sending the records and
 	// committing the checkpoints have used it.
 	p.removeRefusedLabels(ctx, committed, readEnd.Add(p.opts.RemoveLabelsTimeout))
+	// With SharedJira, coordination labels are written after the commit,
+	// for every issue the cycle took, with time limits of their own.
+	if p.opts.SharedJira {
+		p.writeCoordLabels(ctx, pending)
+	}
 
 	log.Printf("poll complete: %d candidates, %d active, %d served, %d dispatches",
 		len(candidates), len(active), len(pending), len(p.dispatches))
@@ -621,6 +651,10 @@ type pendingCheckpoint struct {
 	// Label requests the matcher refused. Run removes their labels after
 	// it commits t, and not at all when it does not commit t.
 	refusedLabels []refusedLabel
+
+	// With SharedJira: coordination labels to add to or remove from the
+	// issue after the commit (ADR 0186), whether or not t is committed.
+	coordWrites []coordWrite
 }
 
 // maxRolePriority is the highest value jira.RolePriority can return
@@ -779,6 +813,17 @@ func (p *Poller) searchCandidates(ctx context.Context, scoped string) ([]jira.Is
 	if err != nil {
 		return nil, err
 	}
+	if p.opts.SharedJira {
+		// Every open step of a shared issue carries this repository's
+		// candidate: label, so a second search finds them all with no
+		// updated restriction, even after an outage longer than the
+		// backfill window (ADR 0186 item 2).
+		own, err := p.searchOwnCandidates(ctx)
+		if err != nil {
+			return nil, err
+		}
+		issues = append(issues, own...)
+	}
 	return uniqueIssues(issues), nil
 }
 
@@ -834,6 +879,14 @@ func (p *Poller) filterActive(issues []jira.Issue) []jira.Issue {
 	var active []jira.Issue
 	var clamped clampReport
 	for _, issue := range issues {
+		// With SharedJira, an issue that carries this repository's
+		// candidate: label is read every cycle: its open step can need a
+		// lease or deadline check with no change on the issue (ADR 0186
+		// item 2).
+		if p.candidateKeys[issue.Key] {
+			active = append(active, issue)
+			continue
+		}
 		if p.hasNewActivity(issue, &clamped) {
 			active = append(active, issue)
 		}
@@ -966,6 +1019,19 @@ func (p *Poller) processIssue(ctx context.Context, issue jira.Issue) (pendingChe
 	pc.t = result.maxSeen
 	if !pc.t.After(lastCheck) {
 		pc.t = time.Time{}
+	}
+
+	// With SharedJira, the coordination state comes from the whole
+	// changelog. One that Jira did not serve to its newest entry could
+	// hide a label change, so the issue starts nothing and keeps its
+	// lastCheck until it can be read whole (fail closed).
+	var coord *coordState
+	if p.opts.SharedJira {
+		if !result.changelogComplete {
+			return pendingCheckpoint{}, fmt.Errorf("its changelog could not be read to the newest entry, so with shared_jira nothing is dispatched for it and its lastCheck is not advanced")
+		}
+		st := p.coordStateOf(issue, result.changelog, lastCheck)
+		coord = &st
 	}
 
 	if len(result.events) == 0 {
@@ -1107,6 +1173,13 @@ func (p *Poller) processIssue(ctx context.Context, issue jira.Issue) (pendingChe
 				records = append(records, issueRecord{record: record, at: event.UpdatedAt, eventType: event.Type, labelAction: event.LabelAction})
 			}
 		}
+	}
+
+	// With SharedJira, a request for triage or code registers this
+	// repository as a candidate for the issue (ADR 0186 item 2), before any
+	// gating drops the records it matched.
+	if _, registered := coord.candidateAt(p.selfRepoID); coord != nil && !registered && hasRequest(records) {
+		pc.coordWrites = append(pc.coordWrites, coordWrite{kind: coordCandidate, add: true})
 	}
 
 	// One poll cycle starts at most one run per agent for an issue: a new
