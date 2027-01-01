@@ -66,14 +66,15 @@ bot or has write+ permission via the collaborator permission API.
 On issue_comment workflows (fork /ok-to-test), reads the comment by
 COMMENT_ID, checks the commenter's write+ permission, and authorizes only
 when the first line is /ok-to-test followed by the full 40-character PR
-head sha.
+head sha. An optional lowercase live suffix requests the live suites.
 
 On labeled events (for example the agents gate), authorizes only when
 --event-label (EVENT_LABEL) is ok-to-test and the labeler has write+
 access. fullsend's own e2e.yml does not use labeled events.
 
-Writes authorized, reason, label_removed, and head_sha to GITHUB_OUTPUT
+Writes authorized, reason, label_removed, head_sha, and live to GITHUB_OUTPUT
 when that file is set, and prints the same values on one stdout line.
+live is true only for an authorized /ok-to-test <sha> live comment.
 After a completed check or a gate setup failure the command exits 0;
 callers inspect the outputs. A missing PR number or repository is a
 usage error and exits non-zero.`,
@@ -202,7 +203,8 @@ func writeE2EAuthOutput(stdout io.Writer, githubOutput string, res e2eauth.Resul
 	authorized := strconv.FormatBool(res.Authorized)
 	labelRemoved := strconv.FormatBool(res.LabelRemoved)
 	headSHA := res.HeadSHA
-	if _, err := fmt.Fprintf(stdout, "authorized=%s reason=%s label_removed=%s head_sha=%s\n", authorized, res.Reason, labelRemoved, headSHA); err != nil {
+	live := strconv.FormatBool(res.Live)
+	if _, err := fmt.Fprintf(stdout, "authorized=%s reason=%s label_removed=%s head_sha=%s live=%s\n", authorized, res.Reason, labelRemoved, headSHA, live); err != nil {
 		return err
 	}
 	if githubOutput == "" {
@@ -212,7 +214,7 @@ func writeE2EAuthOutput(stdout io.Writer, githubOutput string, res e2eauth.Resul
 	if err != nil {
 		return fmt.Errorf("opening GITHUB_OUTPUT: %w", err)
 	}
-	_, writeErr := fmt.Fprintf(f, "authorized=%s\nreason=%s\nlabel_removed=%s\nhead_sha=%s\n", authorized, res.Reason, labelRemoved, headSHA)
+	_, writeErr := fmt.Fprintf(f, "authorized=%s\nreason=%s\nlabel_removed=%s\nhead_sha=%s\nlive=%s\n", authorized, res.Reason, labelRemoved, headSHA, live)
 	closeErr := f.Close()
 	if writeErr != nil {
 		return fmt.Errorf("writing GITHUB_OUTPUT: %w", writeErr)
