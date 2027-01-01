@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -12,7 +13,9 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -551,6 +554,122 @@ func TestAgentsRepoHostTreeFetcher(t *testing.T) {
 	small := agentsRepoHostTreeFetcher(client, prefix, fetch.FetchPolicy{MaxSizeBytes: 4}, next)
 	_, err = small(context.Background(), info.CloneURL(), info.Path, sha, "")
 	assert.ErrorContains(t, err, "size limit")
+}
+
+// treeReadClient serves a directory listing and file reads for
+// TestAgentsRepoHostTreeFetcher_ConcurrentReads, recording how many reads are
+// in flight. Until release is closed, each read waits for it, so the first
+// reads overlap and the test can see how many run at once.
+type treeReadClient struct {
+	forge.Client
+	entries  []forge.DirectoryEntry
+	content  func(path string) ([]byte, error)
+	release  chan struct{}
+	inFlight atomic.Int32
+	maxSeen  atomic.Int32
+	reads    atomic.Int32
+}
+
+func (c *treeReadClient) ListDirectoryContents(_ context.Context, _, _, _, _ string, _ bool) ([]forge.DirectoryEntry, error) {
+	return c.entries, nil
+}
+
+func (c *treeReadClient) GetFileContentAtRef(ctx context.Context, _, _, path, _ string) ([]byte, error) {
+	c.reads.Add(1)
+	n := c.inFlight.Add(1)
+	defer c.inFlight.Add(-1)
+	for {
+		m := c.maxSeen.Load()
+		if n <= m || c.maxSeen.CompareAndSwap(m, n) {
+			break
+		}
+	}
+	select {
+	case <-c.release:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-time.After(10 * time.Second):
+		return nil, fmt.Errorf("reads never overlapped")
+	}
+	return c.content(path)
+}
+
+// TestAgentsRepoHostTreeFetcher_ConcurrentReads checks that the files of a
+// directory are read concurrently, never more than
+// agentsRepoHostTreeReadWorkers at a time, that every file is returned, and
+// that a failed read or an oversized directory fails the whole fetch (#10852).
+func TestAgentsRepoHostTreeFetcher_ConcurrentReads(t *testing.T) {
+	sha := "abcdef1234567890abcdef1234567890abcdef12"
+	prefix := "https://ghe.example.com/fullsend-ai/agents/raw/"
+	info, err := agentsRepoHostForgeInfo(prefix, sha, "scripts")
+	require.NoError(t, err)
+	next := func(context.Context, string, string, string, string) (map[string][]byte, error) {
+		t.Fatal("the agents repo on the host must not be delegated")
+		return nil, nil
+	}
+
+	const n = 3 * agentsRepoHostTreeReadWorkers
+	entries := []forge.DirectoryEntry{{Path: "lib", Type: "dir"}}
+	for i := range n {
+		entries = append(entries, forge.DirectoryEntry{Path: fmt.Sprintf("lib/f%02d.sh", i), Type: "file"})
+	}
+	// newClient releases the reads once they fill every worker.
+	newClient := func(content func(string) ([]byte, error)) *treeReadClient {
+		c := &treeReadClient{entries: entries, content: content, release: make(chan struct{})}
+		go func() {
+			for c.maxSeen.Load() < agentsRepoHostTreeReadWorkers {
+				time.Sleep(time.Millisecond)
+			}
+			close(c.release)
+		}()
+		return c
+	}
+
+	t.Run("reads every file with bounded concurrency", func(t *testing.T) {
+		client := newClient(func(path string) ([]byte, error) { return []byte("#" + path), nil })
+		fetcher := agentsRepoHostTreeFetcher(client, prefix, fetch.FetchPolicy{MaxSizeBytes: 1 << 20}, next)
+		files, err := fetcher(context.Background(), info.CloneURL(), info.Path, sha, "")
+		require.NoError(t, err)
+		require.Len(t, files, n)
+		for i := range n {
+			p := fmt.Sprintf("lib/f%02d.sh", i)
+			assert.Equal(t, []byte("#scripts/"+p), files[p])
+		}
+		assert.Equal(t, int32(agentsRepoHostTreeReadWorkers), client.maxSeen.Load())
+		assert.Equal(t, int32(n), client.reads.Load())
+	})
+
+	t.Run("a failed read fails the fetch", func(t *testing.T) {
+		client := newClient(func(path string) ([]byte, error) {
+			if path == "scripts/lib/f03.sh" {
+				return nil, fmt.Errorf("boom")
+			}
+			return []byte("x"), nil
+		})
+		fetcher := agentsRepoHostTreeFetcher(client, prefix, fetch.FetchPolicy{MaxSizeBytes: 1 << 20}, next)
+		files, err := fetcher(context.Background(), info.CloneURL(), info.Path, sha, "")
+		assert.Nil(t, files)
+		assert.ErrorContains(t, err, `reading "scripts"/"lib/f03.sh": boom`)
+	})
+
+	t.Run("the total size limit still applies", func(t *testing.T) {
+		big := make([]byte, maxAgentsRepoHostTreeBytes/4+1)
+		client := newClient(func(string) ([]byte, error) { return big, nil })
+		fetcher := agentsRepoHostTreeFetcher(client, prefix, fetch.FetchPolicy{MaxSizeBytes: int64(len(big))}, next)
+		files, err := fetcher(context.Background(), info.CloneURL(), info.Path, sha, "")
+		assert.Nil(t, files)
+		assert.ErrorContains(t, err, "total size limit")
+	})
+
+	t.Run("a cancelled context fails the fetch", func(t *testing.T) {
+		client := &treeReadClient{entries: entries, release: make(chan struct{})}
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		fetcher := agentsRepoHostTreeFetcher(client, prefix, fetch.FetchPolicy{MaxSizeBytes: 1 << 20}, next)
+		files, err := fetcher(ctx, info.CloneURL(), info.Path, sha, "")
+		assert.Nil(t, files)
+		assert.ErrorIs(t, err, context.Canceled)
+	})
 }
 
 // TestAgentsRepoHostURLParser checks the directory URL hook: URLs under the
