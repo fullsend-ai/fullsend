@@ -424,7 +424,11 @@ func (m *mockClient) CreateCommentWithProperties(_ context.Context, issueIDOrKey
 	if m.createCommentErr != nil {
 		return nil, m.createCommentErr
 	}
-	return &jira.Comment{ID: fmt.Sprintf("c%d", len(m.postedComments)), Body: body, Author: *m.myselfUser, Properties: properties}, nil
+	c := &jira.Comment{ID: fmt.Sprintf("c%d", len(m.postedComments)), Body: body, Author: *m.myselfUser, Properties: properties}
+	if m.applyLabelWrites {
+		m.comments[issueIDOrKey] = append(m.comments[issueIDOrKey], *c)
+	}
+	return c, nil
 }
 
 // labelAdd returns changelog entry id in which author adds label at t, the

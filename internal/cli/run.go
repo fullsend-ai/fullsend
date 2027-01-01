@@ -44,6 +44,7 @@ import (
 	"github.com/fullsend-ai/fullsend/internal/harness"
 	vertexinference "github.com/fullsend-ai/fullsend/internal/inference/vertex"
 	"github.com/fullsend-ai/fullsend/internal/inference/vertexauth"
+	"github.com/fullsend-ai/fullsend/internal/jiradispatch"
 	"github.com/fullsend-ai/fullsend/internal/mintclient"
 	"github.com/fullsend-ai/fullsend/internal/mintcore"
 	"github.com/fullsend-ai/fullsend/internal/normevent"
@@ -629,6 +630,13 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 		printer.StepFail("Invalid --forge flag")
 		return err
 	}
+	// In a shared Jira project, a lead whose run fails in a way another
+	// turn would repeat stops the step for a person (ADR 0186 item 3).
+	defer func() {
+		if fatalStepClass(runErr) != "" {
+			stopJiraStepOnFatal(ctx, runErr, lookupJiraConn(orgCfg), agentName, sOpts, forgePlatform, absFullsendDir, printer)
+		}
+	}()
 
 	// Fallback for absent config; EnsureDefaultAllowedRemoteResources
 	// handles the omitted-field case when a config is present.
@@ -831,7 +839,7 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 		composeOpts:    composeOpts,
 	}, printer)
 	if err != nil {
-		return err
+		return fatalStep("the agent's harness or configuration could not be resolved", err)
 	}
 	h, harnessPath, fetchDeps, baseDeps, lockState := composed.h, composed.harnessPath, composed.fetchDeps, composed.baseDeps, composed.lockState
 	orgCfg, composeOpts = composed.orgCfg, composed.composeOpts
@@ -2776,6 +2784,17 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 				return
 			}
 			defer remintCleanup()
+			// In a shared Jira project only the step's lead writes: the
+			// lease is confirmed just before the post-script and released
+			// once it succeeds (ADR 0186).
+			jiraLease, leaseRefusal := confirmJiraLease(ctx, runJiraConn, agentName, sOpts, forgePlatform, dispatchRunTurn(absFullsendDir, agentName, forgePlatform), time.Now())
+			if leaseRefusal != "" {
+				printer.StepFail(fmt.Sprintf("Skipping post-script %s: the Jira lead lease is not held: %s", h.PostScript, leaseRefusal))
+				if runErr == nil {
+					runErr = fmt.Errorf("post-script %s skipped: the Jira lead lease is not held: %s", h.PostScript, leaseRefusal)
+				}
+				return
+			}
 			postCmd := exec.Command(h.PostScript)
 			postCmd.Dir = runDir
 			postEnv := append(postScriptEnv(h, traceparent), botRoleEnv.exports()...)
@@ -2849,6 +2868,7 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 				}
 			} else {
 				printer.StepDone(fmt.Sprintf("Post-script completed (%.1fs)", time.Since(postStart).Seconds()))
+				jiraLease.finish(ctx, runErr == nil && gate.agentExitCode == 0, printer)
 			}
 		}()
 	}
@@ -4818,7 +4838,8 @@ func buildRoleSlugEnvLines(h *harness.Harness) []string {
 }
 
 // defaultTimeoutMinutes applies when a harness sets no timeout_minutes.
-const defaultTimeoutMinutes = 30
+// The Jira poller budgets a shared lead's lease with the same value.
+const defaultTimeoutMinutes = jiradispatch.DefaultTimeoutMinutes
 
 // effectiveTimeoutMinutes is the per-iteration budget the runner enforces
 // and exports as FULLSEND_TIMEOUT_MINUTES.

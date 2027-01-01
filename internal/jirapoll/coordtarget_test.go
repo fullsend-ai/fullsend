@@ -19,6 +19,7 @@ const (
 	otherRepo     = "github.com/acme/other"
 	repoField     = "customfield_10100"
 	codeRequest   = "ready-to-code"
+	reviewRequest = "ready-for-review"
 	triageRequest = "ready-for-triage"
 )
 
@@ -32,10 +33,10 @@ func (m requestMatcher) Match(_ context.Context, ev *normevent.Event) ([]Dispatc
 		return nil, nil
 	}
 	agent := m[l.Name]
-	return []DispatchRecord{{Agent: agent, Role: agent, SourceRepo: ev.Repo, EventType: ev.Source.RawType, StatusRepo: ev.Repo}}, nil
+	return []DispatchRecord{{Agent: agent, Role: agent, SourceRepo: ev.Repo, EventType: ev.Source.RawType, StatusRepo: ev.Repo, EventPayload: json.RawMessage(`{"type":"jira"}`)}}, nil
 }
 
-var shippedRequests = requestMatcher{codeRequest: agentCode, triageRequest: agentTriage}
+var shippedRequests = requestMatcher{codeRequest: agentCode, triageRequest: agentTriage, reviewRequest: "review"}
 
 // dispatchedAgents returns the agents of the cycle's dispatches, sorted.
 func dispatchedAgents(p *Poller) []string {
@@ -68,13 +69,13 @@ func labelRemove(id string, author jira.User, t time.Time, label string) jira.Ch
 
 // TestRunSharedJira_CodeTargets covers ADR 0186 item 4: code runs only in
 // target repositories, named by force-target:, else the repository field,
-// else target:, and triage is unaffected.
+// else target:, and other agents are unaffected.
 func TestRunSharedJira_CodeTargets(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	requestAt := now.Add(-30 * time.Minute)
 	requests := []jira.ChangelogEntry{
 		labelAdd("100", coordPerson, requestAt, codeRequest),
-		labelAdd("101", coordPerson, requestAt, triageRequest),
+		labelAdd("101", coordPerson, requestAt, reviewRequest),
 	}
 	registered := labelAdd("90", coordSelf, now.Add(-40*time.Minute), ownCandidate)
 	add := func(id string, by jira.User, l string) jira.ChangelogEntry {
@@ -88,46 +89,44 @@ func TestRunSharedJira_CodeTargets(t *testing.T) {
 		extra      []jira.ChangelogEntry
 		field      json.RawMessage
 		want       []string
-		noTriage   bool     // the issue has only the code request
+		noTriage   bool     // the issue has only the code request, not the review request too
 		held       bool     // the code request is held: codeHold is set to it
 		wantAdd    []string // addedLabels
 		wantRemove []string // removedLabels
 		wantLog    string
 	}{
-		{name: "no target", shared: true, want: []string{"triage"}, held: true, wantLog: "PROJ-1: a code request waits for a target"},
-		{name: "without shared_jira", shared: false, want: []string{"code", "triage"}},
+		{name: "no target", shared: true, wantAdd: []string{"PROJ-1 " + ownCandidate}, want: []string{"review"}, held: true, wantLog: "PROJ-1: a code request waits for a target"},
+		{name: "without shared_jira", shared: false, want: []string{"code", "review"}},
 		{name: "force-target: names this repository", shared: true,
-			extra: []jira.ChangelogEntry{add("200", coordPerson, label(coordForceTarget, selfRepo))}, want: []string{"code", "triage"}},
+			extra: []jira.ChangelogEntry{add("200", coordPerson, label(coordForceTarget, selfRepo))}, want: []string{"code", "review"}},
 		{name: "force-target: overrides target:", shared: true,
 			extra: []jira.ChangelogEntry{add("200", coordPerson, label(coordForceTarget, otherRepo)), add("201", coordSelf, label(coordTarget, selfRepo))},
-			want:  []string{"triage"}, wantLog: "not a code target (targets from force-target:)"},
-		{name: "force-target: by the shared account is ignored", shared: true,
-			extra: []jira.ChangelogEntry{add("200", coordSelf, label(coordForceTarget, selfRepo))}, want: []string{"triage"}, held: true},
-		{name: "repository field names this repository", shared: true, field: raw(`"https://github.com/Acme/Platform.git"`), want: []string{"code", "triage"}},
+			want:  []string{"review"}, wantLog: "not a code target (targets from force-target:)"},
+		{name: "force-target: by the shared account is ignored", shared: true, wantAdd: []string{"PROJ-1 " + ownCandidate},
+			extra: []jira.ChangelogEntry{add("200", coordSelf, label(coordForceTarget, selfRepo))}, want: []string{"review"}, held: true},
+		{name: "repository field names this repository", shared: true, field: raw(`"https://github.com/Acme/Platform.git"`), want: []string{"code", "review"}},
 		{name: "repository field overrides target:", shared: true, field: raw(`"https://github.com/acme/other"`),
-			extra: []jira.ChangelogEntry{add("201", coordSelf, label(coordTarget, selfRepo))}, want: []string{"triage"}, wantLog: "(targets from repository field)"},
+			extra: []jira.ChangelogEntry{add("201", coordSelf, label(coordTarget, selfRepo))}, want: []string{"review"}, wantLog: "(targets from repository field)"},
 		{name: "force-target: overrides the repository field", shared: true, field: raw(`"https://github.com/acme/other"`),
-			extra: []jira.ChangelogEntry{add("200", coordPerson, label(coordForceTarget, selfRepo))}, want: []string{"code", "triage"}},
-		{name: "invalid repository field holds code", shared: true, field: raw(`"git@github.com:acme/platform"`),
-			extra: []jira.ChangelogEntry{add("201", coordSelf, label(coordTarget, selfRepo))}, want: []string{"triage"}, held: true,
+			extra: []jira.ChangelogEntry{add("200", coordPerson, label(coordForceTarget, selfRepo))}, want: []string{"code", "review"}},
+		{name: "invalid repository field holds code", shared: true, wantAdd: []string{"PROJ-1 " + ownCandidate}, field: raw(`"git@github.com:acme/platform"`),
+			extra: []jira.ChangelogEntry{add("201", coordSelf, label(coordTarget, selfRepo))}, want: []string{"review"}, held: true,
 			wantLog: "WARNING: repository field " + repoField + " of PROJ-1: invalid repository URL"},
 		{name: "empty repository field falls back to target:", shared: true, field: raw(`null`),
-			extra: []jira.ChangelogEntry{add("201", coordSelf, label(coordTarget, selfRepo))}, want: []string{"code", "triage"}},
+			extra: []jira.ChangelogEntry{add("201", coordSelf, label(coordTarget, selfRepo))}, want: []string{"code", "review"}},
 		{name: "target: names this repository", shared: true,
-			extra: []jira.ChangelogEntry{add("201", coordSelf, label(coordTarget, selfRepo))}, want: []string{"code", "triage"}},
-		{name: "target: by another account is ignored", shared: true,
-			extra: []jira.ChangelogEntry{add("201", coordOther, label(coordTarget, selfRepo))}, want: []string{"triage"}, held: true},
+			extra: []jira.ChangelogEntry{add("201", coordSelf, label(coordTarget, selfRepo))}, want: []string{"code", "review"}},
+		{name: "target: by another account is ignored", shared: true, wantAdd: []string{"PROJ-1 " + ownCandidate},
+			extra: []jira.ChangelogEntry{add("201", coordOther, label(coordTarget, selfRepo))}, want: []string{"review"}, held: true},
 		{name: "several targets", shared: true,
 			extra: []jira.ChangelogEntry{add("201", coordSelf, label(coordTarget, otherRepo)), add("202", coordSelf, label(coordTarget, selfRepo))},
-			want:  []string{"code", "triage"}},
+			want:  []string{"code", "review"}},
 		{name: "registered, not a target: removes its candidate:", shared: true, noTriage: true,
 			extra:      []jira.ChangelogEntry{registered, add("201", coordSelf, label(coordTarget, otherRepo))},
 			wantRemove: []string{"PROJ-1 " + ownCandidate}},
 		{name: "registered target removes its candidate: after the commit", shared: true, noTriage: true,
 			extra: []jira.ChangelogEntry{registered, add("201", coordSelf, label(coordTarget, selfRepo))},
 			want:  []string{"code"}, wantRemove: []string{"PROJ-1 " + ownCandidate}},
-		{name: "registered, not a target, keeps its candidate: for triage", shared: true,
-			extra: []jira.ChangelogEntry{registered, add("201", coordSelf, label(coordTarget, otherRepo))}, want: []string{"triage"}},
 		{name: "registered, no target keeps its candidate:", shared: true, noTriage: true,
 			extra: []jira.ChangelogEntry{registered}, held: true},
 		{name: "a code request with no target registers", shared: true, noTriage: true, held: true,
@@ -136,9 +135,6 @@ func TestRunSharedJira_CodeTargets(t *testing.T) {
 			extra: []jira.ChangelogEntry{add("201", coordSelf, label(coordTarget, selfRepo))}, want: []string{"code"}},
 		{name: "a code request for another target does not register", shared: true, noTriage: true,
 			extra: []jira.ChangelogEntry{add("201", coordSelf, label(coordTarget, otherRepo))}},
-		{name: "a triage request registers", shared: true,
-			extra: []jira.ChangelogEntry{add("201", coordSelf, label(coordTarget, otherRepo))}, want: []string{"triage"},
-			wantAdd: []string{"PROJ-1 " + ownCandidate}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -169,9 +165,7 @@ func TestRunSharedJira_CodeTargets(t *testing.T) {
 			if tt.held != hold.Equal(requestAt) || (!tt.held && stored) {
 				t.Errorf("codeHold = %v (stored %v), want held at the request %v", hold, stored, tt.held)
 			}
-			// A triage request registers whenever this repository is not
-			// registered yet; the code-only cases show what code adds.
-			if (tt.noTriage || tt.wantAdd != nil) && !slices.Equal(r.mc.addedLabels, tt.wantAdd) {
+			if !slices.Equal(r.mc.addedLabels, tt.wantAdd) {
 				t.Errorf("added labels = %v, want %v", r.mc.addedLabels, tt.wantAdd)
 			}
 			if !slices.Equal(r.mc.removedLabels, tt.wantRemove) {
@@ -206,13 +200,13 @@ func TestRunSharedJira_HoldsBeforeTheEarliestCodeRequest(t *testing.T) {
 // reads no repository field and holds nothing.
 func TestRunSharedJira_NoCodeRequestReadsNoTargets(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
-	r := newTargetRun(t, true, []string{triageRequest}, labelAdd("101", coordPerson, now.Add(-30*time.Minute), triageRequest))
+	r := newTargetRun(t, true, []string{reviewRequest}, labelAdd("101", coordPerson, now.Add(-30*time.Minute), reviewRequest))
 	r.p.opts.RepositoryURLField = repoField
 	r.run(t)
 	if len(r.mc.fieldReads) != 0 {
-		t.Errorf("read the repository field for a triage request: %v", r.mc.fieldReads)
+		t.Errorf("read the repository field for a review request: %v", r.mc.fieldReads)
 	}
-	if got := dispatchedAgents(r.p); !slices.Equal(got, []string{"triage"}) {
+	if got := dispatchedAgents(r.p); !slices.Equal(got, []string{"review"}) {
 		t.Errorf("dispatched %v", got)
 	}
 }
@@ -359,34 +353,49 @@ func TestRunSharedJira_ForceTargetRecovers(t *testing.T) {
 	}
 }
 
+const holdsKey = "fullsend.poll.acme.platform.holds"
+
+// storedHolds returns PROJ-n's stored request holds.
+func storedHolds(t *testing.T, mc *mockClient, key string) map[string]string {
+	t.Helper()
+	raw, ok := mc.properties[key][holdsKey]
+	if !ok {
+		return nil
+	}
+	var holds map[string]string
+	if err := json.Unmarshal(raw, &holds); err != nil {
+		t.Fatalf("stored holds for %s: %v", key, err)
+	}
+	return holds
+}
+
 // storedCodeHold returns PROJ-n's stored code hold and whether one is set.
 func storedCodeHold(t *testing.T, mc *mockClient, key string) (time.Time, bool) {
 	t.Helper()
-	raw, ok := mc.properties[key]["fullsend.poll.acme.platform.codeHold"]
+	ts, ok := storedHolds(t, mc, key)[agentCode]
 	if !ok {
-		return time.Time{}, false
-	}
-	var ts string
-	if err := json.Unmarshal(raw, &ts); err != nil {
-		t.Fatalf("stored codeHold for %s: %v", key, err)
-	}
-	if ts == "" {
 		return time.Time{}, false
 	}
 	got, err := time.Parse(time.RFC3339Nano, ts)
 	if err != nil {
-		t.Fatalf("stored codeHold for %s: %v", key, err)
+		t.Fatalf("stored code hold for %s: %v", key, err)
 	}
 	return got, true
 }
 
-func setCodeHold(mc *mockClient, key string, t time.Time) {
+// setHold stores a hold of agent on PROJ-n, beside the holds it has.
+func setHold(mc *mockClient, key, agent string, t time.Time) {
 	if mc.properties[key] == nil {
 		mc.properties[key] = map[string]json.RawMessage{}
 	}
-	raw, _ := json.Marshal(t.UTC().Format(time.RFC3339Nano))
-	mc.properties[key]["fullsend.poll.acme.platform.codeHold"] = raw
+	holds := map[string]string{}
+	_ = json.Unmarshal(mc.properties[key][holdsKey], &holds)
+	holds[agent] = t.UTC().Format(time.RFC3339Nano)
+	raw, _ := json.Marshal(holds)
+	mc.properties[key][holdsKey] = raw
 }
+
+func setCodeHold(mc *mockClient, key string, t time.Time) { setHold(mc, key, agentCode, t) }
 
 // A held code request replays only the code request: a triage request that
 // came after it, and was dispatched when it was new, is not dispatched
@@ -394,13 +403,13 @@ func setCodeHold(mc *mockClient, key string, t time.Time) {
 func TestRunSharedJira_HoldReplaysOnlyCode(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	requestAt := now.Add(-50 * time.Minute)
-	r := newTargetRun(t, true, []string{codeRequest, triageRequest, "unrouted"},
+	r := newTargetRun(t, true, []string{codeRequest, reviewRequest, "unrouted"},
 		labelAdd("100", coordPerson, requestAt, codeRequest),
-		labelAdd("101", coordPerson, now.Add(-45*time.Minute), triageRequest),
+		labelAdd("101", coordPerson, now.Add(-45*time.Minute), reviewRequest),
 		labelAdd("102", coordPerson, now.Add(-44*time.Minute), "unrouted"))
 	r.run(t)
-	if got := dispatchedAgents(r.p); !slices.Equal(got, []string{"triage"}) {
-		t.Fatalf("first cycle: dispatched %v, want triage", got)
+	if got := dispatchedAgents(r.p); !slices.Equal(got, []string{"review"}) {
+		t.Fatalf("first cycle: dispatched %v, want review", got)
 	}
 
 	r.run(t)
@@ -436,7 +445,7 @@ func TestRunSharedJira_UnregisteredCodeRequestIsReadAgain(t *testing.T) {
 	if got := storedLastCheckAt(t, r.mc, "PROJ-1"); !got.Equal(before) {
 		t.Errorf("lastCheck = %v, want it left at %v", got, before)
 	}
-	if !slices.Contains(r.mc.lastSearchProperties, "fullsend.poll.acme.platform.codeHold") {
+	if !slices.Contains(r.mc.lastSearchProperties, holdsKey) {
 		t.Errorf("search properties = %v, want the code hold", r.mc.lastSearchProperties)
 	}
 
@@ -454,7 +463,7 @@ func TestRunSharedJira_UnregisteredCodeRequestIsReadAgain(t *testing.T) {
 // clear fails the cycle visibly and keeps the candidate: label.
 func TestRunSharedJira_CodeHoldWriteOrder(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
-	key := "fullsend.poll.acme.platform.codeHold"
+	key := holdsKey
 
 	r := newTargetRun(t, true, []string{codeRequest}, labelAdd("100", coordPerson, now.Add(-50*time.Minute), codeRequest))
 	before := storedLastCheckAt(t, r.mc, "PROJ-1")
@@ -485,48 +494,51 @@ func TestRunSharedJira_CodeHoldWriteOrder(t *testing.T) {
 	}
 }
 
-// Without shared_jira, the code hold is neither read nor written.
-func TestRunSharedJira_NoCodeHoldWithoutTheSetting(t *testing.T) {
+// Without shared_jira, holds left from when it was on are cleared with the
+// issue's commit and hold nothing, so turning the setting on again replays
+// no request they held (ADR 0186, Migration).
+func TestRunSharedJira_HoldsClearedWithoutTheSetting(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	r := newTargetRun(t, false, []string{codeRequest}, labelAdd("100", coordPerson, now.Add(-50*time.Minute), codeRequest))
 	setCodeHold(r.mc, "PROJ-1", now.Add(-70*time.Minute))
+	setHold(r.mc, "PROJ-1", agentTriage, now.Add(-60*time.Minute))
 	r.run(t)
-	if slices.Contains(r.mc.lastSearchProperties, "fullsend.poll.acme.platform.codeHold") {
-		t.Errorf("search properties = %v", r.mc.lastSearchProperties)
+	if !slices.Contains(r.mc.lastSearchProperties, holdsKey) {
+		t.Errorf("search properties = %v, want the holds key", r.mc.lastSearchProperties)
 	}
-	if got, _ := storedCodeHold(t, r.mc, "PROJ-1"); !got.Equal(now.Add(-70 * time.Minute)) {
-		t.Errorf("codeHold changed to %v", got)
+	if holds := storedHolds(t, r.mc, "PROJ-1"); len(holds) != 0 {
+		t.Errorf("holds = %v, want them cleared", holds)
 	}
 	if got := dispatchedAgents(r.p); !slices.Equal(got, []string{"code"}) {
 		t.Errorf("dispatched %v", got)
 	}
 }
 
-func TestParseCodeHold(t *testing.T) {
+func TestParseHolds(t *testing.T) {
 	p := newTestPoller(newMockClient(), nil, Options{FirstPollBackfillWindow: 24 * time.Hour})
 	now := time.Now().UTC().Truncate(time.Second)
-	q := func(t time.Time) json.RawMessage { b, _ := json.Marshal(t.Format(time.RFC3339Nano)); return b }
+	f := func(t time.Time) string { return t.Format(time.RFC3339Nano) }
+	obj := func(m map[string]string) json.RawMessage { b, _ := json.Marshal(m); return b }
 	tests := []struct {
-		name string
-		raw  json.RawMessage
-		want time.Time
+		name          string
+		raw           json.RawMessage
+		holds, expire requestHolds
 	}{
-		{"unset", nil, time.Time{}},
-		{"cleared", json.RawMessage(`""`), time.Time{}},
-		{"null", json.RawMessage(`null`), time.Time{}},
-		{"not a string", json.RawMessage(`42`), time.Time{}},
-		{"not a timestamp", json.RawMessage(`"soon"`), time.Time{}},
-		{"in the future", q(now.Add(time.Hour)), time.Time{}},
-		{"a held request", q(now.Add(-time.Hour)), now.Add(-time.Hour)},
+		{"unset", nil, requestHolds{}, requestHolds{}},
+		{"cleared", obj(map[string]string{}), requestHolds{}, requestHolds{}},
+		{"not an object", json.RawMessage(`"x"`), requestHolds{}, requestHolds{}},
+		{"not a timestamp", obj(map[string]string{"code": "soon"}), requestHolds{}, requestHolds{}},
+		{"in the future", obj(map[string]string{"code": f(now.Add(time.Hour))}), requestHolds{}, requestHolds{}},
+		{"an agent that cannot be held", obj(map[string]string{"review": f(now.Add(-time.Hour))}), requestHolds{}, requestHolds{}},
+		{"held requests", obj(map[string]string{"code": f(now.Add(-time.Hour)), "triage": f(now.Add(-2 * time.Hour))}),
+			requestHolds{"code": now.Add(-time.Hour), "triage": now.Add(-2 * time.Hour)}, requestHolds{}},
+		{"expired", obj(map[string]string{"triage": f(now.Add(-48 * time.Hour))}), requestHolds{}, requestHolds{"triage": now.Add(-48 * time.Hour)}},
 	}
 	for _, tt := range tests {
-		if got, expired := p.parseCodeHold(tt.raw); !got.Equal(tt.want) || expired {
-			t.Errorf("%s: parseCodeHold = %v, %v, want %v", tt.name, got, expired, tt.want)
+		holds, expired := p.parseHolds(tt.raw)
+		if !equalHolds(holds, tt.holds) || !equalHolds(expired, tt.expire) {
+			t.Errorf("%s: parseHolds = %v, %v; want %v, %v", tt.name, holds, expired, tt.holds, tt.expire)
 		}
-	}
-	old := now.Add(-48 * time.Hour)
-	if got, expired := p.parseCodeHold(q(old)); !got.Equal(old) || !expired {
-		t.Errorf("a hold before the backfill window = %v, expired %v; want it as stored and expired", got, expired)
 	}
 }
 
@@ -581,11 +593,11 @@ func TestRunSharedJira_CodeHoldReadFailureFailsIssue(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	logs := captureLog(t)
 	r := newTargetRun(t, true, []string{codeRequest}, labelAdd("100", coordPerson, now.Add(-50*time.Minute), codeRequest))
-	r.mc.propertyGetErr = map[string]error{"fullsend.poll.acme.platform.codeHold": errors.New("jira api: 500")}
+	r.mc.propertyGetErr = map[string]error{holdsKey: errors.New("jira api: 500")}
 	if err := r.p.Run(context.Background()); err == nil {
 		t.Fatal("Run() succeeded")
 	}
-	if want := "WARNING: processing PROJ-1: read codeHold for PROJ-1: get codeHold property: jira api: 500"; !strings.Contains(logs.String(), want) {
+	if want := "WARNING: processing PROJ-1: read holds for PROJ-1: get holds property: jira api: 500"; !strings.Contains(logs.String(), want) {
 		t.Errorf("log lacks %q:\n%s", want, logs.String())
 	}
 }
@@ -755,5 +767,21 @@ func TestRunSharedJira_HoldOnlyCommitKeepsCandidate(t *testing.T) {
 	}
 	if len(r.mc.removedLabels) != 0 {
 		t.Errorf("removed %v though lastCheck did not move", r.mc.removedLabels)
+	}
+}
+
+// Without shared_jira, an issue with holds but no new activity is still read,
+// so its holds are cleared in the first cycle with the setting off.
+func TestRunSharedJira_IdleHeldIssueClearedWithoutTheSetting(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	r := newTargetRun(t, false, []string{codeRequest}, labelAdd("100", coordPerson, now.Add(-50*time.Minute), codeRequest))
+	setLastCheck(r.mc, "PROJ-1", "acme", "platform", now.Add(-time.Minute))
+	setCodeHold(r.mc, "PROJ-1", now.Add(-50*time.Minute))
+	r.run(t)
+	if holds := storedHolds(t, r.mc, "PROJ-1"); len(holds) != 0 {
+		t.Errorf("holds = %v, want them cleared", holds)
+	}
+	if got := dispatchedAgents(r.p); len(got) != 0 {
+		t.Errorf("dispatched %v, want the held request not replayed", got)
 	}
 }

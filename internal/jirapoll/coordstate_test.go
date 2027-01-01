@@ -226,3 +226,19 @@ func TestDeriveCoordState_LeadTurns(t *testing.T) {
 		t.Errorf("with no shared account: leads %+v, ignored %+v", got.leads, got.ignored)
 	}
 }
+
+// An issue created with fs:<agent>:needs-human is stopped from its creation.
+func TestDeriveCoordState_NeedsHumanAtCreation(t *testing.T) {
+	st := deriveCoordState(coordInput{
+		created: coordT0,
+		creator: coordPerson,
+		current: []string{"fs:triage:needs-human", "ready-for-triage"},
+		selfID:  selfAccount,
+	})
+	if got := st.needsHuman[agentTriage]; !got.Equal(coordT0) {
+		t.Errorf("needsHuman[triage] = %v, want the creation time", got)
+	}
+	if v := evalStep(&st, agentTriage, coordT0, coordT0.Add(time.Hour), selfRepo); v.state != stepStopped {
+		t.Errorf("step = %v, want stopped", v.state)
+	}
+}

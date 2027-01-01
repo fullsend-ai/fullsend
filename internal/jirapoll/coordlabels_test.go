@@ -302,7 +302,8 @@ func TestRunSharedJira_CoordinationLabelsLeaveDispatchedState(t *testing.T) {
 	if got := shared.seenLabels(); !slices.Equal(got, []string{"ready-to-code"}) {
 		t.Errorf("shared: label additions that reached the matcher = %v, want [ready-to-code]", got)
 	}
-	assertAgents(t, shared.poller, "person-id", "code", "triage")
+	// Triage waits for its lead (ADR 0186 item 2); code runs here.
+	assertAgents(t, shared.poller, "person-id", "code")
 	for _, ev := range shared.matcher.events {
 		if !slices.Equal(ev.State.Labels, []string{"ready-to-code", "team-a"}) {
 			t.Errorf("shared: state.labels = %v, want the coordination labels left out", ev.State.Labels)
@@ -392,12 +393,13 @@ func TestRunGitLabTarget_SharedJiraLabelsOutsideTransportBound(t *testing.T) {
 		d := &recordingDispatcher{}
 		opts := gitlabTargetOptions(d)
 		opts.SharedJira = shared
-		p := newTestPoller(mc, &labelTriggerMatcher{trigger: "ready-to-code"}, opts)
+		m := &labelTriggerMatcher{trigger: "ready-to-code"}
+		p := newTestPoller(mc, m, opts)
 		if err := p.Run(context.Background()); err != nil {
 			t.Fatalf("shared=%v: Run() error: %v", shared, err)
 		}
-		if want := map[bool]int{true: 1, false: 0}[shared]; len(d.dispatched) != want {
-			t.Errorf("shared=%v: dispatched %d records, want %d", shared, len(d.dispatched), want)
+		if want := map[bool]int{true: 1, false: 0}[shared]; len(m.matched) != want {
+			t.Errorf("shared=%v: the trigger saw ready-to-code %d times, want %d", shared, len(m.matched), want)
 		}
 	}
 }

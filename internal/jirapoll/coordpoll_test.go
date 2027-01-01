@@ -92,11 +92,16 @@ func TestRunSharedJira_RegistrationFailureHoldsTheIssue(t *testing.T) {
 		t.Errorf("lastCheck = %v, want it left at %v", got, before)
 	}
 
+	// Once the label goes on, the request is held for its step and
+	// lastCheck moves on.
 	r.mc.addLabelErr = nil
 	r.mc.addedLabels = nil
 	r.run(t)
-	if len(r.p.dispatches) != 1 || !slices.Equal(r.mc.addedLabels, []string{"PROJ-1 " + ownCandidate}) {
-		t.Errorf("next cycle: dispatched %d, added %v; want the request taken once registered", len(r.p.dispatches), r.mc.addedLabels)
+	if !slices.Equal(r.mc.addedLabels, []string{"PROJ-1 " + ownCandidate}) {
+		t.Errorf("next cycle: added %v, want the registration", r.mc.addedLabels)
+	}
+	if got := storedLastCheckAt(t, r.mc, "PROJ-1"); !got.After(now.Add(-30 * time.Minute)) {
+		t.Errorf("lastCheck = %v, want past the request", got)
 	}
 }
 
@@ -108,8 +113,8 @@ func TestRunSharedJira_RegistrationIsNotBoundByTheLabelBudget(t *testing.T) {
 	r := newSharedRun(t, true, []string{"triage"}, []string{"ready-for-triage"}, labelAdd("100", coordPerson, now.Add(-30*time.Minute), "ready-for-triage"))
 	r.p.opts.RemoveLabelsTimeout = time.Nanosecond
 	r.run(t)
-	if !slices.Equal(r.mc.addedLabels, []string{"PROJ-1 " + ownCandidate}) || len(r.p.dispatches) != 1 {
-		t.Errorf("added %v, dispatched %d; want the registration and the request", r.mc.addedLabels, len(r.p.dispatches))
+	if !slices.Equal(r.mc.addedLabels, []string{"PROJ-1 " + ownCandidate}) {
+		t.Errorf("added %v, want the registration", r.mc.addedLabels)
 	}
 }
 
@@ -306,7 +311,7 @@ func TestRunSharedJira_AlreadyRegisteredWritesNothing(t *testing.T) {
 		labelAdd("90", coordSelf, now.Add(-50*time.Minute), ownCandidate),
 		labelAdd("100", coordPerson, now.Add(-30*time.Minute), "ready-for-triage"))
 	r.run(t)
-	if len(r.mc.addedLabels) != 0 {
+	if slices.Contains(r.mc.addedLabels, "PROJ-1 "+ownCandidate) {
 		t.Errorf("added %v though this repository is already a candidate", r.mc.addedLabels)
 	}
 }

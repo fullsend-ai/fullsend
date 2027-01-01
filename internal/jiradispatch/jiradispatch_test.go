@@ -86,7 +86,7 @@ func agents(records []jirapoll.DispatchRecord) []string {
 func TestMatcher_MatchProjectsExecutionRef(t *testing.T) {
 	trigger := `event.entity.kind == "work_item" && event.transition.kind == "opened"`
 	m := &Matcher{Candidates: []harnessdispatch.TriggeredHarness{
-		{Name: "triage", Harness: &harness.Harness{Role: "triage", Trigger: trigger}},
+		{Name: "triage", Harness: &harness.Harness{Role: "triage", Trigger: trigger, TimeoutMinutes: 10, ValidationLoop: &harness.ValidationLoop{MaxIterations: 2}}},
 	}}
 
 	ev := normativeExample(t, "issue-opened.json")
@@ -107,6 +107,10 @@ func TestMatcher_MatchProjectsExecutionRef(t *testing.T) {
 	assert.Equal(t, ref.TriggerSource, r.TriggerSource)
 	assert.Equal(t, ref.StatusRepo, r.StatusRepo)
 	assert.Equal(t, ref.StatusNumber, r.StatusNumber)
+	assert.Equal(t, 20, r.RunMinutes, "the run budget stays on the record for the lease check")
+	out, err := json.Marshal(r)
+	require.NoError(t, err)
+	assert.NotContains(t, string(out), "imeout", "the timeout is not part of the dispatch output")
 
 	// The record's payload carries the embedded normalized event the
 	// GitLab dispatcher recovers.
@@ -738,5 +742,20 @@ func TestDocsStateTheLimits(t *testing.T) {
 			section = section[:end[0]]
 		}
 		assert.Len(t, tc.limit.FindAllString(section, -1), tc.count, "%s %q should state %s", tc.doc, tc.heading, tc.limit)
+	}
+}
+
+func TestRunMinutes(t *testing.T) {
+	for _, tt := range []struct {
+		h    harness.Harness
+		want int
+	}{
+		{harness.Harness{}, DefaultTimeoutMinutes},
+		{harness.Harness{TimeoutMinutes: 10}, 10},
+		{harness.Harness{TimeoutMinutes: 10, ValidationLoop: &harness.ValidationLoop{MaxIterations: 1}}, 10},
+		{harness.Harness{TimeoutMinutes: 10, ValidationLoop: &harness.ValidationLoop{MaxIterations: 3}}, 30},
+		{harness.Harness{ValidationLoop: &harness.ValidationLoop{MaxIterations: 2}}, 2 * DefaultTimeoutMinutes},
+	} {
+		assert.Equal(t, tt.want, RunMinutes(&tt.h))
 	}
 }

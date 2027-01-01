@@ -161,6 +161,25 @@ func repoIdentity(opts Options) (string, error) {
 	return id, nil
 }
 
+// needsHumanLabel returns fs:<agent>:needs-human, the label that marks a
+// step of agent stopped for a person (ADR 0186 item 3).
+func needsHumanLabel(agent string) string { return "fs:" + agent + ":needs-human" }
+
+// parseNeedsHumanLabel returns the agent of an fs:<agent>:needs-human label,
+// compared without regard to case.
+func parseNeedsHumanLabel(label string) (string, bool) {
+	l := strings.ToLower(label)
+	agent, ok := strings.CutPrefix(l, "fs:")
+	if !ok {
+		return "", false
+	}
+	agent, ok = strings.CutSuffix(agent, ":needs-human")
+	if !ok || !validSegment(agent, false) {
+		return "", false
+	}
+	return agent, true
+}
+
 // withoutDefaultPort drops the default port of scheme, 443 for https or 80
 // for http, from the host at the start of segment, a host and optional path
 // prefix, so https://host and https://host:443 name the same instance. Any

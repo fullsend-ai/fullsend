@@ -2,6 +2,7 @@ package jirapoll
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -24,9 +25,10 @@ const (
 // coordWrite is one coordination label the poller adds to or removes from
 // an issue after the commit, for this repository.
 type coordWrite struct {
-	kind        string // coordCandidate, coordLead, ...
+	kind        string // coordCandidate or coordLead: this repository's own label of that kind
+	label       string // instead of kind, a label written as is, such as fs:triage:needs-human
 	add         bool
-	afterCommit bool // only once the issue's checkpoint is committed
+	afterCommit bool // only once the issue's lastCheck is committed
 }
 
 // searchOwnCandidates returns the issues of the project set that carry this
@@ -40,7 +42,7 @@ func (p *Poller) searchOwnCandidates(ctx context.Context) ([]jira.Issue, error) 
 		return nil, fmt.Errorf("shared_jira: %w", err)
 	}
 	jql := config.ScopeJQLToProjects(p.opts.JiraProjects, fmt.Sprintf("labels = %q", label)) + " ORDER BY updated ASC"
-	issues, err := p.client.SearchIssues(ctx, jql, 0, p.lastCheckKey(), p.codeHoldKey())
+	issues, err := p.client.SearchIssues(ctx, jql, 0, p.lastCheckKey(), p.holdsKey())
 	if errors.Is(err, jira.ErrSearchTruncated) {
 		log.Printf("WARNING: the search for issues labelled %s stopped after %d issues with more remaining; the open steps beyond them were not examined this cycle", label, len(issues))
 		err = nil
@@ -137,10 +139,12 @@ func (p *Poller) registerCandidate(ctx context.Context, pc *pendingCheckpoint) e
 // cycle took, after the checkpoint commit. Each write gets
 // RemoveLabelTimeout and all of them share RemoveLabelsTimeout, counted
 // from the call: unlike refused labels, these writes are part of the
-// coordination, so a slow dispatch does not use up their time. A write
+// coordination, so a slow dispatch does not use up their time. An issue in
+// failed, whose dispatch or commit failed, gets no writes: they would act
+// on a cycle that did not happen, and the next cycle reads it again. A write
 // that fails or runs out of time logs a WARNING and the cycle goes on: the
 // labels are best effort, as the lock is (ADR 0186).
-func (p *Poller) writeCoordLabels(ctx context.Context, pending []pendingCheckpoint, committed []pendingCheckpoint) {
+func (p *Poller) writeCoordLabels(ctx context.Context, pending, committed []pendingCheckpoint, failed map[string]bool) {
 	ctx, cancelAll := context.WithTimeout(ctx, p.opts.RemoveLabelsTimeout)
 	defer cancelAll()
 	done := make(map[string]bool, len(committed))
@@ -148,14 +152,25 @@ func (p *Poller) writeCoordLabels(ctx context.Context, pending []pendingCheckpoi
 		done[pc.issueKey] = true
 	}
 	for _, pc := range pending {
+		if failed[pc.issueKey] {
+			continue
+		}
+		added := map[string]bool{} // labels this pass added
+		blocked := p.postStopComments(ctx, pc)
 		for _, w := range pc.coordWrites {
 			if w.afterCommit && !done[pc.issueKey] {
 				continue
 			}
-			label, err := formatCoordLabel(w.kind, p.selfRepoID)
-			if err != nil {
-				log.Printf("WARNING: %s: %v", pc.issueKey, err)
+			if w.label != "" && blocked[w.label] {
 				continue
+			}
+			label := w.label
+			if label == "" {
+				var err error
+				if label, err = formatCoordLabel(w.kind, p.selfRepoID); err != nil {
+					log.Printf("WARNING: %s: %v", pc.issueKey, err)
+					continue
+				}
 			}
 			verb := "removing"
 			if w.add {
@@ -172,6 +187,7 @@ func (p *Poller) writeCoordLabels(ctx context.Context, pending []pendingCheckpoi
 				continue
 			}
 			wctx, cancel := context.WithTimeout(ctx, p.opts.RemoveLabelTimeout)
+			var err error
 			if w.add {
 				err = p.client.AddIssueLabel(wctx, pc.issueKey, label)
 			} else {
@@ -180,9 +196,96 @@ func (p *Poller) writeCoordLabels(ctx context.Context, pending []pendingCheckpoi
 			cancel()
 			if err != nil {
 				log.Printf("WARNING: %s label %s on %s failed: %v", verb, label, pc.issueKey, err)
+			} else if w.add {
+				added[label] = true
+			}
+		}
+		for _, c := range pc.coordComments {
+			// A comment goes with its label: posted only once the label is
+			// on, so a failed label write does not repeat the comment.
+			if c.stopLabel != "" || c.label != "" && !added[c.label] {
+				continue
+			}
+			if ctx.Err() != nil {
+				log.Printf("WARNING: commenting on %s: no time was left (%v)", pc.issueKey, ctx.Err())
+				continue
+			}
+			wctx, cancel := context.WithTimeout(ctx, p.opts.RemoveLabelTimeout)
+			_, err := p.client.CreateCommentWithProperties(wctx, pc.issueKey, c.body, c.properties)
+			cancel()
+			if err != nil {
+				log.Printf("WARNING: commenting on %s failed: %v", pc.issueKey, err)
 			}
 		}
 	}
+}
+
+// postStopComments posts the stop comments of pc (see stopStep) before
+// their labels are written, and returns the labels not to write: those
+// whose comment could not be posted, so the stop is not recorded without
+// its explanation and the next cycle makes it again. A step the shared
+// account already explained, by a comment that carries the step in
+// stopProperty, is not explained again.
+func (p *Poller) postStopComments(ctx context.Context, pc pendingCheckpoint) map[string]bool {
+	blocked := map[string]bool{}
+	var comments []jira.Comment
+	listed := false
+	for _, c := range pc.coordComments {
+		if c.stopLabel == "" {
+			continue
+		}
+		if ctx.Err() != nil {
+			log.Printf("WARNING: commenting on %s: no time was left (%v)", pc.issueKey, ctx.Err())
+			blocked[c.stopLabel] = true
+			continue
+		}
+		if !listed {
+			wctx, cancel := context.WithTimeout(ctx, p.opts.RemoveLabelTimeout)
+			var err error
+			comments, err = p.client.ListComments(wctx, pc.issueKey)
+			cancel()
+			if err != nil {
+				log.Printf("WARNING: listing the comments of %s to explain a stop failed: %v; the stop is made again next cycle", pc.issueKey, err)
+				blocked[c.stopLabel] = true
+				continue
+			}
+			listed = true
+		}
+		if p.stopExplained(comments, c.properties) {
+			continue
+		}
+		wctx, cancel := context.WithTimeout(ctx, p.opts.RemoveLabelTimeout)
+		_, err := p.client.CreateCommentWithProperties(wctx, pc.issueKey, c.body, c.properties)
+		cancel()
+		if err != nil {
+			log.Printf("WARNING: commenting on %s failed: %v; %s is not added, and the stop is made again next cycle", pc.issueKey, err, c.stopLabel)
+			blocked[c.stopLabel] = true
+		}
+	}
+	return blocked
+}
+
+// stopExplained reports whether one of comments, by the shared account,
+// carries the stopProperty of properties for the same agent and step.
+func (p *Poller) stopExplained(comments []jira.Comment, properties []jira.CommentProperty) bool {
+	var want stopMark
+	for _, prop := range properties {
+		if prop.Key == stopProperty {
+			_ = json.Unmarshal(prop.Value, &want)
+		}
+	}
+	for _, c := range comments {
+		if p.selfAccountID == "" || userID(c.Author) != p.selfAccountID {
+			continue
+		}
+		for _, prop := range c.Properties {
+			var got stopMark
+			if prop.Key == stopProperty && json.Unmarshal(prop.Value, &got) == nil && got.Agent == want.Agent && got.Step == want.Step {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // targetSet is the repositories the code of an issue goes to, and which
@@ -302,16 +405,14 @@ func heldCodeDropped(gated []issueRecord, kept []DispatchRecord) bool {
 }
 
 // planCandidate queues the write of this repository's candidate: label
-// (ADR 0186 item 2). The label is needed while this repository has
-// something left to do for the issue: a triage request of this cycle, or a
-// code request waiting for a target. A request that needs it registers the
-// repository; once nothing needs it, the repository removes it: right away
-// when targets are set and it is not one, and after the commit when it acts
-// on the request as a target, so a failed commit keeps the label for the
-// replay.
-func (p *Poller) planCandidate(pc *pendingCheckpoint, st *coordState, records []issueRecord, code codeOutcome) {
+// (ADR 0186 item 2). The label is needed while this repository has a step
+// open for the issue, which is while it holds a request. A step that needs
+// it registers the repository; once nothing needs it, the repository
+// removes it: after the commit when it dispatches code as a target, so a
+// failed commit keeps the label for the replay, and otherwise right away.
+func (p *Poller) planCandidate(pc *pendingCheckpoint, st *coordState, code codeOutcome) {
 	_, registered := st.candidateAt(p.selfRepoID)
-	needed := code == codeWaiting || slices.ContainsFunc(records, func(r issueRecord) bool { return r.record.Agent == agentTriage })
+	needed := !pc.holds.earliest().IsZero()
 	switch {
 	case needed && !registered:
 		// A present candidate: label that another account added last is
@@ -323,10 +424,10 @@ func (p *Poller) planCandidate(pc *pendingCheckpoint, st *coordState, records []
 		}
 		pc.coordWrites = append(pc.coordWrites, coordWrite{kind: coordCandidate, add: true})
 	case needed || !registered:
-	case code == codeElsewhere:
-		pc.coordWrites = append(pc.coordWrites, coordWrite{kind: coordCandidate})
 	case code == codeHere:
 		pc.coordWrites = append(pc.coordWrites, coordWrite{kind: coordCandidate, afterCommit: true})
+	default:
+		pc.coordWrites = append(pc.coordWrites, coordWrite{kind: coordCandidate})
 	}
 }
 
