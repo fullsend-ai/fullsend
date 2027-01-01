@@ -48,6 +48,9 @@ type JiraClient interface {
 	// fs:<agent>:needs-human (ADR 0186).
 	CreateCommentWithProperties(ctx context.Context, issueIDOrKey, body string, properties []jira.CommentProperty) (*jira.Comment, error)
 	GetMyself(ctx context.Context) (*jira.User, error)
+	// GetIssueFieldValues reads the raw values of fieldIDs of an issue,
+	// for the ADR 0176 repository field of shared Jira projects.
+	GetIssueFieldValues(ctx context.Context, issueIDOrKey string, fieldIDs ...string) (*jira.IssueFieldValues, error)
 	// GetProjectRoleActors returns direct users and group assignments per
 	// role without enumerating group members (no pagination cap).
 	GetProjectRoleActors(ctx context.Context, projectKey string) (map[string]jira.ProjectRoleActors, error)
@@ -139,6 +142,12 @@ type Options struct {
 	// of dispatched state.labels, and do not count toward the ADR 0172
 	// limit on bot label additions. False keeps today's behaviour.
 	SharedJira bool
+
+	// RepositoryURLField is the ID of the Jira URL field that holds an
+	// issue's repository under ADR 0176 (for example customfield_10933).
+	// With SharedJira, a repository named there is the code target when no
+	// person set force-target: (ADR 0186 item 4). Empty means no field.
+	RepositoryURLField string
 }
 
 // Values of Authorization.Labels. They match the config package's
