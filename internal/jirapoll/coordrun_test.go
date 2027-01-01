@@ -464,3 +464,32 @@ func TestStepCandidates_ByRequest(t *testing.T) {
 		t.Errorf("ConfirmTurn() a minute before the lease ends = %+v, %v; want held", lease, err)
 	}
 }
+
+// A triage step that waited for the repo-finder step starts when that step
+// ended (triage:start): the repo-finder lead turn before it belongs to the
+// other step, and does not end the triage step's lease.
+func TestCheckLease_WaitedStepStart(t *testing.T) {
+	f := newLeaseFixture(t)
+	f.request = f.now.Add(-3 * time.Hour)
+	finderLead := label(coordLead, selfRepo)
+	f.mc.changelog["PROJ-1"] = []jira.ChangelogEntry{
+		labelAdd("100", coordPerson, f.request, triageRequest),
+		labelAdd("101", coordSelf, f.now.Add(-100*time.Minute), finderLead),
+		labelRemove("102", coordSelf, f.now.Add(-90*time.Minute), finderLead),
+		labelAdd("103", coordSelf, f.leadAt, finderLead),
+	}
+	setHold(f.mc, "PROJ-1", agentTriage, f.request)
+	f.byDispatchTime() // the step's start comes from the holds
+	if lease := f.check(t); lease.Held {
+		t.Fatalf("without triage:start: lease = %+v, want the released repo-finder turn to end the step", lease)
+	}
+	setHold(f.mc, "PROJ-1", startKey(agentTriage), f.now.Add(-40*time.Minute))
+	if lease := f.check(t); !lease.Held {
+		t.Errorf("with triage:start: lease = %+v, want held", lease)
+	}
+	// A run whose dispatch names its turn carries the step's start.
+	f.turn = RunTurn{Request: f.now.Add(-40 * time.Minute), LeadAt: f.leadAt}
+	if lease := f.check(t); !lease.Held {
+		t.Errorf("turn from the dispatch: lease = %+v, want held", lease)
+	}
+}

@@ -87,6 +87,8 @@ tracker:                             # Issue tracker. At most one provider block
   #     query: 'labels = "fullsend"'  # JQL; always scoped to project
   #     max_dispatches_per_cycle: 100 # Dispatch records at which a poll cycle stops reading issues (1-250)
   #     backfill_window_hours: 24    # Hours of changes the poller searches and can replay (1-2,562,047)
+  #     shared_jira: false           # Coordinate with the other repositories that poll the same project (ADR 0186)
+  #     repository_url_field: customfield_10100 # Jira URL field naming an issue's code target (read only with shared_jira)
 
 # ── Authorization ────────────────────────────────────────────
 authorization:                       # Extra sources of permission for triggering agents
@@ -575,6 +577,7 @@ tracker:
       query: 'labels = "fullsend" AND statusCategory != Done'
       max_dispatches_per_cycle: 100
       backfill_window_hours: 24
+      shared_jira: false
 ```
 
 - **`tracker.jira.base_url`** — The Jira site URL. It must be an `https` URL
@@ -684,6 +687,27 @@ tracker:
   the upgrade. A config that declares `connections.jira` directly sets it as
   [`connections.jira.poll.backfill_window_hours`](#connections). See
   [Poll coordination](../guides/user/jira-integration.md#poll-coordination).
+- **`tracker.jira.poll.shared_jira`** — `true` makes this repository
+  coordinate, through labels on the issues, with the other repositories that
+  poll the same Jira project (ADR 0186): one lead repository triages each
+  issue, the `repo-finder` agent chooses the code targets, and the code agent
+  runs only in those targets. It defaults to `false`, which changes nothing.
+  It applies to every project this poller reads, and needs
+  `backfill_window_hours` of at least 24. Every repository that shares the
+  project must turn it on, use the same Jira account, and use the same
+  request labels. A CLI or reusable workflow without it rejects a config that
+  sets it, so upgrade every repository first. A config that declares
+  `connections.jira` directly sets it as
+  [`connections.jira.poll.shared_jira`](#connections). See
+  [Shared Jira projects](../guides/user/jira-integration.md#shared-jira-projects).
+- **`tracker.jira.poll.repository_url_field`** — The ID of the Jira custom
+  field that holds an issue's repository URL (ADR 0176), such as
+  `customfield_10100`. With `shared_jira`, a repository named there is the
+  issue's code target unless a person added `force-target:`. It is read only
+  with `shared_jira: true`: with `shared_jira` off it is ignored with a
+  warning, so turning `shared_jira` off is one edit. It is unset by default. A config that declares
+  `connections.jira` directly sets it as
+  [`connections.jira.poll.repository_url_field`](#connections).
 
 `base_url` and `project` are required once `base_url`, `api_url`, `project`,
 a nonempty `run_label`, or `poll` is set. A mapping that only selects Jira (`jira: {}`) or only sets
@@ -1391,8 +1415,11 @@ of the `vault_*` fields:
 - **`poll`** — Jira only. The `jira-poll` driver's limits, the replacement
   for the same keys under `tracker.jira.poll`, with the same bounds and
   defaults: `max_dispatches_per_cycle`, a whole number from 1 to 250 (default
-  100), and `backfill_window_hours`, a whole number of hours from 1 to
-  2,562,047 (default 24). [`tracker.jira`](#trackerjira-connection-and-polling-settings)
+  100), `backfill_window_hours`, a whole number of hours from 1 to
+  2,562,047 (default 24), `shared_jira` (default `false`; needs
+  `backfill_window_hours` of at least 24), and `repository_url_field`, a
+  Jira custom field ID such as `customfield_10100`, read only with
+  `shared_jira: true` (ignored with a warning otherwise). [`tracker.jira`](#trackerjira-connection-and-polling-settings)
   says what each one does. Any other key is rejected. The driver reads them
   from `connections.jira` (declared explicitly or translated from
   `tracker.jira.poll`). New after fullsend v0.59.0: a CLI or reusable
@@ -1488,7 +1515,8 @@ in memory into provider-named entries. Nothing is rewritten on disk:
   GitHub and GitLab blocks create no entity source. A Jira block also carries
   its `base_url` and `api_url`, its primary `project` stays an implicit
   creation grant, its `run_label` becomes `jira_agent_start_label`, and its
-  `poll.max_dispatches_per_cycle` and `poll.backfill_window_hours` become the
+  `poll.max_dispatches_per_cycle`, `poll.backfill_window_hours`,
+  `poll.shared_jira`, and `poll.repository_url_field` become the
   connection's `poll` keys of the same names. A
   Jira `base_url` or `api_url` that is not an https URL without credentials
   fails translation.

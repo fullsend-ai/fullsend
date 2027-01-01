@@ -100,13 +100,20 @@ type requestHolds map[string]time.Time
 // dispatched for.
 func runKey(agent string) string { return agent + ":run" }
 
-// holdKeys are the keys a stored hold may use: the agents whose requests a
-// hold can keep, and the run of a lead step.
-var holdKeys = []string{agentTriage, agentCode, runKey(agentTriage), agentRepoFinder, runKey(agentRepoFinder)}
+// startKey is the key that holds when a step of agent started, for a step
+// that waited for the other step: one step is open per issue, because a
+// lead: label names no step.
+func startKey(agent string) string { return agent + ":start" }
 
-// isRequestKey reports whether a requestHolds key holds a request, not a
-// run.
-func isRequestKey(key string) bool { return !strings.HasSuffix(key, ":run") }
+// holdKeys are the keys a stored hold may use: the agents whose requests a
+// hold can keep, the start and run of a lead step, and repo-finder's step,
+// whose hold is its start.
+var holdKeys = []string{agentTriage, agentCode, runKey(agentTriage), startKey(agentTriage), agentRepoFinder, runKey(agentRepoFinder)}
+
+// isRequestKey reports whether a requestHolds key holds a request that the
+// changelog replays: triage's or code's. A run, a step start and
+// repo-finder's step hold times that no request was made at.
+func isRequestKey(key string) bool { return key == agentTriage || key == agentCode }
 
 // earliest returns the earliest held request, zero when none is held.
 func (h requestHolds) earliest() time.Time {

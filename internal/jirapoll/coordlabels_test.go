@@ -403,3 +403,44 @@ func TestRunGitLabTarget_SharedJiraLabelsOutsideTransportBound(t *testing.T) {
 		}
 	}
 }
+
+// Without shared_jira, an added coordination label means a repository on
+// the project turned shared_jira on: the poller warns once per issue,
+// whoever added it, without the label's value, and dispatches as before. A
+// reserved prefix that is not a coordination label, or a removal, is not
+// mixed mode.
+func TestRunMixedModeWarns(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	secret := "candidate:github.com/acme/secret"
+	tests := []struct {
+		name   string
+		shared bool
+		log    []jira.ChangelogEntry
+		warn   bool
+	}{
+		{name: "own account adds coordination labels", log: []jira.ChangelogEntry{
+			labelAdd("100", coordSelf, now.Add(-10*time.Minute), secret),
+			labelAdd("101", coordSelf, now.Add(-9*time.Minute), "lead:github.com/acme/secret")}, warn: true},
+		{name: "another account", log: []jira.ChangelogEntry{labelAdd("100", coordOther, now.Add(-10*time.Minute), secret)}, warn: true},
+		{name: "a reserved prefix that is not a coordination label", log: []jira.ChangelogEntry{labelAdd("100", coordSelf, now.Add(-10*time.Minute), "candidate:not a repo")}},
+		{name: "a removal", log: []jira.ChangelogEntry{labelRemove("100", coordSelf, now.Add(-10*time.Minute), secret)}},
+		{name: "with shared_jira", shared: true, log: []jira.ChangelogEntry{labelAdd("100", coordSelf, now.Add(-10*time.Minute), secret)}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			logs := captureLog(t)
+			r := newCoordRun(t, tt.shared, []string{secret}, tt.log...)
+			r.run(t)
+			const want = "a candidate: label was added, so a repository polls project PROJ with shared_jira"
+			if got := strings.Count(logs.String(), "label was added, so a repository polls"); got != map[bool]int{true: 1}[tt.warn] {
+				t.Errorf("warned %d times, want %v:\n%s", got, tt.warn, logs.String())
+			}
+			if tt.warn && !strings.Contains(logs.String(), want) {
+				t.Errorf("log lacks %q:\n%s", want, logs.String())
+			}
+			if strings.Contains(logs.String(), "acme/secret") {
+				t.Errorf("log names the repository:\n%s", logs.String())
+			}
+		})
+	}
+}

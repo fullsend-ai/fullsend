@@ -126,10 +126,12 @@ func Apply(ctx context.Context, c JiraWriter, m Manifest, r Result) (Outcome, er
 	return out, comment(ctx, c, m, body, "targets")
 }
 
-// Verify re-checks a manifest read back from the workspace against what the
-// host sees now, so a manifest changed after the snapshot step cannot widen
-// what Apply does: a candidate the step does not list is dropped, and a
-// candidate stays public only when vis still reports it public.
+// Verify re-checks a manifest read back from the workspace against what may
+// have changed on Jira and the forge since the snapshot: a candidate the
+// step no longer lists is dropped, and a candidate stays public only when
+// vis still reports it public. Readable is the snapshot's own record and is
+// not checked again: the sandbox receives only copies of the workspace
+// files (host_files), so the agent cannot change the host's manifest.
 func Verify(ctx context.Context, m Manifest, candidates []string, vis func(context.Context, string) jirapoll.Visibility) Manifest {
 	// A candidate that was not public in the snapshot keeps the reason
 	// unquoted even after it leaves the step.

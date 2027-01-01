@@ -24,6 +24,7 @@ import (
 	"github.com/fullsend-ai/fullsend/internal/jirapoll"
 	"github.com/fullsend-ai/fullsend/internal/normevent"
 	"github.com/fullsend-ai/fullsend/internal/poll"
+	"github.com/fullsend-ai/fullsend/internal/repos"
 	"github.com/fullsend-ai/fullsend/internal/ui"
 )
 
@@ -232,7 +233,18 @@ func runJiraPoll(cmd *cobra.Command, jiraURL, jiraProject, jqlOverride, targetRe
 		return fmt.Errorf("build CEL matcher: %w", err)
 	}
 
-	poller := jirapoll.New(jiraClient, matcher, jiraPollGitHubOptions(args, matcher, dispatcher, os.Getenv))
+	opts := jiraPollGitHubOptions(args, matcher, dispatcher, os.Getenv)
+	if opts.SharedJira {
+		// Without a GitHub client every visibility is unknown, which
+		// fails safe: names stay withheld and repo-finder is led only
+		// where every candidate is known to be public.
+		if fc, err := clients.forge(); err != nil {
+			log.Printf("WARNING: shared_jira cannot read repository visibility from GitHub (%v); every repository's visibility counts as unknown (ADR 0186)", redactFeedback(err.Error(), nil))
+		} else if opts.RepoVisibility, err = jiraPollVisibility(jirapoll.RunTarget{Forge: jirapoll.TargetForgeGitHub, Repo: args.targetRepo}, repos.ForgeGitHub, fc); err != nil {
+			return err
+		}
+	}
+	poller := jirapoll.New(jiraClient, matcher, opts)
 	return poller.Run(cmd.Context())
 }
 
@@ -419,6 +431,10 @@ type jiraPollSettings struct {
 	// backfillWindow is the Jira connection's poll.backfill_window_hours, or
 	// its default, as a duration. It is a setting of the poller too.
 	backfillWindow time.Duration
+	// sharedJira and repositoryURLField are the Jira connection's
+	// poll.shared_jira and poll.repository_url_field (ADR 0186).
+	sharedJira         bool
+	repositoryURLField string
 }
 
 // loadJiraPollSettings resolves the Jira site, API gateway, project set, and
@@ -471,6 +487,8 @@ func loadJiraPollSettings(fullsendDir, jiraURL, jiraProject, jql string) (jiraPo
 	// connection, and JiraDiscoveryScope above returns the error of a
 	// tracker.jira block with out-of-range values.
 	maxDispatches, backfillHours := scope.Connection.JiraPollLimits()
+	shared, repositoryURLField := scope.Connection.JiraSharedPoll()
+	repositoryURLField = warnSharedJiraPoll(shared, repositoryURLField, scope.Query)
 	return jiraPollSettings{
 		baseURL:  scope.Connection.BaseURL,
 		apiURL:   scope.Connection.EffectiveAPIURL(),
@@ -481,7 +499,33 @@ func loadJiraPollSettings(fullsendDir, jiraURL, jiraProject, jql string) (jiraPo
 
 		maxDispatches:  maxDispatches,
 		backfillWindow: time.Duration(backfillHours) * time.Hour,
+
+		sharedJira:         shared,
+		repositoryURLField: repositoryURLField,
 	}, nil
+}
+
+// jqlLabelsRe matches a JQL query that reads the labels field.
+var jqlLabelsRe = regexp.MustCompile(`(?i)\blabels\b`)
+
+// warnSharedJiraPoll logs the WARNINGs for a shared_jira setup that runs
+// but does not work as ADR 0186 requires, and returns the repository field
+// the poller reads: none with shared_jira off. A repository field left set
+// with shared_jira off is ignored, so a rollback is one edit. With
+// shared_jira on, a query that reads labels may require the request label,
+// and a repository that polls after a faster one removed it then never
+// registers: the query must find the issue without it.
+func warnSharedJiraPoll(shared bool, repositoryURLField, query string) string {
+	if !shared {
+		if repositoryURLField != "" {
+			log.Printf("WARNING: poll.repository_url_field is ignored while shared_jira is off (ADR 0186)")
+		}
+		return ""
+	}
+	if jqlLabelsRe.MatchString(query) {
+		log.Printf("WARNING: with shared_jira, the poll query must find issues without the request label, but it reads labels: a repository that polls after another removed the label never registers for the issue; see \"Shared Jira projects\" in the Jira integration guide (ADR 0186)")
+	}
+	return repositoryURLField
 }
 
 // checkJiraPollScope refuses an enabled discovery scope that the poller
@@ -817,6 +861,9 @@ func jiraPollOptions(args jiraPollArgs, matcher *celMatcher, getenv func(string)
 
 		MaxDispatchesPerCycle:   args.jira.maxDispatches,
 		FirstPollBackfillWindow: args.jira.backfillWindow,
+
+		SharedJira:         args.jira.sharedJira,
+		RepositoryURLField: args.jira.repositoryURLField,
 
 		Authorization: jiraPollAuthorization(matcher.jiraAuth, getenv),
 	}

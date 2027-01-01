@@ -243,7 +243,13 @@ ignored. The poller's per-cycle dispatch limit and backfill window are
 (default 100), and `connections.jira.poll.backfill_window_hours`, a whole
 number of hours from 1 to 2,562,047 (default 24);
 [ADR 0085](../../../ADRs/0085-serve-every-changed-jira-issue.md) describes
-both. `poll` is valid only on a `jira` connection. The binding rules for
+both. `connections.jira.poll.shared_jira` (default `false`) turns on the
+coordination of repositories that share a Jira project through labels (ADR
+0186), and MUST be refused with a `backfill_window_hours` below 24.
+`connections.jira.poll.repository_url_field` names the Jira custom field
+(`customfield_<digits>`) that holds an issue's repository URL (ADR 0176); it
+MAY be set with `shared_jira` off, and is then ignored. `poll` is valid only on a `jira`
+connection. The binding rules for
 entity-driven discovery and execution are unchanged.
 
 ### Native sources and reserved names
@@ -705,8 +711,9 @@ creation policy; they MUST NOT be copied to another provider-default
 connection. GitHub and GitLab blocks create no entity source. A complete Jira
 block also creates the `jira` entity source on `connections.jira`, its
 `run_label` becomes `connections.jira.jira_agent_start_label`, and its
-`poll.max_dispatches_per_cycle` and `poll.backfill_window_hours` become the
-same keys under `connections.jira.poll`. A provider-only
+`poll.max_dispatches_per_cycle`, `poll.backfill_window_hours`,
+`poll.shared_jira`, and `poll.repository_url_field` become the same keys
+under `connections.jira.poll`. A provider-only
 block does not create a discovery scope. Effective-config inspection MUST
 distinguish translated entries from explicit ones, report the layer that set
 the effective `tracker` block, show compatibility-only command defaults, and
@@ -894,8 +901,9 @@ Implementations MUST cover at least these observable cases:
   or turned into an entity source. Provider-only Jira entries follow the same
   rule, `tracker.jira.run_label` becomes
   `connections.jira.jira_agent_start_label`, and
-  `tracker.jira.poll.max_dispatches_per_cycle` and
-  `tracker.jira.poll.backfill_window_hours` become the same keys under
+  `tracker.jira.poll.max_dispatches_per_cycle`,
+  `tracker.jira.poll.backfill_window_hours`, `tracker.jira.poll.shared_jira`,
+  and `tracker.jira.poll.repository_url_field` become the same keys under
   `connections.jira.poll`. Legacy `tracker` combined with
   entity connections or `entity_sources` fails validation, including across
   layers; Vault-only connections may coexist. Standalone invocations without

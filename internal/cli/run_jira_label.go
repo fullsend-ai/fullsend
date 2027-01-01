@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/fullsend-ai/fullsend/internal/normevent"
+	"github.com/fullsend-ai/fullsend/internal/repofinder"
 	"github.com/fullsend-ai/fullsend/internal/ui"
 )
 
@@ -56,8 +57,10 @@ func addJiraRunLabel(ctx context.Context, jc jiraConn, opts statusOpts, printer 
 // again asks again. Other labels and the run label stay. Like addJiraRunLabel
 // it is best effort: a failure is a warning and the run goes on. A label left
 // on starts no second run, because the poller reacts to a label being added,
-// not to a label being present.
-func removeJiraRequestLabel(ctx context.Context, jc jiraConn, opts statusOpts, event map[string]any, printer *ui.Printer) {
+// not to a label being present. A repo-finder run (ADR 0186) starts from
+// a code request it does not answer: the label stays for the code run that
+// starts once targets are set.
+func removeJiraRequestLabel(ctx context.Context, jc jiraConn, agentName string, opts statusOpts, event map[string]any, printer *ui.Printer) {
 	if extractMapString(event, "source", "system") != string(normevent.SystemJira) ||
 		extractMapString(event, "transition", "kind") != string(normevent.TransitionLabelChanged) ||
 		extractMapString(event, "transition", "label", "action") != "added" {
@@ -65,6 +68,10 @@ func removeJiraRequestLabel(ctx context.Context, jc jiraConn, opts statusOpts, e
 	}
 	label := extractMapString(event, "transition", "label", "name")
 	if label == "" {
+		return
+	}
+	if agentName == repofinder.Agent {
+		printer.StepInfo(fmt.Sprintf("Jira request label %q stays on the issue: repo-finder chooses where code runs, and code answers the request", label))
 		return
 	}
 	left := fmt.Sprintf("Jira request label %q left on the issue: ", label)

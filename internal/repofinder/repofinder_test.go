@@ -270,14 +270,14 @@ func TestSnapshot_WriteErrors(t *testing.T) {
 type fakeJira struct {
 	labels   []string
 	added    []string
+	removed  []string
 	comments []string
 	props    []jira.CommentProperty
+	rmErr    error
 	issueErr error
 	nilIssue bool
 	addErr   error
 	commErr  error
-	removed  []string
-	rmErr    error
 	writes   []string // every label write and comment, in order
 }
 
@@ -375,6 +375,9 @@ func TestApply_NoTargetStops(t *testing.T) {
 	f = &fakeJira{labels: []string{"FS:repo-finder:needs-human"}}
 	if _, err := Apply(context.Background(), f, manifest, Result{}); err != nil || !slices.Equal(f.writes, []string{"comment", "-FS:repo-finder:needs-human", "+fs:repo-finder:needs-human"}) {
 		t.Errorf("label present: err %v, writes %v", err, f.writes)
+	}
+	if !slices.Equal(f.removed, []string{"FS:repo-finder:needs-human"}) {
+		t.Errorf("label present: removed %v, want it removed before it is added again", f.removed)
 	}
 }
 

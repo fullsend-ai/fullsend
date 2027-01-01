@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/url"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/fullsend-ai/fullsend/internal/config"
@@ -16,12 +18,25 @@ import (
 	"github.com/fullsend-ai/fullsend/internal/ui"
 )
 
-// sharedJiraEnabled reports whether the run's Jira project is shared by
-// several repositories that coordinate through labels (ADR 0186). It stays
-// false until the shared_jira setting is wired, so no run checks a lease
-// before then. Once wired, it must report true when it cannot tell, such as
-// for a connection that failed to resolve, so confirmJiraLease fails closed.
-var sharedJiraEnabled = func(jiraConn) bool { return false }
+// sharedJiraEnabled reports whether the run's Jira connection polls with
+// shared_jira, so its projects are shared by repositories that coordinate
+// through labels (ADR 0186). The setting applies to every project the
+// connection's poller reads. A config with no connections.jira has no
+// poller that could share a project. A connection that failed to resolve
+// otherwise reports true: it cannot be told apart from a shared one, so
+// the run fails closed (confirmJiraLease refuses its post-script with the
+// config error, and the issues commands refuse coordination labels).
+// Tests replace it.
+var sharedJiraEnabled = func(jc jiraConn) bool {
+	if errors.Is(jc.err, config.ErrJiraConnectionNotConfigured) {
+		return false
+	}
+	if jc.err != nil {
+		return true
+	}
+	shared, _ := jc.conn.JiraSharedPoll()
+	return shared
+}
 
 // sharedJiraEnv is set to 1 for the run's scripts in a shared Jira project,
 // where the agents' label guard reserves the coordination label prefixes.
@@ -120,13 +135,7 @@ func jiraRunTarget(opts statusOpts, forgePlatform string) (jirapoll.RunTarget, s
 		target.Forge = jirapoll.TargetForgeGitHub
 	case repos.ForgeGitLab:
 		target.Forge = jirapoll.TargetForgeGitLab
-		// The poller's --gitlab-url defaults to gitlab.com, and so does the
-		// run's GitLab client when no URL is set.
-		raw, _ := gl.ResolveBaseURL("")
-		if raw == "" {
-			raw = gitLabDefaultURL
-		}
-		u, err := normalizeJiraGitLabURL(raw)
+		u, err := normalizeJiraGitLabURL(jiraGitLabInstanceURL(os.Getenv))
 		if err != nil {
 			return jirapoll.RunTarget{}, err.Error()
 		}
@@ -135,6 +144,53 @@ func jiraRunTarget(opts statusOpts, forgePlatform string) (jirapoll.RunTarget, s
 		return jirapoll.RunTarget{}, fmt.Sprintf("shared Jira projects do not support forge %q", forgePlatform)
 	}
 	return target, ""
+}
+
+// jiraGitLabInstanceURL returns the GitLab instance URL a run names its
+// repository with in a shared Jira project, as its poller does. The agent
+// job exports FULLSEND_PINNED_GITLAB_URL, the pinned job identity's
+// instance, which run-poll-job.sh passes the poller as --gitlab-url. Without
+// it, the URL the run's GitLab client uses stands in, without the /api/v4
+// suffix an API URL carries, and gitlab.com when none is set, the poller's
+// default.
+func jiraGitLabInstanceURL(getenv func(string) string) string {
+	raw := firstEnv(getenv, append([]string{"FULLSEND_PINNED_GITLAB_URL"}, gl.URLEnvVars...)...)
+	if raw == "" {
+		return gitLabDefaultURL
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return raw // normalizeJiraGitLabURL rejects it
+	}
+	// Everything from an /api/v4 path segment on is the API, not the
+	// instance.
+	segments := strings.Split(u.Path, "/")
+	for i := 0; i+1 < len(segments); i++ {
+		if strings.EqualFold(segments[i], "api") && strings.EqualFold(segments[i+1], "v4") {
+			u.Path = strings.Join(segments[:i], "/")
+			u.RawPath = ""
+			break
+		}
+	}
+	return strings.TrimRight(u.String(), "/")
+}
+
+// releaseJiraLeaseWithoutPostScript finishes, after a lead agent with no
+// post-script succeeded, the shared Jira step it ran (ADR 0186): such a
+// harness writes nothing after the sandbox, so its success finishes the
+// step and its lease is released, as finish does after a post-script. A
+// failed run, or one that no longer holds the lease of turn, the turn it
+// was dispatched for, leaves the lease to run out as a failed turn.
+func releaseJiraLeaseWithoutPostScript(ctx context.Context, jc jiraConn, agentName string, opts statusOpts, forgePlatform string, turn jirapoll.RunTurn, runErr error, printer *ui.Printer) {
+	if runErr != nil {
+		return
+	}
+	lease, refusal := confirmJiraLease(ctx, jc, agentName, opts, forgePlatform, turn, time.Now())
+	if refusal != "" {
+		printer.StepWarn("The Jira lead lease is not released: " + refusal)
+		return
+	}
+	lease.finish(ctx, true, printer)
 }
 
 // finish ends the run's lease once its post-script succeeded. Only a run

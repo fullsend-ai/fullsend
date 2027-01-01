@@ -123,10 +123,21 @@ type JiraConnectionPoll struct {
 	// BackfillWindowHours is the length of the poller's backfill window in
 	// hours; nil means DefaultJiraPollBackfillWindowHours.
 	BackfillWindowHours *int `yaml:"backfill_window_hours,omitempty"`
+	// SharedJira turns on coordination, through labels, with the other
+	// repositories that poll the same Jira projects (ADR 0186): one lead
+	// repository triages an issue and code runs only in its targets. It
+	// applies to every project this poller reads, and needs a backfill
+	// window of at least MinSharedJiraBackfillWindowHours.
+	SharedJira bool `yaml:"shared_jira,omitempty"`
+	// RepositoryURLField is the ID of the Jira custom field that holds an
+	// issue's repository URL (ADR 0176), such as customfield_10100. With
+	// shared_jira, a repository named there is the issue's code target
+	// unless a person set force-target:. Empty means none is read.
+	RepositoryURLField string `yaml:"repository_url_field,omitempty"`
 }
 
 // jiraConnectionPollKeys are the keys accepted in connections.<name>.poll.
-var jiraConnectionPollKeys = map[string]bool{"max_dispatches_per_cycle": true, "backfill_window_hours": true}
+var jiraConnectionPollKeys = map[string]bool{"max_dispatches_per_cycle": true, "backfill_window_hours": true, "shared_jira": true, "repository_url_field": true}
 
 // jiraConnectionPollPlain has JiraConnectionPoll's fields but not its
 // UnmarshalYAML, so it can be decoded without recursion.
@@ -164,7 +175,7 @@ func (p *JiraConnectionPoll) clone() *JiraConnectionPoll {
 	if p == nil {
 		return nil
 	}
-	out := &JiraConnectionPoll{}
+	out := &JiraConnectionPoll{SharedJira: p.SharedJira, RepositoryURLField: p.RepositoryURLField}
 	if p.MaxDispatchesPerCycle != nil {
 		limit := *p.MaxDispatchesPerCycle
 		out.MaxDispatchesPerCycle = &limit
@@ -385,6 +396,9 @@ func validateEntityConnection(name, kind string, c SecretConnection) error {
 		}
 		limit, hours := c.Poll.limits()
 		if err := validateJiraPollLimits("connections."+name+": poll", limit, hours); err != nil {
+			return err
+		}
+		if err := validateJiraSharedPoll("connections."+name+": poll", c.Poll.SharedJira, hours, c.Poll.RepositoryURLField); err != nil {
 			return err
 		}
 	}
@@ -794,6 +808,15 @@ func (c ResolvedConnection) JiraPollLimits() (maxDispatches, backfillHours int) 
 	return c.Poll.limits()
 }
 
+// JiraSharedPoll returns a Jira connection's poll.shared_jira and
+// poll.repository_url_field (ADR 0186).
+func (c ResolvedConnection) JiraSharedPoll() (shared bool, repositoryURLField string) {
+	if c.Poll == nil {
+		return false, ""
+	}
+	return c.Poll.SharedJira, c.Poll.RepositoryURLField
+}
+
 // ResolvedEntitySource is an effective entity source.
 type ResolvedEntitySource struct {
 	Name         string
@@ -1068,8 +1091,9 @@ func (ec *EntityConfig) translateLegacyTracker(t *TrackingConfig) error {
 			return fmt.Errorf("cannot translate tracker.jira to connections.%s without changing its endpoint: %w", ConnectionKindJira, err)
 		}
 		conn.BaseURL, conn.APIURL, conn.JiraAgentStartLabel = j.BaseURL, j.APIURL, j.RunLabel
-		if p := j.Poll; p != nil && (p.MaxDispatchesPerCycle != nil || p.BackfillWindowHours != nil) {
-			conn.Poll = (&JiraConnectionPoll{MaxDispatchesPerCycle: p.MaxDispatchesPerCycle, BackfillWindowHours: p.BackfillWindowHours}).clone()
+		if p := j.Poll; p != nil && (p.MaxDispatchesPerCycle != nil || p.BackfillWindowHours != nil || p.SharedJira || p.RepositoryURLField != "") {
+			conn.Poll = (&JiraConnectionPoll{MaxDispatchesPerCycle: p.MaxDispatchesPerCycle, BackfillWindowHours: p.BackfillWindowHours,
+				SharedJira: p.SharedJira, RepositoryURLField: p.RepositoryURLField}).clone()
 		}
 		ec.LegacyCommandDefault.Project = j.Project
 		projects := cloneStringSlice(j.AllowedTargets.Projects)

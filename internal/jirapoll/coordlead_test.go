@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -33,11 +34,12 @@ func TestEvalStep(t *testing.T) {
 	tests := []struct {
 		name       string
 		leads      []leadTurn
-		needsHuman map[string]time.Time
+		needsHuman map[string][]time.Time
 		now        time.Time
 		want       stepState
 		wantFailed int
 		overdue    bool
+		ended      time.Time // checked when set
 	}{
 		{name: "registration open", now: request.Add(5 * time.Minute), want: stepRegistering},
 		{name: "free once registration closes", now: open, want: stepFree},
@@ -54,9 +56,10 @@ func TestEvalStep(t *testing.T) {
 		{name: "a release after a failed turn", leads: []leadTurn{turn(otherRepo, 0, 0, false), turn(selfRepo, leaseDuration+time.Minute, 5*time.Minute, true)}, now: open.Add(leaseDuration + 10*time.Minute), want: stepDone, wantFailed: 1},
 		{name: "four failed turns", leads: failedTurns(4), now: open.Add(4 * (leaseDuration + time.Minute)), want: stepFree, wantFailed: 4},
 		{name: "five failed turns", leads: failedTurns(5), now: open.Add(6 * (leaseDuration + time.Minute)), want: stepExhausted, wantFailed: 5},
-		{name: "needs-human after the request stops it", needsHuman: map[string]time.Time{agentTriage: request.Add(time.Minute)}, now: open, want: stepStopped},
-		{name: "needs-human before the request does not", needsHuman: map[string]time.Time{agentTriage: request.Add(-time.Minute)}, now: open, want: stepFree},
-		{name: "another agent's needs-human does not", needsHuman: map[string]time.Time{agentCode: request.Add(time.Minute)}, now: open, want: stepFree},
+		{name: "needs-human after the request stops it", needsHuman: map[string][]time.Time{agentTriage: {request.Add(time.Minute)}}, now: open, want: stepStopped},
+		{name: "needs-human before the request does not", needsHuman: map[string][]time.Time{agentTriage: {request.Add(-time.Minute)}}, now: open, want: stepFree},
+		{name: "another agent's needs-human does not", needsHuman: map[string][]time.Time{agentCode: {request.Add(time.Minute)}}, now: open, want: stepFree},
+		{name: "the first needs-human after the request is the stop", needsHuman: map[string][]time.Time{agentTriage: {request.Add(-time.Minute), request.Add(time.Minute), request.Add(5 * time.Minute)}}, now: open, want: stepStopped, ended: request.Add(time.Minute)},
 		{name: "overdue: no lead for a lease after registration", now: open.Add(leaseDuration), want: stepFree, overdue: true},
 		{name: "overdue: no lead for a lease after the last one", leads: []leadTurn{turn(otherRepo, 0, 0, false)}, now: open.Add(2 * leaseDuration), want: stepFree, wantFailed: 1, overdue: true},
 	}
@@ -66,6 +69,9 @@ func TestEvalStep(t *testing.T) {
 			v := evalStep(st, agentTriage, request, tt.now, selfRepo)
 			if v.state != tt.want || v.failed != tt.wantFailed || v.overdue != tt.overdue {
 				t.Errorf("evalStep = state %d, failed %d, overdue %v; want %d, %d, %v", v.state, v.failed, v.overdue, tt.want, tt.wantFailed, tt.overdue)
+			}
+			if !tt.ended.IsZero() && !v.ended.Equal(tt.ended) {
+				t.Errorf("evalStep ended = %v, want %v", v.ended, tt.ended)
 			}
 			if v.state == stepExhausted && v.reason == "" {
 				t.Error("an exhausted step gives no reason")
@@ -213,9 +219,7 @@ func TestRunSharedJira_TriageStep(t *testing.T) {
 		commentErr  error
 	}{
 		{name: "free and registered: takes the lead", log: []jira.ChangelogEntry{registered}, wantHeld: true, wantAdd: []string{"PROJ-1 " + ownLead}},
-		// A stop keeps the step until its needs-human label is recorded,
-		// so the repository registers for it meanwhile.
-		{name: "free, not registered, overdue: stops", wantHeld: true, wantAdd: []string{"PROJ-1 " + ownCandidate, "PROJ-1 fs:triage:needs-human"}, wantComment: true, wantLog: "no eligible repository took the lead"},
+		{name: "free, not registered, overdue: stops", wantHeld: true, wantAdd: []string{"PROJ-1 fs:triage:needs-human"}, wantComment: true, wantLog: "no eligible repository took the lead"},
 		{name: "another repository leads", log: []jira.ChangelogEntry{registered, lead("200", otherLead, now.Add(-10*time.Minute))}, labels: []string{otherLead}, wantHeld: true},
 		{name: "a challenger withdraws", log: []jira.ChangelogEntry{registered, lead("200", otherLead, now.Add(-10*time.Minute)), lead("201", ownLead, now.Add(-9*time.Minute))},
 			labels: []string{otherLead, ownLead}, wantHeld: true, wantRemove: []string{"PROJ-1 " + ownLead}},
@@ -326,33 +330,25 @@ func stopComment(author jira.User, step time.Time) jira.Comment {
 }
 
 // A triage step still open at the end of the backfill window stops for a
-// person: the comment goes first, then the label, and the step ends once a
-// later cycle finds the stop recorded.
+// person.
 func TestRunSharedJira_ExpiredTriageHoldStops(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	old := now.Add(-30 * time.Hour)
-	r := newTriageRun(t, []string{triageRequest, ownCandidate},
+	r := newTargetRun(t, true, []string{triageRequest, ownCandidate},
 		labelAdd("90", coordSelf, old.Add(time.Minute), ownCandidate),
 		labelAdd("100", coordPerson, old, triageRequest))
 	r.p.opts.FirstPollBackfillWindow = 24 * time.Hour
 	setLastCheck(r.mc, "PROJ-1", "acme", "platform", now.Add(-time.Minute))
 	setHold(r.mc, "PROJ-1", agentTriage, old)
-	r.cycle(t)
+	r.run(t)
 	if !slices.Contains(r.mc.addedLabels, "PROJ-1 fs:triage:needs-human") || len(r.mc.postedComments) != 1 {
 		t.Errorf("added %v, posted %d comments; want needs-human with a comment", r.mc.addedLabels, len(r.mc.postedComments))
 	}
 	if c := r.mc.postedComments; len(c) == 1 && !strings.Contains(c[0].body, "backfill window") {
 		t.Errorf("comment = %q", c[0].body)
 	}
-	if _, held := storedHolds(t, r.mc, "PROJ-1")[agentTriage]; !held {
-		t.Error("the stopped step ended before its stop was recorded")
-	}
-	r.cycle(t)
 	if _, held := storedHolds(t, r.mc, "PROJ-1")[agentTriage]; held {
-		t.Error("expired triage hold kept after the stop was recorded")
-	}
-	if len(r.mc.postedComments) != 0 || slices.Contains(r.mc.addedLabels, "PROJ-1 fs:triage:needs-human") {
-		t.Errorf("stopped again: added %v, posted %d comments", r.mc.addedLabels, len(r.mc.postedComments))
+		t.Error("expired triage hold kept")
 	}
 }
 
@@ -477,15 +473,24 @@ func TestRunSharedJira_NeedsADayOfBackfill(t *testing.T) {
 }
 
 // A stop whose label write failed is made again in the next cycle, without
-// explaining the step a second time.
+// explaining the step a second time; the step ends once the stop is in the
+// changelog.
 func TestRunSharedJira_FailedStopLabelIsRetried(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
-	old := now.Add(-30 * time.Hour)
-	r := newTriageRun(t, []string{triageRequest, ownCandidate},
-		labelAdd("90", coordSelf, old.Add(time.Minute), ownCandidate),
-		labelAdd("100", coordPerson, old, triageRequest))
+	request := now.Add(-10 * time.Hour)
+	otherLead := "lead:" + otherRepo
+	log := []jira.ChangelogEntry{
+		labelAdd("90", coordSelf, request.Add(time.Minute), ownCandidate),
+		labelAdd("100", coordPerson, request, triageRequest),
+	}
+	open := request.Add(registrationWindow)
+	for i := range 5 {
+		at := open.Add(time.Duration(i) * (leaseDuration/3 + time.Minute))
+		log = append(log, labelAdd(fmt.Sprint(300+i), coordSelf, at, otherLead), labelRemove(fmt.Sprint(400+i), coordOther, at.Add(time.Minute), otherLead))
+	}
+	r := newTriageRun(t, []string{triageRequest, ownCandidate}, log...)
 	setLastCheck(r.mc, "PROJ-1", "acme", "platform", now.Add(-time.Minute))
-	setHold(r.mc, "PROJ-1", agentTriage, old)
+	setHold(r.mc, "PROJ-1", agentTriage, request)
 	r.mc.addLabelErr = errors.New("jira api: 500")
 	r.cycle(t)
 	if len(r.mc.postedComments) != 1 || slices.Contains(r.labels(), "fs:triage:needs-human") {
@@ -531,11 +536,11 @@ func TestRunSharedJira_ExpiryOpensNoNewStep(t *testing.T) {
 	setHold(r.mc, "PROJ-1", agentTriage, old)
 	setHold(r.mc, "PROJ-1", runKey(agentTriage), now.Add(-3*time.Hour))
 	r.run(t)
-	if holds := storedHolds(t, r.mc, "PROJ-1"); len(holds) != 1 || holds[agentTriage] != formatHold(old) {
-		t.Errorf("holds = %v, want only the stopped step's request, until the stop is recorded", holds)
+	if holds := storedHolds(t, r.mc, "PROJ-1"); len(holds) != 0 {
+		t.Errorf("holds = %v, want the stopped step's request and run released", holds)
 	}
 	if len(r.p.dispatches) != 0 {
-		t.Errorf("dispatched %v", dispatchedAgents(r.p))
+		t.Errorf("dispatched %v; this cycle's request belongs to the stopped step", dispatchedAgents(r.p))
 	}
 }
 
@@ -688,7 +693,7 @@ func TestRunSharedJira_StrayRunIsDropped(t *testing.T) {
 func TestPostStopComments_Blocked(t *testing.T) {
 	r := newTargetRun(t, true, nil)
 	pc := pendingCheckpoint{issueKey: "PROJ-1"}
-	r.p.stopStep(&pc, jira.Issue{Key: "PROJ-1"}, agentTriage, time.Now(), "a reason")
+	r.p.stopStep(&pc, jira.Issue{Key: "PROJ-1"}, nil, agentTriage, time.Now(), "a reason")
 	r.mc.commentErr["PROJ-1"] = errors.New("jira api: 500")
 	logs := captureLog(t)
 	if got := r.p.postStopComments(context.Background(), pc); !got["fs:triage:needs-human"] || len(r.mc.postedComments) != 0 {

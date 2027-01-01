@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -161,7 +162,7 @@ func (p *Poller) writeCoordLabels(ctx context.Context, pending, committed []pend
 			if w.afterCommit && !done[pc.issueKey] {
 				continue
 			}
-			if w.label != "" && blocked[w.label] {
+			if w.label != "" && blocked[strings.ToLower(w.label)] {
 				continue
 			}
 			label := w.label
@@ -222,8 +223,8 @@ func (p *Poller) writeCoordLabels(ctx context.Context, pending, committed []pend
 
 // postStopComments posts the stop comments of pc (see stopStep) before
 // their labels are written, and returns the labels not to write: those
-// whose comment could not be posted, so the stop is not recorded without
-// its explanation and the next cycle makes it again. A step the shared
+// whose comment could not be posted, lowercase, so the stop is not recorded
+// without its explanation and the next cycle makes it again. A step the shared
 // account already explained, by a comment that carries the step in
 // stopProperty, is not explained again.
 func (p *Poller) postStopComments(ctx context.Context, pc pendingCheckpoint) map[string]bool {
@@ -236,7 +237,7 @@ func (p *Poller) postStopComments(ctx context.Context, pc pendingCheckpoint) map
 		}
 		if ctx.Err() != nil {
 			log.Printf("WARNING: commenting on %s: no time was left (%v)", pc.issueKey, ctx.Err())
-			blocked[c.stopLabel] = true
+			blocked[strings.ToLower(c.stopLabel)] = true
 			continue
 		}
 		if !listed {
@@ -246,7 +247,7 @@ func (p *Poller) postStopComments(ctx context.Context, pc pendingCheckpoint) map
 			cancel()
 			if err != nil {
 				log.Printf("WARNING: listing the comments of %s to explain a stop failed: %v; the stop is made again next cycle", pc.issueKey, err)
-				blocked[c.stopLabel] = true
+				blocked[strings.ToLower(c.stopLabel)] = true
 				continue
 			}
 			listed = true
@@ -259,7 +260,7 @@ func (p *Poller) postStopComments(ctx context.Context, pc pendingCheckpoint) map
 		cancel()
 		if err != nil {
 			log.Printf("WARNING: commenting on %s failed: %v; %s is not added, and the stop is made again next cycle", pc.issueKey, err, c.stopLabel)
-			blocked[c.stopLabel] = true
+			blocked[strings.ToLower(c.stopLabel)] = true
 		}
 	}
 	return blocked
@@ -303,8 +304,9 @@ type targetSet struct {
 // with force-target:, else the repository in the ADR 0176 field, else those
 // the shared account named with target:. A field value that is not a
 // repository URL logs a WARNING and names no target, without falling back
-// to target:. A failed read of the field is an error, so the issue is read
-// again next cycle.
+// to target:. Only target: labels a released lead turn wrote count
+// (committedTargets). A failed read of the field is an error, so the issue
+// is read again next cycle.
 func (p *Poller) resolveTargets(ctx context.Context, issueKey string, st *coordState) (targetSet, error) {
 	if len(st.forceTargets) > 0 {
 		return targetSet{repos: keySet(st.forceTargets), source: "force-target:"}, nil
@@ -325,10 +327,29 @@ func (p *Poller) resolveTargets(ctx context.Context, issueKey string, st *coordS
 	case ok:
 		return targetSet{repos: map[string]bool{id: true}, source: "repository field"}, nil
 	}
-	if len(st.targets) > 0 {
-		return targetSet{repos: keySet(st.targets), source: "target:"}, nil
+	if committed := committedTargets(st); len(committed) > 0 {
+		return targetSet{repos: keySet(committed), source: "target:"}, nil
 	}
 	return targetSet{}, nil
+}
+
+// committedTargets returns the target: labels whose last addition a
+// finished lead turn made: one the shared account added between a lead:
+// label's addition and its release (ADR 0186 item 5). repo-finder's apply
+// writes the whole target set under its lease and the run releases only
+// after that, so a target: label written under a lease that is still
+// live, or that ended without a release, is not yet part of a choice:
+// nobody reads the set until its writer commits it.
+func committedTargets(st *coordState) map[string]time.Time {
+	out := map[string]time.Time{}
+	for repo, add := range st.targets {
+		if slices.ContainsFunc(st.leads, func(t leadTurn) bool {
+			return released(t) && !add.Before(t.addedAt) && !add.After(t.removedAt)
+		}) {
+			out[repo] = add
+		}
+	}
+	return out
 }
 
 func keySet(m map[string]time.Time) map[string]bool {
@@ -343,10 +364,11 @@ func keySet(m map[string]time.Time) map[string]bool {
 type codeOutcome int
 
 const (
-	codeNone      codeOutcome = iota // no code request among the records
-	codeWaiting                      // no code target yet, or an invalid repository field
-	codeElsewhere                    // targets are set and this repository is not one
-	codeHere                         // this repository is a code target
+	codeNone       codeOutcome = iota // no code request among the records
+	codeWaiting                       // an invalid repository field: a person must correct it
+	codeUntargeted                    // no code target yet: repo-finder chooses one
+	codeElsewhere                     // targets are set and this repository is not one
+	codeHere                          // this repository is a code target
 )
 
 // gateCodeRecords keeps a code record only when this repository is a code
@@ -372,7 +394,7 @@ func (p *Poller) gateCodeRecords(ctx context.Context, issueKey string, st *coord
 	case targets.source == "":
 		log.Printf("%s: a code request waits for a target; code runs only in repositories named by force-target:, the repository field or target: (ADR 0186)", issueKey)
 		warnUnholdable(issueKey, requestAt)
-		return withoutAgent(records, agentCode), codeWaiting, requestAt, nil
+		return withoutAgent(records, agentCode), codeUntargeted, requestAt, nil
 	case !targets.repos[p.selfRepoID]:
 		log.Printf("%s: this repository is not a code target (targets from %s), so the code request starts nothing here", issueKey, targets.source)
 		return withoutAgent(records, agentCode), codeElsewhere, requestAt, nil
@@ -394,6 +416,19 @@ func firstLabelAddedCode(records []issueRecord) *issueRecord {
 	return first
 }
 
+// labelAddedCode returns copies of the code records label additions made,
+// oldest first.
+func labelAddedCode(records []issueRecord) []issueRecord {
+	var out []issueRecord
+	for _, r := range records {
+		if isCodeRecord(r) && r.eventType == "label_changed" && r.labelAction == "added" {
+			out = append(out, r)
+		}
+	}
+	slices.SortStableFunc(out, func(a, b issueRecord) int { return a.at.Compare(b.at) })
+	return out
+}
+
 // warnUnholdable logs a WARNING when a code request that waits for a target
 // cannot be held: only a label addition stays in the changelog to be read
 // again, not, for example, the opened event of an issue created with the
@@ -412,13 +447,23 @@ func heldCodeDropped(gated []issueRecord, kept []DispatchRecord) bool {
 
 // planCandidate queues the write of this repository's candidate: label
 // (ADR 0186 item 2). The label is needed while this repository has a step
-// open for the issue, which is while it holds a request. A step that needs
+// open for the issue, which is while it holds a request or an open
+// repo-finder step. A step that needs
 // it registers the repository; once nothing needs it, the repository
 // removes it: after the commit when it dispatches code as a target, so a
 // failed commit keeps the label for the replay, and otherwise right away.
+// The hold of a step that stops this cycle registers nothing; a code
+// request that a stopped repo-finder step served stays held, and keeps the
+// repository registered, until a target is set or it expires.
 func (p *Poller) planCandidate(pc *pendingCheckpoint, st *coordState, code codeOutcome) {
 	_, registered := st.candidateAt(p.selfRepoID)
-	needed := !pc.holds.earliest().IsZero()
+	holds := pc.holds
+	if len(pc.stopping) > 0 && !registered {
+		holds = maps.Clone(pc.holds)
+		maps.DeleteFunc(holds, func(key string, _ time.Time) bool { return pc.stopping[key] })
+	}
+	_, finder := holds[agentRepoFinder]
+	needed := finder || !holds.earliest().IsZero()
 	switch {
 	case needed && !registered:
 		// A present candidate: label that another account added last is

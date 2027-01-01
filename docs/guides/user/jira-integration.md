@@ -2750,7 +2750,9 @@ Two more scaling limits:
 ## Multi-repo polling
 
 Multiple GitHub repos can poll the same Jira project. Each repo keeps its
-own checkpoint, but all repos see the same labels. If each request belongs
+own checkpoint, but all repos see the same labels. To let the repos share the
+project's issues instead of each acting on all of them, turn on
+[shared Jira projects](#shared-jira-projects). If each request belongs
 to one repo, give each repo a poll query that selects only its own issues.
 Use a Jira component or a repo-specific label to identify the repo.
 
@@ -2824,6 +2826,246 @@ However, more pollers against the same Jira project means more API calls per cyc
 - **Narrowing `tracker.jira.poll.query` per repo** to reduce candidate overlap. Use Jira Components or labels to segment the project (see the recommendation above), then scope each repo's query — e.g., `component = Frontend` or `labels = frontend` — so it skips issues that belong to other repos.
 - **Staggering cron schedules** so pollers from different repos don't hit the Jira API simultaneously. For example, offset each repo's schedule by one or two minutes.
 - **Monitoring Jira rate limits.** Jira Cloud uses points-based quotas, and multiple pollers multiply the cost. Watch for `429` responses in workflow logs — the poller retries with backoff, but sustained rate limiting slows all repos' cycles.
+
+## Shared Jira projects
+
+When several repositories poll the same Jira project, each one triages
+every issue it sees, and one code request can start the code agent in every
+repository. Set `poll.shared_jira: true` in every repository that shares the
+project, and the repositories coordinate through labels on the issue (ADR
+0186):
+
+- One repository, the **lead**, runs triage for each request.
+- If no repository is named as the code target, the lead runs the
+  `repo-finder` agent, which reads the candidate repositories and chooses
+  the targets.
+- The code agent runs only in the target repositories, and one code request
+  serves every target.
+
+```yaml
+tracker:
+  jira:
+    base_url: https://example.atlassian.net
+    project: PROJ
+    poll:
+      enabled: true
+      shared_jira: true
+      # Optional: the Jira URL field that names an issue's repository (ADR 0176).
+      repository_url_field: customfield_10100
+```
+
+A config that declares `connections.jira` sets the same keys under
+`connections.jira.poll`. See the
+[config reference](../../reference/config-reference.md#trackerjira-connection-and-polling-settings).
+
+### Requirements
+
+Every repository that shares the project must:
+
+- run a fullsend release that supports `shared_jira`. An older release
+  rejects the key, so its poll fails with a config error instead of
+  triaging every issue;
+- turn `shared_jira` on. A repository without it still triages every issue
+  it sees, and logs a WARNING when it sees a coordination label;
+- use the same Jira account, through the same `FULLSEND_JIRA_*`
+  credentials. A coordination label added by any other account is ignored;
+- use the same request labels, such as `ready-for-triage` and
+  `ready-to-code`, and the same `repository_url_field`, if one is set;
+- poll at least every 10 minutes, so it registers within the 15 minutes
+  after a request. Polling less often is not supported;
+- use a poll query that finds the issue without the request label. The
+  first repository to act may remove that label, and a repository whose
+  query requires it then never registers. With `shared_jira` on, the poll
+  logs a WARNING when its query reads `labels`;
+- keep `backfill_window_hours` at 24 or more. The default is 24;
+- if it is a private GitHub repository, let the other private candidates
+  read it, so that `repo-finder` can compare them (see
+  [Private repositories](#private-repositories)).
+
+This differs from the advice in [Multi-repo polling](#multi-repo-polling)
+to give each repository its own account: with `shared_jira`, the labels one
+repository adds are meant for the others.
+
+### The labels
+
+Fullsend's host code writes these labels with the shared Jira account. An
+agent's output never sets them, and `fullsend issues add-label` refuses
+them. Each one names a repository as `<host>/<path>` in lowercase, such as
+`github.com/acme/platform` or `gitlab.example.com/group/project`.
+
+| Label | Written by | Meaning |
+|---|---|---|
+| `candidate:<repo>` | each poller | This repository polls the issue and takes part in its steps. It comes off once the repository has nothing left to do. |
+| `lead:<repo>` | the poller that leads | This repository holds the lead for 75 minutes. The lead's run removes it when the step is done. |
+| `retry:<n>` | the poller that leads | Display only: how many lead turns failed. |
+| `target:<repo>` | `repo-finder` | The code agent runs in this repository. It counts once the lead that wrote it releases its lease, and stays until a person removes it. |
+| `force-target:<repo>` | a person | The code agent runs in this repository, whatever else is set. |
+| `fs:<agent>:needs-human` | fullsend or a person | The step stopped for a person. |
+
+### How a request is handled
+
+1. A request label is added. Every repository whose poll query sees the
+   issue adds its `candidate:` label within 15 minutes. A repository that
+   cannot add it does not move its checkpoint, so it reads the request
+   again on its next cycle.
+2. After those 15 minutes, a candidate adds its `lead:` label. The earliest
+   `lead:` added while no other lead is live wins. On a later cycle, the
+   lead dispatches the step's agent once, if the rest of its lease covers
+   the run.
+3. The dispatch names the lead turn it was made for: the step's request
+   and when the `lead:` label was added. Before the agent's post-script
+   writes anything, the run checks that this turn is still the live lease.
+   If it is not, the run writes nothing, so a run that starts late, or a
+   rerun, leaves a newer turn alone. Once the post-script succeeds, the run
+   removes its `lead:` label, and that ends the step.
+4. A lead turn whose lease runs out without that removal has failed, and
+   another candidate takes the next turn. After 5 failed turns, or when no
+   eligible repository takes the lead within one lease, fullsend adds
+   `fs:<agent>:needs-human` and posts a comment that says why. A step that
+   is not done within the backfill window stops the same way. The comment
+   is posted before the label, and is not posted twice.
+5. A run that fails in a way another turn cannot fix stops the step at
+   once, with the same label and comment: the agent's harness or
+   configuration cannot be resolved, Jira or the forge refuses the run's
+   credentials, or `repo-finder`'s output fails validation in every
+   iteration. Any other failure is a failed turn.
+
+A person can stop a step too, by adding `fs:<agent>:needs-human`.
+
+One step runs at a time on an issue, because a `lead:` label does not name
+its step. Steps open in the order of their requests in the changelog, so
+every candidate opens the same step, whenever it polls. A code request with
+no target waits for an open triage step, and a triage request waits for an
+open `repo-finder` step. The waiting step starts when the other one ends.
+
+### Code targets
+
+The code agent runs only in the repositories that the first of these
+names:
+
+1. `force-target:` labels that a person added;
+2. the repository in `repository_url_field`, if it is set and holds a
+   valid https URL;
+3. `target:` labels.
+
+If none of these names a target, the code request waits and the lead runs
+`repo-finder`. It reads the candidates, makes the `target:` labels match
+the repositories it chooses, removing any others, and comments on the
+issue. The targets count only once its run releases the lead, so no
+repository acts on part of a choice. Each target then dispatches the code
+agent from the original code request, so a slow target still runs after a
+faster one removed the request label.
+
+`target:` labels stay on the issue, so a later code request goes to the same
+targets without running `repo-finder` again. To change them, remove the
+`target:` labels, or add `force-target:`, which takes effect at once.
+
+If `repo-finder` finds no target, it adds `fs:repo-finder:needs-human`. To
+recover, add `force-target:<host>/<path>`. The held code request then runs
+in that repository, if it is still within the backfill window; after that,
+add the code request label again.
+
+An invalid value in `repository_url_field` blocks code until a person
+corrects it or adds `force-target:`.
+
+A code request label that the issue was created with cannot wait for a
+target: only a label added later is in the changelog to be read again. The
+poll logs a WARNING and drops it; add the label again once a target is
+set.
+
+### Private repositories
+
+A repository counts as public only when that is confirmed: its own forge
+client reads it as public, or an anonymous read of the repository on its
+host succeeds and shows it public. Any other visibility counts as private,
+so a public GitHub repository and a public GitLab project can confirm each
+other. The visibility `repo-finder` sees when it starts is kept: a private
+candidate that leaves the issue later still keeps the reason out of the
+comment.
+
+- When any candidate is private, only a private repository may lead
+  `repo-finder`, and a private repository that registers after the
+  15 minutes cannot join that step.
+- A repository not known to be private does not pass other repositories'
+  names to its agents, and `repo-finder` names only public repositories in
+  its comments.
+
+`repo-finder` uses only credentials the run already has:
+
+- this repository's own checkout;
+- an anonymous fetch of a public candidate;
+- for a private candidate, and only when this repository is private, a
+  read token from the fullsend token mint (GitHub only). The candidate must
+  allow each repository that may read it, in the same organization or
+  another one, in its repository-level `FULLSEND_FOREIGN_TRIAGE_REPOS`
+  variable:
+
+  ```bash
+  fullsend admin foreign allow --repo acme/backend --role triage \
+    --caller acme/frontend
+  ```
+
+  A grant lets that repository's runs read the candidate's code whenever it
+  leads `repo-finder`. Without a grant, the candidate is unreadable.
+
+A candidate that cannot be read is named as unreadable in the comment, and
+is never a target. The triage agent still reads the issue from Jira, with
+all its labels, including `candidate:` labels that name private
+repositories.
+
+### Migrating to shared Jira projects
+
+Repositories that leave `shared_jira` off are unchanged. Turning it on keeps
+each repository's checkpoint, so requests the repository already handled
+are not replayed.
+
+1. **Upgrade first.** Move every repository on the project to a fullsend
+   release that supports `shared_jira`.
+2. **Check the requirements** in each repository: the same Jira account, the
+   same request labels, and a backfill window of at least 24 hours.
+3. **Turn on `shared_jira` in every repository of the project in one change
+   window.** Keep the existing per-repository poll queries, such as one
+   component each, at first, but remove any part that requires the request
+   label, such as `labels in (...)`. A repository takes part only in issues
+   its own query sees, so routing stays as it was. One thing changes: code now needs
+   a target, so `repo-finder` (or a person's `force-target:`) runs before
+   the code agent starts.
+4. **Widen the queries** to the shared default one repository at a time.
+   Each repository you widen becomes a candidate for more issues, and the
+   lead and `repo-finder` take over the routing.
+
+At the moment you turn it on:
+
+- requests older than a repository's checkpoint are not replayed;
+- requests added while a poller was stopped are handled under the shared
+  rules;
+- runs already in progress finish under the old rules;
+- issues that several repositories already triaged keep their labels and
+  comments.
+
+While some repositories on the project still have `shared_jira` off, each of
+them logs a WARNING for every issue where it sees a coordination label
+added. To those repositories the label is an ordinary one, so a custom
+trigger that matches any added label can match it.
+
+### Turning shared Jira projects off
+
+Turn `shared_jira` off in every repository of the project together.
+
+- A code request that waits for a target is held in an issue property, not
+  replayed from the checkpoint. The first cycle with `shared_jira` off
+  clears the held requests of every issue it reads, so turning it on again
+  later replays none of them. Before you turn it off, wait until no
+  repository has open work: the search
+  `labels = "candidate:<host>/<path>"` returns no issue for each
+  repository. Otherwise, add the request labels again afterwards.
+- `repository_url_field` may stay set. With `shared_jira` off it is
+  ignored, and the poll logs a WARNING.
+- The coordination labels become ordinary labels. Custom triggers can match
+  them. JQL cannot match a label prefix, so remove them with exact queries,
+  such as `labels in ("candidate:github.com/acme/frontend",
+  "lead:github.com/acme/frontend")`, for each repository.
+- Issues with `fs:<agent>:needs-human` stay for a person to handle.
 
 ## Troubleshooting
 

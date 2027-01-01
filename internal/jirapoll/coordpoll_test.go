@@ -372,3 +372,38 @@ func TestCoordStateOf_CreationLabelsBelongToTheCreator(t *testing.T) {
 		t.Error("a person created the issue with force-target: and it did not count")
 	}
 }
+
+// A step that stops this cycle keeps its hold until the stop is in the
+// changelog, but registers nothing; a registered repository keeps its
+// candidate: label until the step ends.
+func TestPlanCandidate_Stopping(t *testing.T) {
+	now := time.Now()
+	tests := []struct {
+		name       string
+		registered bool
+		holds      requestHolds
+		want       []coordWrite
+	}{
+		{name: "a stopping step does not register", holds: requestHolds{agentTriage: now}},
+		{name: "another held request still registers", holds: requestHolds{agentTriage: now, agentCode: now},
+			want: []coordWrite{{kind: coordCandidate, add: true}}},
+		{name: "a registered repository keeps its label", registered: true, holds: requestHolds{agentTriage: now}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			p := &Poller{selfRepoID: selfRepo}
+			st := &coordState{candidates: map[string]time.Time{}}
+			if tt.registered {
+				st.candidates[selfRepo] = now
+			}
+			pc := &pendingCheckpoint{holds: tt.holds, stopping: map[string]bool{agentTriage: true}}
+			p.planCandidate(pc, st, codeNone)
+			if !slices.Equal(pc.coordWrites, tt.want) {
+				t.Errorf("writes = %+v, want %+v", pc.coordWrites, tt.want)
+			}
+			if _, ok := pc.holds[agentTriage]; !ok {
+				t.Error("planCandidate dropped the stopping step's hold")
+			}
+		})
+	}
+}

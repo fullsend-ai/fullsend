@@ -186,7 +186,7 @@ func checkLease(ctx context.Context, c LeaseClient, target RunTarget, issueKey, 
 			holds[key] = t
 		}
 		if request.IsZero() {
-			request = holds[agent]
+			request = stepStart(holds, agent)
 		}
 		if request.IsZero() {
 			return notHeld("the poller holds no %s step on %s", agent, issueKey)
@@ -351,7 +351,7 @@ func StepCandidates(ctx context.Context, c LeaseClient, target RunTarget, issueK
 		for key, t := range expired {
 			holds[key] = t
 		}
-		request = holds[agent]
+		request = stepStart(holds, agent)
 	}
 	if request.IsZero() {
 		return nil, fmt.Errorf("the poller holds no %s step on %s", agent, issueKey)

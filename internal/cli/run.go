@@ -1803,7 +1803,7 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 	// Label independently of comment settings or status-notifier failures:
 	// the run label goes on, and the label that asked for this run comes off.
 	addJiraRunLabel(ctx, runJiraConn, sOpts, printer)
-	removeJiraRequestLabel(ctx, runJiraConn, sOpts, eventMap, printer)
+	removeJiraRequestLabel(ctx, runJiraConn, agentName, sOpts, eventMap, printer)
 
 	// 1c. Set up status notifications (comments on the issue/PR).
 	// Lives in the CLI layer (not harness or post-script) so it wraps the
@@ -2893,6 +2893,12 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 				printer.StepDone(fmt.Sprintf("Post-script completed (%.1fs)", time.Since(postStart).Seconds()))
 				jiraLease.finish(ctx, runErr == nil && gate.agentExitCode == 0, printer)
 			}
+		}()
+	} else {
+		// A lead agent with no post-script finishes a shared Jira step
+		// when it succeeds (ADR 0186).
+		defer func() {
+			releaseJiraLeaseWithoutPostScript(ctx, runJiraConn, agentName, sOpts, forgePlatform, dispatchRunTurn(absFullsendDir, agentName, forgePlatform), runErr, printer)
 		}()
 	}
 	defer func() {
