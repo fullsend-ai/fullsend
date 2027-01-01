@@ -66,7 +66,7 @@ func TestRunSharedJira_RepoFinderStep(t *testing.T) {
 			holdFinder: true, wantCode: true},
 		{name: "needs-human stops the step", log: []jira.ChangelogEntry{registered, labelAdd("200", coordPerson, at(5*time.Minute), finderStop)}, holdFinder: true,
 			wantCode: true},
-		{name: "a target set another way ends the step", log: []jira.ChangelogEntry{registered, labelAdd("200", coordSelf, at(5*time.Minute), label(coordTarget, otherRepo))}, holdFinder: true,
+		{name: "a target forced by a person ends the step", log: []jira.ChangelogEntry{registered, labelAdd("200", coordPerson, at(5*time.Minute), label(coordForceTarget, otherRepo))}, holdFinder: true,
 			wantRemove: []string{"PROJ-1 " + ownCandidate}},
 		{name: "a code request after a finished step opens a new step", request: at(2 * time.Hour),
 			log: []jira.ChangelogEntry{labelAdd("90", coordSelf, at(119*time.Minute), ownCandidate), labelAdd("200", coordPerson, at(90*time.Minute), finderStop),
@@ -115,24 +115,24 @@ func TestRunSharedJira_RepoFinderStep(t *testing.T) {
 				labelRemove("202", coordSelf, at(60*time.Minute), ownLead)},
 			holdFinder: true, holds: map[string]time.Time{agentTriage: at(110 * time.Minute)},
 			wantHolds: map[string]time.Time{agentTriage: at(110 * time.Minute), startKey(agentTriage): at(60 * time.Minute)}},
-		{name: "targets set after a failed turn: the waiting triage step starts when it ended", request: at(3 * time.Hour),
+		{name: "a target forced after a failed turn: the waiting triage step starts when it ended", request: at(3 * time.Hour),
 			log: []jira.ChangelogEntry{labelAdd("90", coordSelf, at(179*time.Minute), ownCandidate), labelAdd("91", coordPerson, at(175*time.Minute), triageRequest),
-				ownLeadAt("200", at(160*time.Minute)), labelAdd("201", coordSelf, at(5*time.Minute), label(coordTarget, otherRepo))},
+				ownLeadAt("200", at(160*time.Minute)), labelAdd("201", coordPerson, at(5*time.Minute), label(coordForceTarget, otherRepo))},
 			holdFinder: true, holds: map[string]time.Time{agentTriage: at(175 * time.Minute)}, wantRemove: []string{"PROJ-1 " + ownLead},
 			wantHolds: map[string]time.Time{agentTriage: at(175 * time.Minute), startKey(agentTriage): at(85 * time.Minute)}},
-		{name: "targets set while this repository leads with no run: it releases the lease",
-			log:        []jira.ChangelogEntry{registered, ownLeadAt("200", at(10*time.Minute)), labelAdd("201", coordSelf, at(5*time.Minute), label(coordTarget, otherRepo))},
+		{name: "a target forced while this repository leads with no run: it releases the lease",
+			log:        []jira.ChangelogEntry{registered, ownLeadAt("200", at(10*time.Minute)), labelAdd("201", coordPerson, at(5*time.Minute), label(coordForceTarget, otherRepo))},
 			holdFinder: true, wantFinder: request, wantRemove: []string{"PROJ-1 " + ownLead}},
-		{name: "targets set while this repository's run is under way: the step stays open",
-			log:        []jira.ChangelogEntry{registered, ownLeadAt("200", at(10*time.Minute)), labelAdd("201", coordSelf, at(5*time.Minute), label(coordTarget, otherRepo))},
+		{name: "a target forced while this repository's run is under way: the step stays open",
+			log:        []jira.ChangelogEntry{registered, ownLeadAt("200", at(10*time.Minute)), labelAdd("201", coordPerson, at(5*time.Minute), label(coordForceTarget, otherRepo))},
 			holdFinder: true, holds: map[string]time.Time{runKey(agentRepoFinder): at(10 * time.Minute)}, wantFinder: request},
-		{name: "targets set while another repository leads: the step stays open",
+		{name: "a target forced while another repository leads: the step stays open",
 			log: []jira.ChangelogEntry{registered, labelAdd("200", coordSelf, at(10*time.Minute), label(coordLead, otherRepo)),
-				labelAdd("201", coordSelf, at(5*time.Minute), label(coordTarget, otherRepo))},
+				labelAdd("201", coordPerson, at(5*time.Minute), label(coordForceTarget, otherRepo))},
 			holdFinder: true, wantFinder: request},
-		{name: "targets set while another repository leads: a stale own lead goes", request: at(3 * time.Hour),
+		{name: "a target forced while another repository leads: a stale own lead goes", request: at(3 * time.Hour),
 			log: []jira.ChangelogEntry{labelAdd("90", coordSelf, at(179*time.Minute), ownCandidate), ownLeadAt("200", at(160*time.Minute)),
-				labelAdd("201", coordSelf, at(10*time.Minute), label(coordLead, otherRepo)), labelAdd("202", coordSelf, at(5*time.Minute), label(coordTarget, otherRepo))},
+				labelAdd("201", coordSelf, at(10*time.Minute), label(coordLead, otherRepo)), labelAdd("202", coordPerson, at(5*time.Minute), label(coordForceTarget, otherRepo))},
 			holdFinder: true, wantFinder: at(3 * time.Hour), wantRemove: []string{"PROJ-1 " + ownLead}},
 	}
 	for _, tt := range tests {
@@ -401,5 +401,42 @@ func TestRunSharedJira_EnablingKeepsTheCheckpoint(t *testing.T) {
 	r.run(t)
 	if len(r.p.dispatches) != 0 || !slices.Equal(r.mc.addedLabels, []string{"PROJ-1 " + ownCandidate}) {
 		t.Errorf("a new request: dispatched %v, added %v; want it registered, not triaged", dispatchedAgents(r.p), r.mc.addedLabels)
+	}
+}
+
+// Steps open in the order of their requests (ADR 0186 item 2). A code
+// request with no target that came before a triage request opens the
+// repo-finder step first, whether this repository polled between the two
+// requests or saw both in one cycle, so every candidate leads the same
+// step; a triage request made at the same moment goes first.
+func TestRunSharedJira_StepsOpenInRequestOrder(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	request := now.Add(-40 * time.Minute)
+	for _, tt := range []struct {
+		name     string
+		between  bool          // this repository polled between the two requests
+		triageAt time.Duration // after the code request
+		want     string
+	}{
+		{name: "polled between the requests", between: true, triageAt: 5 * time.Minute, want: agentRepoFinder},
+		{name: "both in one cycle", triageAt: 5 * time.Minute, want: agentRepoFinder},
+		{name: "made at the same moment", want: agentTriage},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			r := newTargetRun(t, true, []string{codeRequest, ownCandidate, triageRequest, ownLead},
+				labelAdd("1", coordPerson, request, codeRequest),
+				labelAdd("2", coordSelf, request.Add(time.Minute), ownCandidate),
+				labelAdd("3", coordPerson, request.Add(tt.triageAt), triageRequest),
+				labelAdd("4", coordSelf, now.Add(-10*time.Minute), ownLead))
+			if tt.between {
+				setLastCheck(r.mc, "PROJ-1", "acme", "platform", request.Add(2*time.Minute))
+				setCodeHold(r.mc, "PROJ-1", request)
+				setHold(r.mc, "PROJ-1", agentRepoFinder, request)
+			}
+			r.run(t)
+			if got := dispatchedAgents(r.p); !slices.Equal(got, []string{tt.want}) {
+				t.Errorf("dispatched %v, want %s", got, tt.want)
+			}
+		})
 	}
 }

@@ -248,7 +248,7 @@ coordination of repositories that share a Jira project through labels (ADR
 0186), and MUST be refused with a `backfill_window_hours` below 24.
 `connections.jira.poll.repository_url_field` names the Jira custom field
 (`customfield_<digits>`) that holds an issue's repository URL (ADR 0176); it
-MUST be refused without `shared_jira: true`. `poll` is valid only on a `jira`
+MAY be set with `shared_jira` off, and is then ignored. `poll` is valid only on a `jira`
 connection. The binding rules for
 entity-driven discovery and execution are unchanged.
 

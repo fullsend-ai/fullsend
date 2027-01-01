@@ -488,6 +488,7 @@ func loadJiraPollSettings(fullsendDir, jiraURL, jiraProject, jql string) (jiraPo
 	// tracker.jira block with out-of-range values.
 	maxDispatches, backfillHours := scope.Connection.JiraPollLimits()
 	shared, repositoryURLField := scope.Connection.JiraSharedPoll()
+	repositoryURLField = warnSharedJiraPoll(shared, repositoryURLField, scope.Query)
 	return jiraPollSettings{
 		baseURL:  scope.Connection.BaseURL,
 		apiURL:   scope.Connection.EffectiveAPIURL(),
@@ -502,6 +503,29 @@ func loadJiraPollSettings(fullsendDir, jiraURL, jiraProject, jql string) (jiraPo
 		sharedJira:         shared,
 		repositoryURLField: repositoryURLField,
 	}, nil
+}
+
+// jqlLabelsRe matches a JQL query that reads the labels field.
+var jqlLabelsRe = regexp.MustCompile(`(?i)\blabels\b`)
+
+// warnSharedJiraPoll logs the WARNINGs for a shared_jira setup that runs
+// but does not work as ADR 0186 requires, and returns the repository field
+// the poller reads: none with shared_jira off. A repository field left set
+// with shared_jira off is ignored, so a rollback is one edit. With
+// shared_jira on, a query that reads labels may require the request label,
+// and a repository that polls after a faster one removed it then never
+// registers: the query must find the issue without it.
+func warnSharedJiraPoll(shared bool, repositoryURLField, query string) string {
+	if !shared {
+		if repositoryURLField != "" {
+			log.Printf("WARNING: poll.repository_url_field is ignored while shared_jira is off (ADR 0186)")
+		}
+		return ""
+	}
+	if jqlLabelsRe.MatchString(query) {
+		log.Printf("WARNING: with shared_jira, the poll query must find issues without the request label, but it reads labels: a repository that polls after another removed the label never registers for the issue; see \"Shared Jira projects\" in the Jira integration guide (ADR 0186)")
+	}
+	return repositoryURLField
 }
 
 // checkJiraPollScope refuses an enabled discovery scope that the poller

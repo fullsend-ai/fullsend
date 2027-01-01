@@ -1323,13 +1323,24 @@ func (p *Poller) coordinate(ctx context.Context, pc pendingCheckpoint, issue jir
 		// A step whose hold expired stops this cycle, and this cycle's
 		// requests of its kind belong to it: they open no new step.
 		p.expireSteps(&pc, issue, coord, expiredHolds, now)
-		if _, expired := expiredHolds[agentTriage]; expired {
-			records = withoutAgent(records, agentTriage)
-		} else {
-			records = p.gateTriage(ctx, &pc, issue, coord, records, now)
+		triage := func() {
+			if _, expired := expiredHolds[agentTriage]; expired {
+				records = withoutAgent(records, agentTriage)
+			} else {
+				records = p.gateTriage(ctx, &pc, issue, coord, records, now)
+			}
 		}
-		if _, expired := expiredHolds[agentRepoFinder]; !expired {
-			records = p.gateRepoFinder(ctx, &pc, issue, coord, records, code, asked, now)
+		finder := func() {
+			if _, expired := expiredHolds[agentRepoFinder]; !expired {
+				records = p.gateRepoFinder(ctx, &pc, issue, coord, records, code, asked, now)
+			}
+		}
+		if repoFinderFirst(pc.holds, code, asked, records) {
+			finder()
+			triage()
+		} else {
+			triage()
+			finder()
 		}
 	}
 

@@ -2870,7 +2870,13 @@ Every repository that shares the project must:
 - use the same Jira account, through the same `FULLSEND_JIRA_*`
   credentials. A coordination label added by any other account is ignored;
 - use the same request labels, such as `ready-for-triage` and
-  `ready-to-code`;
+  `ready-to-code`, and the same `repository_url_field`, if one is set;
+- poll at least every 10 minutes, so it registers within the 15 minutes
+  after a request. Polling less often is not supported;
+- use a poll query that finds the issue without the request label. The
+  first repository to act may remove that label, and a repository whose
+  query requires it then never registers. With `shared_jira` on, the poll
+  logs a WARNING when its query reads `labels`;
 - keep `backfill_window_hours` at 24 or more. The default is 24;
 - if it is a private GitHub repository, let the other private candidates
   read it, so that `repo-finder` can compare them (see
@@ -2892,32 +2898,45 @@ them. Each one names a repository as `<host>/<path>` in lowercase, such as
 | `candidate:<repo>` | each poller | This repository polls the issue and takes part in its steps. It comes off once the repository has nothing left to do. |
 | `lead:<repo>` | the poller that leads | This repository holds the lead for 75 minutes. The lead's run removes it when the step is done. |
 | `retry:<n>` | the poller that leads | Display only: how many lead turns failed. |
-| `target:<repo>` | `repo-finder` | The code agent runs in this repository. |
+| `target:<repo>` | `repo-finder` | The code agent runs in this repository. It counts once the lead that wrote it releases its lease, and stays until a person removes it. |
 | `force-target:<repo>` | a person | The code agent runs in this repository, whatever else is set. |
 | `fs:<agent>:needs-human` | fullsend or a person | The step stopped for a person. |
 
 ### How a request is handled
 
 1. A request label is added. Every repository whose poll query sees the
-   issue adds its `candidate:` label within 15 minutes.
+   issue adds its `candidate:` label within 15 minutes. A repository that
+   cannot add it does not move its checkpoint, so it reads the request
+   again on its next cycle.
 2. After those 15 minutes, a candidate adds its `lead:` label. The earliest
    `lead:` added while no other lead is live wins. On a later cycle, the
    lead dispatches the step's agent once, if the rest of its lease covers
    the run.
-3. Before the agent's post-script writes anything, the run checks that it
-   still holds the lead. If it does not, the run writes nothing. Once the
-   post-script succeeds, the run removes its `lead:` label, and that ends
-   the step.
+3. The dispatch names the lead turn it was made for: the step's request
+   and when the `lead:` label was added. Before the agent's post-script
+   writes anything, the run checks that this turn is still the live lease.
+   If it is not, the run writes nothing, so a run that starts late, or a
+   rerun, leaves a newer turn alone. Once the post-script succeeds, the run
+   removes its `lead:` label, and that ends the step.
 4. A lead turn whose lease runs out without that removal has failed, and
    another candidate takes the next turn. After 5 failed turns, or when no
    eligible repository takes the lead within one lease, fullsend adds
    `fs:<agent>:needs-human` and posts a comment that says why. A step that
-   is not done within the backfill window stops the same way.
+   is not done within the backfill window stops the same way. The comment
+   is posted before the label, and is not posted twice.
+5. A run that fails in a way another turn cannot fix stops the step at
+   once, with the same label and comment: the agent's harness or
+   configuration cannot be resolved, Jira or the forge refuses the run's
+   credentials, or `repo-finder`'s output fails validation in every
+   iteration. Any other failure is a failed turn.
+
+A person can stop a step too, by adding `fs:<agent>:needs-human`.
 
 One step runs at a time on an issue, because a `lead:` label does not name
-its step. A code request with no target waits for an open triage step, and
-a triage request waits for an open `repo-finder` step. The waiting step
-starts when the other one ends.
+its step. Steps open in the order of their requests in the changelog, so
+every candidate opens the same step, whenever it polls. A code request with
+no target waits for an open triage step, and a triage request waits for an
+open `repo-finder` step. The waiting step starts when the other one ends.
 
 ### Code targets
 
@@ -2930,20 +2949,39 @@ names:
 3. `target:` labels.
 
 If none of these names a target, the code request waits and the lead runs
-`repo-finder`. It reads the candidates, adds a `target:` label for each
-repository it chooses, and comments on the issue. Each target then
-dispatches the code agent from the original code request, so a slow target
-still runs after a faster one removed the request label. If `repo-finder`
-finds no target, it adds `fs:repo-finder:needs-human`. To recover, add
-`force-target:<host>/<path>` and add the code request label again.
+`repo-finder`. It reads the candidates, makes the `target:` labels match
+the repositories it chooses, removing any others, and comments on the
+issue. The targets count only once its run releases the lead, so no
+repository acts on part of a choice. Each target then dispatches the code
+agent from the original code request, so a slow target still runs after a
+faster one removed the request label.
+
+`target:` labels stay on the issue, so a later code request goes to the same
+targets without running `repo-finder` again. To change them, remove the
+`target:` labels, or add `force-target:`, which takes effect at once.
+
+If `repo-finder` finds no target, it adds `fs:repo-finder:needs-human`. To
+recover, add `force-target:<host>/<path>`. The held code request then runs
+in that repository, if it is still within the backfill window; after that,
+add the code request label again.
 
 An invalid value in `repository_url_field` blocks code until a person
 corrects it or adds `force-target:`.
 
+A code request label that the issue was created with cannot wait for a
+target: only a label added later is in the changelog to be read again. The
+poll logs a WARNING and drops it; add the label again once a target is
+set.
+
 ### Private repositories
 
-A repository's visibility is read from its forge. A visibility that cannot
-be read counts as private.
+A repository counts as public only when that is confirmed: its own forge
+client reads it as public, or an anonymous read of the repository on its
+host succeeds and shows it public. Any other visibility counts as private,
+so a public GitHub repository and a public GitLab project can confirm each
+other. The visibility `repo-finder` sees when it starts is kept: a private
+candidate that leaves the issue later still keeps the reason out of the
+comment.
 
 - When any candidate is private, only a private repository may lead
   `repo-finder`, and a private repository that registers after the
@@ -2987,8 +3025,9 @@ are not replayed.
    same request labels, and a backfill window of at least 24 hours.
 3. **Turn on `shared_jira` in every repository of the project in one change
    window.** Keep the existing per-repository poll queries, such as one
-   component each, at first. A repository takes part only in issues its own
-   query sees, so routing stays as it was. One thing changes: code now needs
+   component each, at first, but remove any part that requires the request
+   label, such as `labels in (...)`. A repository takes part only in issues
+   its own query sees, so routing stays as it was. One thing changes: code now needs
    a target, so `repo-finder` (or a person's `force-target:`) runs before
    the code agent starts.
 4. **Widen the queries** to the shared default one repository at a time.
@@ -3014,10 +3053,14 @@ trigger that matches any added label can match it.
 Turn `shared_jira` off in every repository of the project together.
 
 - A code request that waits for a target is held in an issue property, not
-  replayed from the checkpoint. With `shared_jira` off, held requests are
-  dropped. Before you turn it off, wait until no repository has open work:
-  the search `labels = "candidate:<host>/<path>"` returns no issue for each
+  replayed from the checkpoint. The first cycle with `shared_jira` off
+  clears the held requests of every issue it reads, so turning it on again
+  later replays none of them. Before you turn it off, wait until no
+  repository has open work: the search
+  `labels = "candidate:<host>/<path>"` returns no issue for each
   repository. Otherwise, add the request labels again afterwards.
+- `repository_url_field` may stay set. With `shared_jira` off it is
+  ignored, and the poll logs a WARNING.
 - The coordination labels become ordinary labels. Custom triggers can match
   them. JQL cannot match a label prefix, so remove them with exact queries,
   such as `labels in ("candidate:github.com/acme/frontend",

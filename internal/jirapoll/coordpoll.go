@@ -304,8 +304,9 @@ type targetSet struct {
 // with force-target:, else the repository in the ADR 0176 field, else those
 // the shared account named with target:. A field value that is not a
 // repository URL logs a WARNING and names no target, without falling back
-// to target:. A failed read of the field is an error, so the issue is read
-// again next cycle.
+// to target:. Only target: labels a released lead turn wrote count
+// (committedTargets). A failed read of the field is an error, so the issue
+// is read again next cycle.
 func (p *Poller) resolveTargets(ctx context.Context, issueKey string, st *coordState) (targetSet, error) {
 	if len(st.forceTargets) > 0 {
 		return targetSet{repos: keySet(st.forceTargets), source: "force-target:"}, nil
@@ -326,10 +327,29 @@ func (p *Poller) resolveTargets(ctx context.Context, issueKey string, st *coordS
 	case ok:
 		return targetSet{repos: map[string]bool{id: true}, source: "repository field"}, nil
 	}
-	if len(st.targets) > 0 {
-		return targetSet{repos: keySet(st.targets), source: "target:"}, nil
+	if committed := committedTargets(st); len(committed) > 0 {
+		return targetSet{repos: keySet(committed), source: "target:"}, nil
 	}
 	return targetSet{}, nil
+}
+
+// committedTargets returns the target: labels whose last addition a
+// finished lead turn made: one the shared account added between a lead:
+// label's addition and its release (ADR 0186 item 5). repo-finder's apply
+// writes the whole target set under its lease and the run releases only
+// after that, so a target: label written under a lease that is still
+// live, or that ended without a release, is not yet part of a choice:
+// nobody reads the set until its writer commits it.
+func committedTargets(st *coordState) map[string]time.Time {
+	out := map[string]time.Time{}
+	for repo, add := range st.targets {
+		if slices.ContainsFunc(st.leads, func(t leadTurn) bool {
+			return released(t) && !add.Before(t.addedAt) && !add.After(t.removedAt)
+		}) {
+			out[repo] = add
+		}
+	}
+	return out
 }
 
 func keySet(m map[string]time.Time) map[string]bool {

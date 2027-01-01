@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -89,6 +90,7 @@ func TestJiraGitLabInstanceURL(t *testing.T) {
 // The poller reads visibility on its own forge instance only; a failed
 // read or another instance is unknown.
 func TestJiraPollVisibility(t *testing.T) {
+	stubAnonymousVisibility(t, "gitlab.com/acme/public")
 	fc := forge.NewFakeClient()
 	fc.Repos = []forge.Repository{{FullName: "acme/open", Visibility: "public"}, {FullName: "acme/secret", Visibility: "private"}, {FullName: "acme/odd", Visibility: "internal"}}
 	vis, err := jiraPollVisibility(jirapoll.RunTarget{Forge: jirapoll.TargetForgeGitHub, Repo: "acme/widgets"}, repos.ForgeGitHub, fc)
@@ -102,6 +104,8 @@ func TestJiraPollVisibility(t *testing.T) {
 		"github.com/acme/odd":    {vis: jirapoll.VisibilityUnknown},
 		"github.com/acme/gone":   {vis: jirapoll.VisibilityUnknown, failed: true},
 		"gitlab.com/acme/open":   {vis: jirapoll.VisibilityUnknown, failed: true},
+		// Another forge's repository that an anonymous read shows public.
+		"gitlab.com/acme/public": {vis: jirapoll.VisibilityPublic},
 	} {
 		got, err := vis(context.Background(), id)
 		assert.Equal(t, want.failed, err != nil, id)
@@ -221,4 +225,35 @@ func TestReleaseJiraLeaseWithoutPostScript(t *testing.T) {
 	releaseJiraLeaseWithoutPostScript(context.Background(), leaseConn(), "triage", leaseRunOpts, repos.ForgeGitHub, leaseTurn(time.Now().Truncate(time.Second)), nil, ui.New(&out))
 	assert.Empty(t, client.removed)
 	assert.Contains(t, out.String(), "The Jira lead lease is not released: the poller holds no step on PROJ-7")
+}
+
+// warnSharedJiraPoll ignores a repository field left set with shared_jira
+// off, and warns when a shared poll query reads labels (ADR 0186).
+func TestWarnSharedJiraPoll(t *testing.T) {
+	for _, tt := range []struct {
+		name         string
+		shared       bool
+		field, query string
+		wantField    string
+		wantLog      string
+	}{
+		{name: "off, no field", query: "statusCategory != Done"},
+		{name: "off, field left set", field: "customfield_10100", query: "statusCategory != Done", wantLog: "repository_url_field is ignored while shared_jira is off"},
+		{name: "on, a query without labels", shared: true, field: "customfield_10100", query: "statusCategory != Done", wantField: "customfield_10100"},
+		{name: "on, a query that reads labels", shared: true, query: `component = API AND LABELS in ("ready-to-code")`, wantLog: "must find issues without the request label"},
+		{name: "on, a word that only contains labels", shared: true, query: `summary ~ "relabelsomething"`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			logs := captureLog(t)
+			if got := warnSharedJiraPoll(tt.shared, tt.field, tt.query); got != tt.wantField {
+				t.Errorf("field = %q, want %q", got, tt.wantField)
+			}
+			if tt.wantLog == "" && logs.Len() != 0 {
+				t.Errorf("logged %q, want nothing", logs.String())
+			}
+			if !strings.Contains(logs.String(), tt.wantLog) {
+				t.Errorf("log %q lacks %q", logs.String(), tt.wantLog)
+			}
+		})
+	}
 }

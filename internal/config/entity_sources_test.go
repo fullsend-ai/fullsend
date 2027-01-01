@@ -1248,7 +1248,8 @@ func TestDeclaresEntityConfig(t *testing.T) {
 // poll.shared_jira and poll.repository_url_field (ADR 0186) are accepted in
 // both config shapes, carried from tracker.jira to the connection, and
 // validated alike: shared_jira needs a backfill window of at least a day,
-// and repository_url_field is a custom field ID read only with shared_jira.
+// and repository_url_field is a custom field ID, which may stay set with
+// shared_jira off so a rollback is one edit.
 func TestJiraSharedPoll(t *testing.T) {
 	const conn = "connections:\n  jira:\n    kind: jira\n    base_url: https://example.atlassian.net\n    poll:\n"
 	const legacy = "tracker:\n  jira:\n    base_url: https://example.atlassian.net\n    project: PROJ\n    poll:\n      enabled: true\n"
@@ -1277,8 +1278,6 @@ func TestJiraSharedPoll(t *testing.T) {
 	}{
 		{name: "window too short", poll: "      shared_jira: true\n      backfill_window_hours: 23\n",
 			want: `poll.shared_jira needs backfill_window_hours of at least 24 (got 23): a shared step not done within one backfill window stops for a person; see "Shared Jira projects" in the Jira integration guide`},
-		{name: "field without shared_jira", poll: "      repository_url_field: customfield_10100\n",
-			want: "poll.repository_url_field is read only with shared_jira: true"},
 		{name: "field that is not a custom field ID", poll: "      shared_jira: true\n      repository_url_field: Repository URL\n",
 			want: `poll.repository_url_field must be a Jira custom field ID such as customfield_10100 (got "Repository URL")`},
 	} {
@@ -1294,6 +1293,21 @@ func TestJiraSharedPoll(t *testing.T) {
 			require.ErrorContains(t, cfg.Validate(), "tracker.jira: "+tc.want)
 		})
 	}
+	t.Run("the field may stay set with shared_jira off", func(t *testing.T) {
+		for _, base := range []string{conn, legacy} {
+			cfg, err := ParsePerRepoConfigWriter([]byte(base + "      repository_url_field: customfield_10100\n"))
+			if base == legacy {
+				cfg, err = ParsePerRepoConfigWriter([]byte("version: \"1\"\n" + base + "      repository_url_field: customfield_10100\n"))
+			}
+			require.NoError(t, err)
+			require.NoError(t, cfg.Validate(), base)
+			ec, err := ResolveEntityConfig(cfg, nil)
+			require.NoError(t, err, base)
+			shared, field := ec.Connections[ConnectionKindJira].JiraSharedPoll()
+			assert.False(t, shared, base)
+			assert.Equal(t, "customfield_10100", field, base)
+		}
+	})
 	t.Run("a day is enough", func(t *testing.T) {
 		cfg, err := ParsePerRepoConfigWriter([]byte(conn + "      shared_jira: true\n      backfill_window_hours: 24\n"))
 		require.NoError(t, err)

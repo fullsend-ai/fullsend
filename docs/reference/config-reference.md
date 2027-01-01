@@ -88,7 +88,7 @@ tracker:                             # Issue tracker. At most one provider block
   #     max_dispatches_per_cycle: 100 # Dispatch records at which a poll cycle stops reading issues (1-250)
   #     backfill_window_hours: 24    # Hours of changes the poller searches and can replay (1-2,562,047)
   #     shared_jira: false           # Coordinate with the other repositories that poll the same project (ADR 0186)
-  #     repository_url_field: customfield_10100 # Jira URL field naming an issue's code target (needs shared_jira)
+  #     repository_url_field: customfield_10100 # Jira URL field naming an issue's code target (read only with shared_jira)
 
 # ── Authorization ────────────────────────────────────────────
 authorization:                       # Extra sources of permission for triggering agents
@@ -704,7 +704,8 @@ tracker:
   field that holds an issue's repository URL (ADR 0176), such as
   `customfield_10100`. With `shared_jira`, a repository named there is the
   issue's code target unless a person added `force-target:`. It is read only
-  with `shared_jira: true`, and is unset by default. A config that declares
+  with `shared_jira: true`: with `shared_jira` off it is ignored with a
+  warning, so turning `shared_jira` off is one edit. It is unset by default. A config that declares
   `connections.jira` directly sets it as
   [`connections.jira.poll.repository_url_field`](#connections).
 
@@ -1418,7 +1419,7 @@ of the `vault_*` fields:
   2,562,047 (default 24), `shared_jira` (default `false`; needs
   `backfill_window_hours` of at least 24), and `repository_url_field`, a
   Jira custom field ID such as `customfield_10100`, read only with
-  `shared_jira: true`. [`tracker.jira`](#trackerjira-connection-and-polling-settings)
+  `shared_jira: true` (ignored with a warning otherwise). [`tracker.jira`](#trackerjira-connection-and-polling-settings)
   says what each one does. Any other key is rejected. The driver reads them
   from `connections.jira` (declared explicitly or translated from
   `tracker.jira.poll`). New after fullsend v0.59.0: a CLI or reusable

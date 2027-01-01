@@ -4,11 +4,20 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"testing"
 
 	"github.com/fullsend-ai/fullsend/internal/jirapoll"
 	"github.com/stretchr/testify/assert"
 )
+
+// No test in this package reads a repository's visibility over the
+// network: anonymous reads report unknown unless a test stubs them
+// (stubAnonymousVisibility). TestAnonymousVisibility calls
+// anonymousVisibility itself, against a local server.
+func init() {
+	repoFinderAnonymousVisibility = func(context.Context, string) jirapoll.Visibility { return jirapoll.VisibilityUnknown }
+}
 
 // An anonymous read proves a repository public only when its own host
 // answers 200 and says public; anything else is unknown.
@@ -60,6 +69,20 @@ func TestAnonymousVisibility(t *testing.T) {
 	assert.Equal(t, jirapoll.VisibilityUnknown, anonymousVisibility(ctx, "github.com/acme/open"), "a failed read is unknown")
 	anonymousAPIBase = func(string) string { return "://bad" }
 	assert.Equal(t, jirapoll.VisibilityUnknown, anonymousVisibility(ctx, "github.com/acme/open"))
+}
+
+// stubAnonymousVisibility makes anonymous visibility reads, for the rest of
+// t, report public exactly the repositories named, with no network.
+func stubAnonymousVisibility(t *testing.T, public ...string) {
+	t.Helper()
+	old := repoFinderAnonymousVisibility
+	repoFinderAnonymousVisibility = func(_ context.Context, id string) jirapoll.Visibility {
+		if slices.Contains(public, id) {
+			return jirapoll.VisibilityPublic
+		}
+		return jirapoll.VisibilityUnknown
+	}
+	t.Cleanup(func() { repoFinderAnonymousVisibility = old })
 }
 
 func TestAnonymousAPIBase(t *testing.T) {

@@ -286,15 +286,12 @@ var jiraFieldIDRe = regexp.MustCompile(`^customfield_[0-9]+$`)
 
 // validateJiraSharedPoll checks the poller's shared_jira and
 // repository_url_field against the backfill window in hours (ADR 0186).
-// field names the poll mapping in the error.
+// field names the poll mapping in the error. repository_url_field may stay
+// set with shared_jira off, so a rollback is one edit; the poller then
+// ignores it with a warning.
 func validateJiraSharedPoll(field string, shared bool, hours int, repositoryURLField string) error {
-	if repositoryURLField != "" {
-		if !shared {
-			return fmt.Errorf("%s.repository_url_field is read only with shared_jira: true", field)
-		}
-		if !jiraFieldIDRe.MatchString(repositoryURLField) {
-			return fmt.Errorf("%s.repository_url_field must be a Jira custom field ID such as customfield_10100 (got %q)", field, repositoryURLField)
-		}
+	if repositoryURLField != "" && !jiraFieldIDRe.MatchString(repositoryURLField) {
+		return fmt.Errorf("%s.repository_url_field must be a Jira custom field ID such as customfield_10100 (got %q)", field, repositoryURLField)
 	}
 	if shared && hours < MinSharedJiraBackfillWindowHours {
 		return fmt.Errorf("%s.shared_jira needs backfill_window_hours of at least %d (got %d): a shared step not done within one backfill window stops for a person; see \"Shared Jira projects\" in the Jira integration guide", field, MinSharedJiraBackfillWindowHours, hours)

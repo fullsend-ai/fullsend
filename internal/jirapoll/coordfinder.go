@@ -69,6 +69,28 @@ func (p *Poller) gateRepoFinder(ctx context.Context, pc *pendingCheckpoint, issu
 	return append(records, p.driveStep(ctx, pc, issue, st, agentRepoFinder, start, v, run, now)...)
 }
 
+// repoFinderFirst reports whether the repo-finder step opens before the
+// triage step this cycle: with no step open, a code request with no target
+// that was made before the cycle's first triage request comes first, as it
+// would for a repository that polled between the two (ADR 0186 item 2).
+// Steps are served in the order of their requests in the changelog, so
+// every candidate opens the same step whatever its poll phase; a tie goes
+// to triage. code is what the cycle's code requests mean here; asked are
+// those requests, oldest first.
+func repoFinderFirst(holds requestHolds, code codeOutcome, asked, records []issueRecord) bool {
+	if code != codeUntargeted || len(asked) == 0 {
+		return false
+	}
+	for _, agent := range []string{agentTriage, agentRepoFinder} {
+		if _, open := holds[agent]; open {
+			return false
+		}
+	}
+	return !slices.ContainsFunc(records, func(r issueRecord) bool {
+		return r.record.Agent == agentTriage && !asked[0].at.Before(r.at)
+	})
+}
+
 // finishRepoFinder ends the open repo-finder step that started at start
 // once nothing is left for it to do: targets are set, the repository field
 // is invalid, or the code request is no longer held. It ends at a time in

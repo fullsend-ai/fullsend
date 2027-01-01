@@ -57,6 +57,37 @@ func newTargetRun(t *testing.T, shared bool, labels []string, log ...jira.Change
 
 func label(kind, repo string) string { return kind + ":" + repo }
 
+// currentLabels returns the labels entries leave on an issue created with
+// none.
+func currentLabels(entries []jira.ChangelogEntry) []string {
+	var current []string
+	for _, e := range entries {
+		for _, item := range e.Items {
+			current = slices.DeleteFunc(current, func(l string) bool { return slices.Contains(strings.Fields(item.FromString), l) })
+			current = append(current, strings.Fields(item.ToString)...)
+		}
+	}
+	return current
+}
+
+// finderRepo is the repository whose lead turn wrote the target: labels of
+// committedTarget.
+const finderRepo = "github.com/acme/finder"
+
+// committedTarget returns the changelog of a lead turn that wrote target:
+// labels for repos at t and released at once: how repo-finder's apply
+// commits a target set (ADR 0186 item 5). The entries are id-lead, id and
+// id-release, all by the shared account at t.
+func committedTarget(id string, t time.Time, repos ...string) []jira.ChangelogEntry {
+	var targets []string
+	for _, r := range repos {
+		targets = append(targets, label(coordTarget, r))
+	}
+	lead := label(coordLead, finderRepo)
+	add := labelAdd(id, coordSelf, t, strings.Join(targets, " "))
+	return []jira.ChangelogEntry{labelAdd(id+"-lead", coordSelf, t, lead), add, labelRemove(id+"-release", coordSelf, t, lead)}
+}
+
 // labelRemove returns changelog entry id in which author removes label at t.
 func labelRemove(id string, author jira.User, t time.Time, label string) jira.ChangelogEntry {
 	return jira.ChangelogEntry{
@@ -81,6 +112,9 @@ func TestRunSharedJira_CodeTargets(t *testing.T) {
 	add := func(id string, by jira.User, l string) jira.ChangelogEntry {
 		return labelAdd(id, by, now.Add(-10*time.Minute), l)
 	}
+	tgt := func(id string, repos ...string) []jira.ChangelogEntry {
+		return committedTarget(id, now.Add(-10*time.Minute), repos...)
+	}
 	raw := func(s string) json.RawMessage { return json.RawMessage(s) }
 
 	tests := []struct {
@@ -100,41 +134,41 @@ func TestRunSharedJira_CodeTargets(t *testing.T) {
 		{name: "force-target: names this repository", shared: true,
 			extra: []jira.ChangelogEntry{add("200", coordPerson, label(coordForceTarget, selfRepo))}, want: []string{"code", "review"}},
 		{name: "force-target: overrides target:", shared: true,
-			extra: []jira.ChangelogEntry{add("200", coordPerson, label(coordForceTarget, otherRepo)), add("201", coordSelf, label(coordTarget, selfRepo))},
+			extra: append([]jira.ChangelogEntry{add("200", coordPerson, label(coordForceTarget, otherRepo))}, tgt("201", selfRepo)...),
 			want:  []string{"review"}, wantLog: "not a code target (targets from force-target:)"},
 		{name: "force-target: by the shared account is ignored", shared: true, wantAdd: []string{"PROJ-1 " + ownCandidate},
 			extra: []jira.ChangelogEntry{add("200", coordSelf, label(coordForceTarget, selfRepo))}, want: []string{"review"}, held: true},
 		{name: "repository field names this repository", shared: true, field: raw(`"https://github.com/Acme/Platform.git"`), want: []string{"code", "review"}},
 		{name: "repository field overrides target:", shared: true, field: raw(`"https://github.com/acme/other"`),
-			extra: []jira.ChangelogEntry{add("201", coordSelf, label(coordTarget, selfRepo))}, want: []string{"review"}, wantLog: "(targets from repository field)"},
+			extra: tgt("201", selfRepo), want: []string{"review"}, wantLog: "(targets from repository field)"},
 		{name: "force-target: overrides the repository field", shared: true, field: raw(`"https://github.com/acme/other"`),
 			extra: []jira.ChangelogEntry{add("200", coordPerson, label(coordForceTarget, selfRepo))}, want: []string{"code", "review"}},
 		{name: "invalid repository field holds code", shared: true, wantAdd: []string{"PROJ-1 " + ownCandidate}, field: raw(`"git@github.com:acme/platform"`),
-			extra: []jira.ChangelogEntry{add("201", coordSelf, label(coordTarget, selfRepo))}, want: []string{"review"}, held: true,
+			extra: tgt("201", selfRepo), want: []string{"review"}, held: true,
 			wantLog: "WARNING: repository field " + repoField + " of PROJ-1: invalid repository URL <withheld>: does not parse as a URL; code waits"},
 		{name: "empty repository field falls back to target:", shared: true, field: raw(`null`),
-			extra: []jira.ChangelogEntry{add("201", coordSelf, label(coordTarget, selfRepo))}, want: []string{"code", "review"}},
+			extra: tgt("201", selfRepo), want: []string{"code", "review"}},
 		{name: "target: names this repository", shared: true,
-			extra: []jira.ChangelogEntry{add("201", coordSelf, label(coordTarget, selfRepo))}, want: []string{"code", "review"}},
+			extra: tgt("201", selfRepo), want: []string{"code", "review"}},
 		{name: "target: by another account is ignored", shared: true, wantAdd: []string{"PROJ-1 " + ownCandidate},
 			extra: []jira.ChangelogEntry{add("201", coordOther, label(coordTarget, selfRepo))}, want: []string{"review"}, held: true},
 		{name: "several targets", shared: true,
-			extra: []jira.ChangelogEntry{add("201", coordSelf, label(coordTarget, otherRepo)), add("202", coordSelf, label(coordTarget, selfRepo))},
+			extra: tgt("201", otherRepo, selfRepo),
 			want:  []string{"code", "review"}},
 		{name: "registered, not a target: removes its candidate:", shared: true, noTriage: true,
-			extra:      []jira.ChangelogEntry{registered, add("201", coordSelf, label(coordTarget, otherRepo))},
+			extra:      append([]jira.ChangelogEntry{registered}, tgt("201", otherRepo)...),
 			wantRemove: []string{"PROJ-1 " + ownCandidate}},
 		{name: "registered target removes its candidate: after the commit", shared: true, noTriage: true,
-			extra: []jira.ChangelogEntry{registered, add("201", coordSelf, label(coordTarget, selfRepo))},
+			extra: append([]jira.ChangelogEntry{registered}, tgt("201", selfRepo)...),
 			want:  []string{"code"}, wantRemove: []string{"PROJ-1 " + ownCandidate}},
 		{name: "registered, no target: takes the repo-finder lead", shared: true, noTriage: true,
 			extra: []jira.ChangelogEntry{registered}, held: true, wantAdd: []string{"PROJ-1 " + ownLead}},
 		{name: "a code request with no target registers", shared: true, noTriage: true, held: true,
 			wantAdd: []string{"PROJ-1 " + ownCandidate}},
 		{name: "a code request a target already serves does not register", shared: true, noTriage: true,
-			extra: []jira.ChangelogEntry{add("201", coordSelf, label(coordTarget, selfRepo))}, want: []string{"code"}},
+			extra: tgt("201", selfRepo), want: []string{"code"}},
 		{name: "a code request for another target does not register", shared: true, noTriage: true,
-			extra: []jira.ChangelogEntry{add("201", coordSelf, label(coordTarget, otherRepo))}},
+			extra: tgt("201", otherRepo)},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -144,11 +178,7 @@ func TestRunSharedJira_CodeTargets(t *testing.T) {
 				entries = entries[:1]
 			}
 			entries = append(entries, tt.extra...)
-			var current []string
-			for _, e := range entries {
-				current = append(current, e.Items[0].ToString)
-			}
-			r := newTargetRun(t, tt.shared, current, entries...)
+			r := newTargetRun(t, tt.shared, currentLabels(entries), entries...)
 			if tt.field != nil {
 				r.p.opts.RepositoryURLField = repoField
 				r.mc.fieldValues = map[string]map[string]json.RawMessage{"PROJ-1": {repoField: tt.field}}
@@ -237,11 +267,10 @@ func TestRunSharedJira_RepositoryFieldReadFailureHoldsIssue(t *testing.T) {
 func TestRunSharedJira_SlowTargetStillActs(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	tgt := label(coordTarget, selfRepo)
-	r := newTargetRun(t, true, []string{tgt, label(coordTarget, otherRepo)},
-		labelAdd("100", coordPerson, now.Add(-50*time.Minute), codeRequest),
-		labelAdd("200", coordSelf, now.Add(-40*time.Minute), tgt),
-		labelAdd("201", coordSelf, now.Add(-40*time.Minute), label(coordTarget, otherRepo)),
-		labelRemove("300", coordOther, now.Add(-20*time.Minute), codeRequest))
+	r := newTargetRun(t, true, []string{tgt, label(coordTarget, otherRepo)}, slices.Concat(
+		[]jira.ChangelogEntry{labelAdd("100", coordPerson, now.Add(-50*time.Minute), codeRequest)},
+		committedTarget("200", now.Add(-40*time.Minute), selfRepo, otherRepo),
+		[]jira.ChangelogEntry{labelRemove("300", coordOther, now.Add(-20*time.Minute), codeRequest)})...)
 	r.run(t)
 	if got := dispatchedAgents(r.p); !slices.Equal(got, []string{"code"}) {
 		t.Errorf("dispatched %v, want code once", got)
@@ -272,8 +301,16 @@ func TestRunSharedJira_HeldRequestDispatchesOnceTargeted(t *testing.T) {
 	// label.
 	setLastCheck(r.mc, "PROJ-1", "acme", "platform", now.Add(-40*time.Minute))
 	r.mc.clock = func() time.Time { return now.Add(-10 * time.Minute) }
-	if err := r.mc.AddIssueLabel(context.Background(), "PROJ-1", label(coordTarget, selfRepo)); err != nil {
-		t.Fatal(err)
+	// The finder's lead turn writes target: and releases.
+	ctx, lead := context.Background(), label(coordLead, finderRepo)
+	for _, err := range []error{
+		r.mc.AddIssueLabel(ctx, "PROJ-1", lead),
+		r.mc.AddIssueLabel(ctx, "PROJ-1", label(coordTarget, selfRepo)),
+		r.mc.RemoveIssueLabel(ctx, "PROJ-1", lead),
+	} {
+		if err != nil {
+			t.Fatal(err)
+		}
 	}
 	r.mc.changelog["PROJ-1"] = append(r.mc.changelog["PROJ-1"], labelRemove("300", coordPerson, now.Add(-9*time.Minute), codeRequest))
 	r.mc.searchResult[0].Fields.Labels = slices.DeleteFunc(r.mc.searchResult[0].Fields.Labels, func(l string) bool { return l == codeRequest })
@@ -302,10 +339,10 @@ func TestRunSharedJira_HeldRequestDispatchesOnceTargeted(t *testing.T) {
 func TestRunSharedJira_FailedCommitKeepsCandidate(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	tgt := label(coordTarget, selfRepo)
-	r := newTargetRun(t, true, []string{codeRequest, ownCandidate, tgt},
+	r := newTargetRun(t, true, []string{codeRequest, ownCandidate, tgt}, slices.Concat([]jira.ChangelogEntry{
 		labelAdd("90", coordSelf, now.Add(-50*time.Minute), ownCandidate),
-		labelAdd("100", coordPerson, now.Add(-45*time.Minute), codeRequest),
-		labelAdd("200", coordSelf, now.Add(-40*time.Minute), tgt))
+		labelAdd("100", coordPerson, now.Add(-45*time.Minute), codeRequest)},
+		committedTarget("200", now.Add(-40*time.Minute), selfRepo))...)
 	r.mc.propertySetErr = map[string]error{lastCheckPropertyKey("acme", "platform"): errors.New("jira api: 503")}
 	if err := r.p.Run(context.Background()); err == nil {
 		t.Fatal("Run() succeeded; want the failed checkpoint write to fail the cycle")
@@ -420,7 +457,7 @@ func TestRunSharedJira_HoldReplaysOnlyCode(t *testing.T) {
 		t.Errorf("second cycle: codeHold = %v, want it kept at %v", got, requestAt)
 	}
 
-	r.mc.changelog["PROJ-1"] = append(r.mc.changelog["PROJ-1"], labelAdd("200", coordSelf, now.Add(-5*time.Minute), label(coordTarget, selfRepo)))
+	r.mc.changelog["PROJ-1"] = append(r.mc.changelog["PROJ-1"], committedTarget("200", now.Add(-5*time.Minute), selfRepo)...)
 	r.mc.searchResult[0].Fields.Labels = append(r.mc.searchResult[0].Fields.Labels, label(coordTarget, selfRepo))
 	r.run(t)
 	if got := dispatchedAgents(r.p); !slices.Equal(got, []string{"code"}) {
@@ -450,7 +487,7 @@ func TestRunSharedJira_UnregisteredCodeRequestIsReadAgain(t *testing.T) {
 	}
 
 	r.mc.addLabelErr = nil
-	r.mc.changelog["PROJ-1"] = append(r.mc.changelog["PROJ-1"], labelAdd("200", coordSelf, now.Add(-5*time.Minute), label(coordTarget, selfRepo)))
+	r.mc.changelog["PROJ-1"] = append(r.mc.changelog["PROJ-1"], committedTarget("200", now.Add(-5*time.Minute), selfRepo)...)
 	r.mc.searchResult[0].Fields.Labels = []string{codeRequest, label(coordTarget, selfRepo)}
 	r.run(t)
 	if got := dispatchedAgents(r.p); !slices.Equal(got, []string{"code"}) {
@@ -476,10 +513,10 @@ func TestRunSharedJira_CodeHoldWriteOrder(t *testing.T) {
 	}
 
 	tgt := label(coordTarget, selfRepo)
-	r = newTargetRun(t, true, []string{codeRequest, ownCandidate, tgt},
+	r = newTargetRun(t, true, []string{codeRequest, ownCandidate, tgt}, slices.Concat([]jira.ChangelogEntry{
 		labelAdd("90", coordSelf, now.Add(-55*time.Minute), ownCandidate),
-		labelAdd("100", coordPerson, now.Add(-50*time.Minute), codeRequest),
-		labelAdd("200", coordSelf, now.Add(-5*time.Minute), tgt))
+		labelAdd("100", coordPerson, now.Add(-50*time.Minute), codeRequest)},
+		committedTarget("200", now.Add(-5*time.Minute), selfRepo))...)
 	setLastCheck(r.mc, "PROJ-1", "acme", "platform", now.Add(-10*time.Minute))
 	setCodeHold(r.mc, "PROJ-1", now.Add(-50*time.Minute))
 	r.mc.propertySetErr = map[string]error{key: errors.New("jira api: 503")}
@@ -751,10 +788,10 @@ func TestRunSharedJira_HoldOnlyCommitKeepsCandidate(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	requestAt := now.Add(-50 * time.Minute)
 	tgt := label(coordTarget, selfRepo)
-	r := newTargetRun(t, true, []string{codeRequest, ownCandidate, tgt},
+	r := newTargetRun(t, true, []string{codeRequest, ownCandidate, tgt}, slices.Concat([]jira.ChangelogEntry{
 		labelAdd("90", coordSelf, now.Add(-55*time.Minute), ownCandidate),
-		labelAdd("100", coordPerson, requestAt, codeRequest),
-		labelAdd("200", coordSelf, now.Add(-20*time.Minute), tgt))
+		labelAdd("100", coordPerson, requestAt, codeRequest)},
+		committedTarget("200", now.Add(-20*time.Minute), selfRepo))...)
 	r.mc.searchResult[0].Fields.Updated = now.Add(-20 * time.Minute).Format(jiraTimeLayout)
 	setLastCheck(r.mc, "PROJ-1", "acme", "platform", now.Add(-15*time.Minute))
 	setCodeHold(r.mc, "PROJ-1", requestAt)
@@ -783,5 +820,112 @@ func TestRunSharedJira_IdleHeldIssueClearedWithoutTheSetting(t *testing.T) {
 	}
 	if got := dispatchedAgents(r.p); len(got) != 0 {
 		t.Errorf("dispatched %v, want the held request not replayed", got)
+	}
+}
+
+// A target: label counts only once the lead turn that wrote it released
+// (ADR 0186 item 5). While another repository's repo-finder lease is live,
+// every candidate keeps its code hold, whether or not a target: label
+// already names it, so a poll between two target: writes neither drops
+// the request nor acts on half a choice; once the lead releases, every
+// target named under its turn runs code.
+func TestRunSharedJira_TargetsCountOnceReleased(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	request := now.Add(-30 * time.Minute)
+	lead := label(coordLead, otherRepo)
+	for _, first := range []string{otherRepo, selfRepo} {
+		t.Run(first, func(t *testing.T) {
+			tgt := label(coordTarget, first)
+			r := newTargetRun(t, true, []string{codeRequest, ownCandidate, lead, tgt},
+				labelAdd("1", coordPerson, request, codeRequest),
+				labelAdd("2", coordSelf, request.Add(time.Minute), ownCandidate),
+				labelAdd("3", coordSelf, now.Add(-10*time.Minute), lead),
+				labelAdd("4", coordSelf, now.Add(-5*time.Minute), tgt))
+			setLastCheck(r.mc, "PROJ-1", "acme", "platform", now.Add(-7*time.Minute))
+			setCodeHold(r.mc, "PROJ-1", request)
+			setHold(r.mc, "PROJ-1", agentRepoFinder, request)
+			r.run(t)
+			if len(r.p.dispatches) != 0 {
+				t.Errorf("under a live lease: dispatched %v, want nothing", dispatchedAgents(r.p))
+			}
+			if storedHolds(t, r.mc, "PROJ-1")[agentCode] == "" {
+				t.Fatal("under a live lease: the code hold was dropped")
+			}
+			if slices.Contains(r.mc.removedLabels, "PROJ-1 "+ownCandidate) {
+				t.Error("under a live lease: removed this repository's candidate:")
+			}
+
+			// The lead writes the rest of its choice, then releases.
+			labels := []string{codeRequest, ownCandidate, tgt}
+			if first != selfRepo {
+				second := label(coordTarget, selfRepo)
+				labels = append(labels, second)
+				r.mc.changelog["PROJ-1"] = append(r.mc.changelog["PROJ-1"], labelAdd("5", coordSelf, now.Add(-4*time.Minute), second))
+			}
+			r.mc.changelog["PROJ-1"] = append(r.mc.changelog["PROJ-1"], labelRemove("6", coordSelf, now.Add(-3*time.Minute), lead))
+			r.mc.searchResult[0].Fields.Labels = labels
+			r.run(t)
+			if got := dispatchedAgents(r.p); !slices.Equal(got, []string{"code"}) {
+				t.Errorf("after the release: dispatched %v, want code", got)
+			}
+		})
+	}
+}
+
+// committedTargets keeps a target: label only when a released lead turn
+// added it last: not under a live lease, not under a turn that ran out,
+// and not outside any turn.
+func TestCommittedTargets(t *testing.T) {
+	at := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	released := leadTurn{repo: otherRepo, addedAt: at, removedAt: at.Add(10 * time.Minute), removedBySelf: true}
+	live := leadTurn{repo: otherRepo, addedAt: at}
+	ranOut := leadTurn{repo: otherRepo, addedAt: at, removedAt: at.Add(leaseDuration + time.Minute), removedBySelf: true}
+	byPerson := leadTurn{repo: otherRepo, addedAt: at, removedAt: at.Add(10 * time.Minute)}
+	for _, tt := range []struct {
+		name  string
+		lead  leadTurn
+		added time.Time
+		want  bool
+	}{
+		{"written under a released turn", released, at.Add(5 * time.Minute), true},
+		{"written as the turn began", released, at, true},
+		{"written as it released", released, at.Add(10 * time.Minute), true},
+		{"written before the turn", released, at.Add(-time.Minute), false},
+		{"written after the release", released, at.Add(11 * time.Minute), false},
+		{"written under a live lease", live, at.Add(5 * time.Minute), false},
+		{"written under a turn that ran out", ranOut, at.Add(5 * time.Minute), false},
+		{"written under a turn a person ended", byPerson, at.Add(5 * time.Minute), false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			st := &coordState{targets: map[string]time.Time{selfRepo: tt.added}, leads: []leadTurn{tt.lead}}
+			if _, got := committedTargets(st)[selfRepo]; got != tt.want {
+				t.Errorf("committed = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+// A rollback clears the holds: one cycle with shared_jira off reads the
+// held issue and drops its holds, so turning the setting back on replays
+// none of the requests held before (ADR 0186, Migration).
+func TestRunSharedJira_ReenableReplaysNoHeldRequest(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	request := now.Add(-30 * time.Minute)
+	force := label(coordForceTarget, selfRepo)
+	r := newTargetRun(t, false, []string{codeRequest, ownCandidate, force},
+		labelAdd("1", coordPerson, request, codeRequest),
+		labelAdd("2", coordSelf, request.Add(time.Minute), ownCandidate),
+		labelAdd("3", coordPerson, now.Add(-5*time.Minute), force))
+	setLastCheck(r.mc, "PROJ-1", "acme", "platform", now.Add(-time.Minute))
+	setCodeHold(r.mc, "PROJ-1", request)
+	r.run(t)
+	if holds := storedHolds(t, r.mc, "PROJ-1"); len(holds) != 0 {
+		t.Fatalf("with the setting off: holds = %v, want them cleared", holds)
+	}
+
+	r.p.opts.SharedJira = true
+	r.run(t)
+	if len(r.p.dispatches) != 0 {
+		t.Errorf("re-enabled: dispatched %v, want no held request replayed", dispatchedAgents(r.p))
 	}
 }
