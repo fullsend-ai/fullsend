@@ -89,6 +89,72 @@ contribution.
   higher.
 - **Be constructive.** Disagreement is expected and valuable. Critique ideas, not people. When you push back on a proposal, suggest an alternative or explain what concern drives your objection.
 
+### Conducting a manual review
+
+Every PR gets automated review for correctness, security, style, and docs.
+Human review is not for repeating that work. It validates what agents cannot:
+intent and product alignment, architecture fit, future complexity, shared
+ownership, tribal knowledge, and risk calibration.
+
+#### Finding a PR to review
+
+There are several ways to find a PR that needs a human-driven review:
+
+- **Work on a team:** Join a team collaborating on a common feature. You can
+  review PRs from the other members of your team.
+- **Check the manual review queue:** Filter the pull request list with
+  `label:fs:review:manual-review` to show only PRs that the automated review
+  escalated for a human decision. The legacy `requires-manual-review` label
+  might also appear on some PRs.
+- **Review what interests you:** If there is a specific feature in Fullsend
+  that you find interesting, reviewing a PR associated with that feature is
+  a great way to learn more.
+- **Ask a maintainer:** Reach out to one of the maintainers and ask whether
+  any priority features could benefit from a human-driven review.
+
+#### Start with intent
+
+Read the PR description, linked issue, and any ADR, plan, or spec
+before you look at code. Understand what the PR is trying to achieve, then
+judge how it achieves it. For agent-authored PRs, validate the agent's
+interpretation of the issue, not just the implementation.
+
+Before commenting, confirm you can answer:
+
+1. What problem does this solve and for whom?
+2. What would you expect it to touch, and not touch?
+3. How would you test it, and does the PR match that?
+
+If you cannot, ask the author for context first.
+
+#### Agents may assist, humans must drive
+
+You may use an agent to summarize a diff, trace call sites, or suggest edge
+cases. Avoid posting raw agent output as your review.
+
+A human-driven review means you understood the PR, formed your own judgment,
+and can explain every finding. Approving means you believe the change fits
+the project's direction and conventions, not just that no tool complained.
+See [LADDER.md § Substantive reviews](LADDER.md#substantive-reviews) for
+what counts. Do not submit agent text as your own if you did not perform an
+examination of the output. Treat agent output as a private triage list and
+verify findings yourself, ideally by running the change.
+
+#### Leave feedback that is valuable, not burdensome
+
+Review has a cost. Keep signal high:
+
+- **Curate:** Filter agent suggestions. Drop false positives, duplicates of
+  automated findings, and non-consequential nits.
+- **Prioritize:** Separate must-fix from suggestion. Make clear what blocks
+  merge when you use "Request changes."
+- **Explain why:** Link to the relevant ADR or doc, state the concern, and
+  suggest an alternative. "Fix this" without context is not a review.
+- **Match scope:** Do not turn a focused fix into a redesign. Note
+  follow-ups separately.
+- **Follow through:** Recheck updates and confirm fixes. An approval that
+  says what you checked is more useful than a silent checkmark.
+
 ### Reworking a PR
 
 When a PR needs a significant change in approach — not just addressing review feedback, but rethinking the implementation or design — close the existing PR with a comment explaining why, and open a new one. Link the new PR to the old one for historical continuity. This is preferred over force-pushing because:
