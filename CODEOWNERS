@@ -1,19 +1,6 @@
-# Maintainers and writers have approval access to all resources
-# (wildcard). See LADDER.md for the roles.
-* @fullsend-ai/maintainers @fullsend-ai/fullsend-writers
-
-# Submodule paths — no code-owner review required so Renovate
-# digest bumps can auto-merge after CI passes.
-# GitHub CODEOWNERS uses last-match-wins, so these blank-owner
-# entries after the wildcard override the wildcard owners for
-# these paths only. Entries are root-anchored so the exemption
-# cannot leak to same-named paths at other depths.
-/experiments
-
 # Files reserved for maintainers. These set out the roles, the code
 # owners and the architecture decisions, so a writer's approval does not
-# count on them (LADDER.md, "Files reserved for maintainers"). They come
-# after the wildcard because the last matching entry wins.
+# count on them (LADDER.md, "Files reserved for maintainers").
 # .gitmodules maps submodule fetch URLs, so URL swaps must keep
 # @fullsend-ai/maintainers review (#6082).
 #

@@ -124,9 +124,8 @@ notification issue as the removal issue:
    notification issue is then closed.
 
 Code ownership follows team membership. [CODEOWNERS](CODEOWNERS) names
-the maintainers team and the Write team, not individual users, so
-removing someone from those teams also removes their code owner
-approval. No per-user CODEOWNERS edit is needed. If CODEOWNERS ever
+the maintainers team. Removing someone from that team revokes their
+ability to approve as a code owner. If CODEOWNERS ever
 lists individual users, the removal pull request must also remove the
 username there.
 
