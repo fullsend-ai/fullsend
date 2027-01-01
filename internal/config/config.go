@@ -835,7 +835,19 @@ type ModelsConfig struct {
 // workflow stages. They are NOT harness role: values — "code" and
 // "fix" both carry role: coder.
 func ValidAgentNames() []string {
-	return []string{"triage", "code", "review", "fix", "retro", "prioritize"}
+	return []string{"triage", "code", "review", "fix", "retro", "prioritize", "repo-finder"}
+}
+
+// pollerOnlyAgents are the built-in agents only the Jira poller starts: no
+// comment, label or forge event routes to them, and no workflow stage
+// routes them. repo-finder chooses the targets of a shared Jira issue
+// (ADR 0186).
+var pollerOnlyAgents = []string{"repo-finder"}
+
+// IsPollerOnlyAgent reports whether name is a built-in agent that only the
+// Jira poller starts.
+func IsPollerOnlyAgent(name string) bool {
+	return slices.Contains(pollerOnlyAgents, strings.ToLower(name))
 }
 
 // builtinAgentRoles maps each built-in agent (ValidAgentNames) to the roles:
@@ -849,6 +861,9 @@ var builtinAgentRoles = map[string][]string{
 	"fix":        {"fix", "coder"},
 	"retro":      {"retro"},
 	"prioritize": {"prioritize"},
+	// repo-finder chooses the targets of a shared Jira issue (ADR 0186)
+	// with the triage app's read access.
+	"repo-finder": {"triage"},
 }
 
 // BuiltinAgentSelected reports whether the configured roles (ConfigRoles,

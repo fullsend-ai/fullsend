@@ -102,7 +102,7 @@ func runKey(agent string) string { return agent + ":run" }
 
 // holdKeys are the keys a stored hold may use: the agents whose requests a
 // hold can keep, and the run of a lead step.
-var holdKeys = []string{agentTriage, agentCode, runKey(agentTriage)}
+var holdKeys = []string{agentTriage, agentCode, runKey(agentTriage), agentRepoFinder, runKey(agentRepoFinder)}
 
 // isRequestKey reports whether a requestHolds key holds a request, not a
 // run.

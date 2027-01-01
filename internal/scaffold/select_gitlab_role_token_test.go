@@ -37,6 +37,7 @@ func TestSelectGitLabRoleTokenBuiltins(t *testing.T) {
 	}{
 		{"poller", "poller", "", "FULLSEND_GITLAB_POLLER_TOKEN", "poller-pat"},
 		{"analyst", "agent", "review", "FULLSEND_GITLAB_ANALYST_TOKEN", "analyst-pat"},
+		{"repo-finder", "agent", "repo-finder", "FULLSEND_GITLAB_ANALYST_TOKEN", "analyst-pat"},
 		{"coder", "agent", "fix", "FULLSEND_GITLAB_CODER_TOKEN", "coder-pat"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

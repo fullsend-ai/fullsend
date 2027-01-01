@@ -178,6 +178,7 @@ func builtinReadinessSpecs() []builtinSpec {
 				"prioritize",
 				"retro",
 				"scribe",
+				"repo-finder",
 			},
 			required: []Capability{
 				CapReadIssues,

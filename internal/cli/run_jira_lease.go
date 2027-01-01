@@ -23,8 +23,12 @@ import (
 // for a connection that failed to resolve, so confirmJiraLease fails closed.
 var sharedJiraEnabled = func(jiraConn) bool { return false }
 
+// sharedJiraEnv is set to 1 for the run's scripts in a shared Jira project,
+// where the agents' label guard reserves the coordination label prefixes.
+const sharedJiraEnv = "FULLSEND_SHARED_JIRA"
+
 // jiraLeadAgents are the agents a shared Jira step runs only in its lead.
-var jiraLeadAgents = map[string]bool{"triage": true}
+var jiraLeadAgents = map[string]bool{"triage": true, "repo-finder": true}
 
 // newJiraLeaseClient builds the client that reads and releases a run's
 // lead lease; tests replace it.
@@ -86,25 +90,9 @@ func confirmJiraLease(ctx context.Context, jc jiraConn, agentName string, opts s
 	if opts.statusRepo == "" {
 		return nil, "missing repository identity"
 	}
-	target := jirapoll.RunTarget{Repo: opts.statusRepo}
-	switch forgePlatform {
-	case repos.ForgeGitHub:
-		target.Forge = jirapoll.TargetForgeGitHub
-	case repos.ForgeGitLab:
-		target.Forge = jirapoll.TargetForgeGitLab
-		// The poller's --gitlab-url defaults to gitlab.com, and so does the
-		// run's GitLab client when no URL is set.
-		raw, _ := gl.ResolveBaseURL("")
-		if raw == "" {
-			raw = gitLabDefaultURL
-		}
-		u, err := normalizeJiraGitLabURL(raw)
-		if err != nil {
-			return nil, err.Error()
-		}
-		target.GitLabURL = u
-	default:
-		return nil, fmt.Sprintf("shared Jira projects do not support forge %q", forgePlatform)
+	target, refusal := jiraRunTarget(opts, forgePlatform)
+	if refusal != "" {
+		return nil, refusal
 	}
 	client, err := newJiraLeaseClient(conn)
 	if err != nil {
@@ -121,6 +109,32 @@ func confirmJiraLease(ctx context.Context, jc jiraConn, agentName string, opts s
 		return nil, got.Reason
 	}
 	return &jiraRunLease{lease: got, client: client}, ""
+}
+
+// jiraRunTarget names the repository a shared Jira run works for as the
+// poller does, or says why it cannot.
+func jiraRunTarget(opts statusOpts, forgePlatform string) (jirapoll.RunTarget, string) {
+	target := jirapoll.RunTarget{Repo: opts.statusRepo}
+	switch forgePlatform {
+	case repos.ForgeGitHub:
+		target.Forge = jirapoll.TargetForgeGitHub
+	case repos.ForgeGitLab:
+		target.Forge = jirapoll.TargetForgeGitLab
+		// The poller's --gitlab-url defaults to gitlab.com, and so does the
+		// run's GitLab client when no URL is set.
+		raw, _ := gl.ResolveBaseURL("")
+		if raw == "" {
+			raw = gitLabDefaultURL
+		}
+		u, err := normalizeJiraGitLabURL(raw)
+		if err != nil {
+			return jirapoll.RunTarget{}, err.Error()
+		}
+		target.GitLabURL = u
+	default:
+		return jirapoll.RunTarget{}, fmt.Sprintf("shared Jira projects do not support forge %q", forgePlatform)
+	}
+	return target, ""
 }
 
 // finish ends the run's lease once its post-script succeeded. Only a run

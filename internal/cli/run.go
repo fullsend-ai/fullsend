@@ -52,6 +52,7 @@ import (
 	"github.com/fullsend-ai/fullsend/internal/pluginformat"
 	"github.com/fullsend-ai/fullsend/internal/prescript"
 	"github.com/fullsend-ai/fullsend/internal/randutil"
+	"github.com/fullsend-ai/fullsend/internal/repofinder"
 	"github.com/fullsend-ai/fullsend/internal/repos"
 	"github.com/fullsend-ai/fullsend/internal/resolve"
 	"github.com/fullsend-ai/fullsend/internal/retry"
@@ -580,6 +581,17 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 		return nativeBundle.cleanupErr
 	}
 
+	// 0b. repo-finder's workspace (ADR 0186) is named before the harness
+	// loads, so its host_files resolve to this run's own directory.
+	if agentName == repofinder.Agent {
+		cleanup, err := newRepoFinderWorkspace(rFlags.offline)
+		if err != nil {
+			printer.StepFail("Could not prepare the repo-finder workspace")
+			return err
+		}
+		defer cleanup()
+	}
+
 	absFullsendDir, err := filepath.Abs(fullsendDir)
 	if err != nil {
 		return fmt.Errorf("resolving fullsend dir: %w", err)
@@ -1089,6 +1101,11 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 	// Jira consumers read connections.jira from the canonical entity-source
 	// model (declared explicitly or translated from tracker.jira).
 	runJiraConn := lookupJiraConn(orgCfg)
+	// The agents' label guard reserves the coordination label prefixes
+	// only in a shared Jira project (ADR 0186 item 1).
+	if sharedJiraEnabled(runJiraConn) {
+		setFlagEnv(sharedJiraEnv, "1")
+	}
 	jiraEnv, err := resolveJiraRunEnv(ctx, sOpts.trackerSource, runJiraConn, rFlags.offline, discoverJiraGatewayURL)
 	if err != nil {
 		return err
@@ -2616,6 +2633,12 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 		return nil
 	}
 
+	// 4b. repo-finder's snapshot is taken here, not in a script: its mint
+	// route needs the job's OIDC credentials (ADR 0186, ADR 0073).
+	if err := prepareRepoFinderWorkspace(ctx, runJiraConn, agentName, sOpts, forgePlatform, mintURL, dispatchRunTurn(absFullsendDir, agentName, forgePlatform), printer); err != nil {
+		return err
+	}
+
 	if err := reportHostFileCredentials(h, printer, reportedHostFiles); err != nil {
 		return err
 	}
@@ -3854,7 +3877,13 @@ bootstrapSandbox:
 	}
 	printer.Blank()
 
-	return runTerminalError(h.ValidationLoop != nil, validationPassed, lastIterTimedOut, lastExitCode, agentExitReason, runCount, lastIterElapsed, timeout)
+	termErr := runTerminalError(h.ValidationLoop != nil, validationPassed, lastIterTimedOut, lastExitCode, agentExitReason, runCount, lastIterElapsed, timeout)
+	if agentName == repofinder.Agent && h.ValidationLoop != nil && !validationPassed && !lastIterTimedOut {
+		// Another lead turn would get the same output from the same
+		// candidates (ADR 0186 item 3).
+		return fatalStep("repo-finder's output failed validation in every iteration", termErr)
+	}
+	return termErr
 }
 
 func bootstrapCommon(sandboxName, fullsendBinary string, h *harness.Harness) error {

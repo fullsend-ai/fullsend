@@ -534,7 +534,7 @@ URL agents are re-pinned in `config.yaml`. Local-path agents whose harness YAML 
 ## `agent set`
 
 Sets `runtime`, `model` and/or `effort` for one agent in `.fullsend/config.yaml` (per-repo
-configs). A built-in agent (`triage`, `code`, `review`, `fix`, `retro`, `prioritize`) without an
+configs). A built-in agent (`triage`, `code`, `review`, `fix`, `retro`, `prioritize`, `repo-finder`) without an
 entry gets a name-only entry; a custom agent's settings land on its `source:` entry (or, for an
 agent registered in `config.base.yaml`, on a name-only overlay entry that merges onto it). Only the
 flags given change; pass an empty value (`--model ""`) to clear a setting. The result is validated

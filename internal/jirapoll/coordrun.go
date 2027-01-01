@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/fullsend-ai/fullsend/internal/forge"
@@ -55,9 +56,9 @@ const dispatchClockSkew = 2 * time.Minute
 // ParseRunTurn); a transport that carries only the normalized event, such as
 // a GitLab pipeline, gives the time its dispatch was created instead.
 type RunTurn struct {
-	Request      time.Time // when the step's request was made
-	LeadAt       time.Time // when the turn's lead: label was added
-	DispatchedAt time.Time // when the run's dispatch was created, if LeadAt is unknown
+	Request      time.Time `json:"request,omitzero"`       // when the step's request was made
+	LeadAt       time.Time `json:"lead_at,omitzero"`       // when the turn's lead: label was added
+	DispatchedAt time.Time `json:"dispatched_at,omitzero"` // when the run's dispatch was created, if LeadAt is unknown
 }
 
 // coordinationMember is the event payload member in which the poller names
@@ -124,6 +125,10 @@ type Lease struct {
 	turn     RunTurn // the confirmed turn: its request and lead time
 }
 
+// Turn returns the lead turn a held lease confirmed, with its request and
+// lead time filled in.
+func (l Lease) Turn() RunTurn { return l.turn }
+
 // CheckLease reports whether target still holds the lead lease of agent's
 // step on issueKey that its run was dispatched for (ADR 0186 items 2 and 3):
 // the lead turn that turn names is still the step's live lease at now, with
@@ -136,6 +141,13 @@ type Lease struct {
 // runs the step again. An error means the lease could not be read at all.
 func CheckLease(ctx context.Context, c LeaseClient, target RunTarget, issueKey, agent string, turn RunTurn, now time.Time) (Lease, error) {
 	return checkLease(ctx, c, target, issueKey, agent, turn, now, postScriptMargin)
+}
+
+// ConfirmTurn reports whether target still holds the lead lease of turn,
+// as CheckLease does but with no margin: for a write the run makes right
+// after a CheckLease that left it the margin, such as repo-finder's apply.
+func ConfirmTurn(ctx context.Context, c LeaseClient, target RunTarget, issueKey, agent string, turn RunTurn, now time.Time) (Lease, error) {
+	return checkLease(ctx, c, target, issueKey, agent, turn, now, 0)
 }
 
 func checkLease(ctx context.Context, c LeaseClient, target RunTarget, issueKey, agent string, turn RunTurn, now time.Time, margin time.Duration) (Lease, error) {
@@ -291,4 +303,96 @@ func (l Lease) Stop(ctx context.Context, c LeaseClient, reason string) error {
 		return fmt.Errorf("remove %s: %w", l.label, err)
 	}
 	return nil
+}
+
+// RepositoryIdentity returns target's identity in coordination labels: a
+// lowercase <host>/<path>, as the poller names it.
+func RepositoryIdentity(target RunTarget) (string, error) {
+	return repoIdentity(target.options())
+}
+
+// ValidRepositoryIdentity reports whether id is a lowercase <host>/<path>
+// that a coordination label may carry.
+func ValidRepositoryIdentity(id string) bool { return validRepoID(id) }
+
+// TargetLabel returns the target: label that names repoID as a code target
+// (ADR 0186 item 4). Only fullsend host code with the shared Jira account
+// may add it.
+func TargetLabel(repoID string) (string, error) { return formatCoordLabel(coordTarget, repoID) }
+
+// IsReservedLabel reports whether label is a coordination label that only
+// fullsend's host code writes (candidate:, lead:, retry:, target:) or a
+// person writes (force-target:), matched case-insensitively, malformed
+// values included (ADR 0186 items 1 and 8).
+func IsReservedLabel(label string) bool { return isReservedLabel(label) }
+
+// NeedsHumanLabel returns fs:<agent>:needs-human, the label that stops a
+// step of agent for a person (ADR 0186 item 3).
+func NeedsHumanLabel(agent string) string { return needsHumanLabel(agent) }
+
+// StepCandidates returns the repositories that registered for agent's step
+// on issueKey in time to take part, sorted: those whose candidate: label,
+// added by the shared account, is on the issue and was added before the
+// step's registration closed (ADR 0186 items 2 and 7). The step is the one
+// request opened, the request of the run's lead turn; a zero request reads
+// it from target's request holds, as CheckLease does. An incomplete
+// changelog is an error, so no candidate is missed.
+func StepCandidates(ctx context.Context, c LeaseClient, target RunTarget, issueKey, agent string, request time.Time) ([]string, error) {
+	if request.IsZero() {
+		p := &Poller{opts: target.options()}
+		raw, err := c.GetEntityProperty(ctx, issueKey, p.holdsKey())
+		if errors.Is(err, forge.ErrNotFound) {
+			return nil, fmt.Errorf("the poller holds no step on %s", issueKey)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("get holds property: %w", err)
+		}
+		holds, expired := p.parseHolds(raw)
+		for key, t := range expired {
+			holds[key] = t
+		}
+		request = holds[agent]
+	}
+	if request.IsZero() {
+		return nil, fmt.Errorf("the poller holds no %s step on %s", agent, issueKey)
+	}
+	me, err := c.GetMyself(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("get the Jira account: %w", err)
+	}
+	if me == nil || userID(*me) == "" {
+		return nil, errors.New("the Jira account has no account ID")
+	}
+	issue, err := c.GetIssue(ctx, issueKey)
+	if err != nil {
+		return nil, fmt.Errorf("get issue %s: %w", issueKey, err)
+	}
+	if issue == nil {
+		return nil, fmt.Errorf("get issue %s: no issue returned", issueKey)
+	}
+	changelog, complete, err := c.ListChangelogWithCompleteness(ctx, issueKey)
+	if err != nil {
+		return nil, fmt.Errorf("list changelog of %s: %w", issueKey, err)
+	}
+	if !complete {
+		return nil, fmt.Errorf("the changelog of %s could not be read to its end", issueKey)
+	}
+	created, _ := parseJiraTimestamp(issue.Fields.Created)
+	st := deriveCoordState(coordInput{
+		changelog: changelog,
+		created:   created,
+		creator:   issue.Fields.Creator,
+		current:   issue.Fields.Labels,
+		selfID:    userID(*me),
+		isPerson:  func(jira.User) bool { return false },
+	})
+	regClose := request.Add(registrationWindow)
+	var out []string
+	for repo, at := range st.candidates {
+		if !at.After(regClose) {
+			out = append(out, repo)
+		}
+	}
+	slices.Sort(out)
+	return out, nil
 }

@@ -582,7 +582,7 @@ func builtinRegistrations() []Registration {
 				CapWriteLabels,
 				CapApproveMergeRequest,
 			},
-			Agents: []string{"analyst", "review", "triage", "prioritize", "retro", "scribe"},
+			Agents: []string{"analyst", "review", "triage", "prioritize", "retro", "scribe", "repo-finder"},
 		},
 		{
 			Name:           RoleCoder,

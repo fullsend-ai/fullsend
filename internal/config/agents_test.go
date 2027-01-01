@@ -74,7 +74,14 @@ func TestRoutedAgentNames(t *testing.T) {
 	on := true
 
 	all := RoutedAgentNames(nil)
-	assert.ElementsMatch(t, ValidAgentNames(), all, "nothing configured: every built-in is routed")
+	var stageRouted []string
+	for _, name := range ValidAgentNames() {
+		if !IsPollerOnlyAgent(name) {
+			stageRouted = append(stageRouted, name)
+		}
+	}
+	assert.ElementsMatch(t, stageRouted, all, "nothing configured: every built-in but the poller-only ones is routed")
+	assert.NotContains(t, RoutedAgentNames([]AgentEntry{{Name: "Repo-Finder", Enabled: &on}}), "Repo-Finder", "a poller-only agent is never routed, even with an entry")
 
 	disabled := RoutedAgentNames([]AgentEntry{{Name: "triage", Enabled: &off}})
 	assert.NotContains(t, disabled, "triage")
@@ -86,5 +93,5 @@ func TestRoutedAgentNames(t *testing.T) {
 
 	reenabled := RoutedAgentNames([]AgentEntry{{Name: "triage", Enabled: &off}, {Name: "triage", Enabled: &on}})
 	assert.Contains(t, reenabled, "triage", "the last entry wins")
-	assert.Len(t, reenabled, len(ValidAgentNames()), "an enabled built-in entry is not listed twice")
+	assert.Len(t, reenabled, len(stageRouted), "an enabled built-in entry is not listed twice")
 }

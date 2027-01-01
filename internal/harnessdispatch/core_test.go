@@ -200,13 +200,15 @@ func TestDispatch_GitHubCustomAgentNotDropped(t *testing.T) {
 }
 
 func TestDropGitHubRoutedBuiltins(t *testing.T) {
-	matched := []TriggeredHarness{{Name: "code"}, {Name: "issue-ping"}, {Name: "Triage"}}
+	matched := []TriggeredHarness{{Name: "code"}, {Name: "issue-ping"}, {Name: "Triage"}, {Name: "repo-finder"}}
 	captureLog(t)
 
+	// A poller-only built-in has no GitHub stage route, so it is kept.
 	gh := &normevent.Event{Source: normevent.Source{System: normevent.SystemGitHub}}
 	kept := dropGitHubRoutedBuiltins(matched, gh)
-	require.Len(t, kept, 1)
+	require.Len(t, kept, 2)
 	assert.Equal(t, "issue-ping", kept[0].Name)
+	assert.Equal(t, "repo-finder", kept[1].Name)
 
 	for _, sys := range []normevent.SourceSystem{normevent.SystemJira, normevent.SystemGitLab} {
 		ev := &normevent.Event{Source: normevent.Source{System: sys}}

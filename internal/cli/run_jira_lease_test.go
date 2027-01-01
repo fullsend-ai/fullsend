@@ -38,6 +38,7 @@ type fakeLeaseClient struct {
 	properties map[string]json.RawMessage
 	issue      jira.Issue
 	changelog  []jira.ChangelogEntry
+	turn       jirapoll.RunTurn // the lead turn the fake's lease is for
 }
 
 const leaseJiraTime = "2006-01-02T15:04:05.000-0700"
@@ -52,6 +53,7 @@ func newFakeLeaseClient(now time.Time, holdsKey, repoID string) *fakeLeaseClient
 		"triage:run": leadAt.UTC().Format(time.RFC3339Nano),
 	})
 	return &fakeLeaseClient{
+		turn:       jirapoll.RunTurn{Request: request, LeadAt: leadAt},
 		holdsKey:   holdsKey,
 		leadLabel:  lead,
 		properties: map[string]json.RawMessage{holdsKey: holds},

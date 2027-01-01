@@ -51,7 +51,7 @@ fullsend_select_gitlab_role_token() {
         _fs_role="poller"
         _fs_secret="FULLSEND_GITLAB_POLLER_TOKEN"
         ;;
-      analyst|review|triage|prioritize|retro|scribe)
+      analyst|review|triage|prioritize|retro|scribe|repo-finder)
         _fs_role="analyst"
         _fs_secret="FULLSEND_GITLAB_ANALYST_TOKEN"
         ;;
@@ -101,6 +101,7 @@ by_agent = {
     "prioritize": "analyst",
     "retro": "analyst",
     "scribe": "analyst",
+    "repo-finder": "analyst",
     "coder": "coder",
     "code": "coder",
     "fix": "coder",

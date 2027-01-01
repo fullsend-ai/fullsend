@@ -511,6 +511,55 @@ func TestRunIssuesLabel_JiraDenied(t *testing.T) {
 	}
 }
 
+// In a shared Jira project, scripts never change a coordination label;
+// outside one, such a label is an ordinary label, and fs:*:needs-human is
+// never reserved.
+func TestRunIssuesLabel_JiraSharedReservedLabels(t *testing.T) {
+	oldShared := sharedJiraEnabled
+	t.Cleanup(func() { sharedJiraEnabled = oldShared })
+	for _, op := range []labelOp{labelAdd, labelRemove} {
+		for _, label := range []string{"lead:github.com/acme/app", "Target:github.com/acme/app", "force-target:x", " lead:github.com/acme/app"} {
+			t.Run(op.verb+" "+label, func(t *testing.T) {
+				sharedJiraEnabled = func(jiraConn) bool { return true }
+				// The issue carries the label only for a removal, so
+				// either operation reaches Jira when it is allowed.
+				var seed []string
+				if op.verb == labelRemove.verb {
+					seed = []string{label}
+				}
+				tc, fake := newLabelJiraFake(t, seed...)
+				cfg := issuesLabelConfig{
+					trackerName:      trackerJira,
+					project:          "PROJ",
+					number:           5,
+					label:            label,
+					testClient:       tc,
+					testPrinter:      ui.New(&bytes.Buffer{}),
+					testConfigReader: jiraCreateConfig(t, "PROJ"),
+				}
+				err := runIssuesLabel(context.Background(), &cfg, op)
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), "is a shared Jira coordination label; only fullsend writes those, so this command does not "+op.verb+" it")
+				assert.Zero(t, fake.LabelWrites)
+
+				if strings.TrimSpace(label) != label {
+					return // a padded label is checked only for the refusal
+				}
+				sharedJiraEnabled = func(jiraConn) bool { return false }
+				require.NoError(t, runIssuesLabel(context.Background(), &cfg, op), "outside a shared project it is an ordinary label")
+				assert.Equal(t, 1, fake.LabelWrites, "the label reached Jira")
+			})
+		}
+	}
+	sharedJiraEnabled = func(jiraConn) bool { return true }
+	tc, _ := newLabelJiraFake(t)
+	cfg := issuesLabelConfig{
+		trackerName: trackerJira, project: "PROJ", number: 5, label: "fs:repo-finder:needs-human",
+		testClient: tc, testPrinter: ui.New(&bytes.Buffer{}), testConfigReader: jiraCreateConfig(t, "PROJ"),
+	}
+	require.NoError(t, runIssuesLabel(context.Background(), &cfg, labelAdd))
+}
+
 func TestRunIssuesLabel_JiraRefusal(t *testing.T) {
 	tc, fake := newLabelJiraFake(t)
 	fake.LabelError = fmt.Errorf("jira api: 403: %w", forge.ErrForbidden)

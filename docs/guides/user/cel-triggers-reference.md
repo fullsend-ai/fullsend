@@ -31,7 +31,7 @@ When you register a custom agent and give it a `trigger` expression, fullsend ha
 
 ### Coexistence with built-in agents
 
-Built-in agents (triage, code, review, fix, retro, prioritize) are routed by the dispatch workflow's stage-based routing logic. Custom agents with CEL triggers run alongside them — the two mechanisms coexist. A single event can trigger both a built-in agent via stage routing and one or more custom agents via CEL matching.
+Built-in agents (triage, code, review, fix, retro, prioritize) are routed by the dispatch workflow's stage-based routing logic. The built-in repo-finder agent has no trigger: only the Jira poller starts it, in a shared Jira project. Custom agents with CEL triggers run alongside them — the two mechanisms coexist. A single event can trigger both a built-in agent via stage routing and one or more custom agents via CEL matching.
 
 On GitHub, CEL dispatch ignores the `trigger` of any agent registered under a
 built-in name (matched case-insensitively), including an override whose harness
