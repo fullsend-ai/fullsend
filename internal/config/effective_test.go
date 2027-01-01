@@ -9,13 +9,14 @@ import (
 )
 
 func TestEffectiveYAML_LayersOverlayBaseAndDefaults(t *testing.T) {
-	overlay, err := ParsePerRepoConfigWriter([]byte("kill_switch: true\nruntime: pi\nauthorization:\n  - provider: owners_file\n" +
+	overlay, err := ParsePerRepoConfigWriter([]byte("kill_switch: true\nresolve_fixed_threads: true\nruntime: pi\nauthorization:\n  - provider: owners_file\n" +
 		"agents:\n  - name: review\n    harness: { timeout_minutes: 90 }\n  - name: code\n    effort: high\n"))
 	require.NoError(t, err)
 	base := []byte(`version: "1"
 mint_url: https://mint.example.com
 roles: [triage]
 runtime: claude
+resolve_fixed_threads: false
 allowed_remote_resources:
   - https://example.com/
 tracker:
@@ -49,6 +50,7 @@ agents:
 	require.NoError(t, yaml.Unmarshal(data, &got))
 
 	assert.Equal(t, true, got["kill_switch"], "overlay wins")
+	assert.Equal(t, true, got["resolve_fixed_threads"], "overlay wins")
 	assert.Equal(t, "pi", got["runtime"], "overlay wins over the base")
 	assert.Equal(t, "https://mint.example.com", got["mint_url"])
 	assert.Equal(t, []any{"triage"}, got["roles"])
@@ -188,6 +190,7 @@ func TestEffectiveYAML_CodeDefaultsAndNil(t *testing.T) {
 	var got map[string]any
 	require.NoError(t, yaml.Unmarshal(data, &got))
 	assert.Equal(t, false, got["kill_switch"])
+	assert.Equal(t, false, got["resolve_fixed_threads"])
 	assert.NotContains(t, got, "agents")
 	assert.NotContains(t, got, "authorization")
 
