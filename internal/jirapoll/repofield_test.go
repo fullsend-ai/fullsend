@@ -18,6 +18,8 @@ func TestRepoIDFromURL(t *testing.T) {
 		{"https://github.com/acme/platform/", "github.com/acme/platform"},
 		{" https://github.com/acme/platform ", "github.com/acme/platform"},
 		{"https://gitlab.example.com:443/group/sub/project", "gitlab.example.com/group/sub/project"},
+		{"https://gitlab.example.com:80/group/project", "gitlab.example.com:80/group/project"},
+		{"https://github.com/Org/Repo.GIT", "github.com/org/repo"},
 		{"https://gitlab.example.com:8443/group/project", "gitlab.example.com:8443/group/project"},
 		{"HTTPS://github.com/acme/platform", "github.com/acme/platform"},
 		{"http://github.com/acme/platform", ""},

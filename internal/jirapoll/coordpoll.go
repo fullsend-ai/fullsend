@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/fullsend-ai/fullsend/internal/config"
@@ -22,8 +24,9 @@ const (
 // coordWrite is one coordination label the poller adds to or removes from
 // an issue after the commit, for this repository.
 type coordWrite struct {
-	kind string // coordCandidate, coordLead, ...
-	add  bool
+	kind        string // coordCandidate, coordLead, ...
+	add         bool
+	afterCommit bool // only once the issue's checkpoint is committed
 }
 
 // searchOwnCandidates returns the issues of the project set that carry this
@@ -37,7 +40,7 @@ func (p *Poller) searchOwnCandidates(ctx context.Context) ([]jira.Issue, error) 
 		return nil, fmt.Errorf("shared_jira: %w", err)
 	}
 	jql := config.ScopeJQLToProjects(p.opts.JiraProjects, fmt.Sprintf("labels = %q", label)) + " ORDER BY updated ASC"
-	issues, err := p.client.SearchIssues(ctx, jql, 0, p.lastCheckKey())
+	issues, err := p.client.SearchIssues(ctx, jql, 0, p.lastCheckKey(), p.codeHoldKey())
 	if errors.Is(err, jira.ErrSearchTruncated) {
 		log.Printf("WARNING: the search for issues labelled %s stopped after %d issues with more remaining; the open steps beyond them were not examined this cycle", label, len(issues))
 		err = nil
@@ -86,17 +89,6 @@ func (p *Poller) coordStateOf(issue jira.Issue, changelog []jira.ChangelogEntry,
 // from a deleted user or a system process, is no person's.
 func (p *Poller) isPerson(u jira.User) bool {
 	return userID(u) != "" && p.actorKind(JiraEvent{Type: "label_changed", ChangeAuthor: u}) == "human"
-}
-
-// hasRequest reports whether records include a request for triage or code,
-// the agents whose requests register candidates (ADR 0186 item 2).
-func hasRequest(records []issueRecord) bool {
-	for _, r := range records {
-		if r.record.Agent == agentTriage || r.record.Agent == agentCode {
-			return true
-		}
-	}
-	return false
 }
 
 // registerCandidate adds this repository's candidate: label to the issue of
@@ -148,11 +140,18 @@ func (p *Poller) registerCandidate(ctx context.Context, pc *pendingCheckpoint) e
 // coordination, so a slow dispatch does not use up their time. A write
 // that fails or runs out of time logs a WARNING and the cycle goes on: the
 // labels are best effort, as the lock is (ADR 0186).
-func (p *Poller) writeCoordLabels(ctx context.Context, pending []pendingCheckpoint) {
+func (p *Poller) writeCoordLabels(ctx context.Context, pending []pendingCheckpoint, committed []pendingCheckpoint) {
 	ctx, cancelAll := context.WithTimeout(ctx, p.opts.RemoveLabelsTimeout)
 	defer cancelAll()
+	done := make(map[string]bool, len(committed))
+	for _, pc := range committed {
+		done[pc.issueKey] = true
+	}
 	for _, pc := range pending {
 		for _, w := range pc.coordWrites {
+			if w.afterCommit && !done[pc.issueKey] {
+				continue
+			}
 			label, err := formatCoordLabel(w.kind, p.selfRepoID)
 			if err != nil {
 				log.Printf("WARNING: %s: %v", pc.issueKey, err)
@@ -162,7 +161,13 @@ func (p *Poller) writeCoordLabels(ctx context.Context, pending []pendingCheckpoi
 			if w.add {
 				verb = "adding"
 			}
-			if err := ctx.Err(); err != nil {
+			// The deadline is compared too: its timer can fire a little
+			// after it passes.
+			if dl, _ := ctx.Deadline(); ctx.Err() != nil || !time.Now().Before(dl) {
+				err := ctx.Err()
+				if err == nil {
+					err = context.DeadlineExceeded
+				}
 				log.Printf("WARNING: %s label %s on %s: no time was left (%v)", verb, label, pc.issueKey, err)
 				continue
 			}
@@ -178,4 +183,160 @@ func (p *Poller) writeCoordLabels(ctx context.Context, pending []pendingCheckpoi
 			}
 		}
 	}
+}
+
+// targetSet is the repositories the code of an issue goes to, and which
+// source named them (ADR 0186 item 4).
+type targetSet struct {
+	repos  map[string]bool
+	source string // "force-target:", "repository field" or "target:"; "" when none is set
+	// invalid reports a repository field whose value is not a repository
+	// URL: the field is set, so target: does not apply, but it names no
+	// repository, so code waits until a person corrects it (fail closed).
+	invalid bool
+}
+
+// resolveTargets returns the code targets of an issue: those a person named
+// with force-target:, else the repository in the ADR 0176 field, else those
+// the shared account named with target:. A field value that is not a
+// repository URL logs a WARNING and names no target, without falling back
+// to target:. A failed read of the field is an error, so the issue is read
+// again next cycle.
+func (p *Poller) resolveTargets(ctx context.Context, issueKey string, st *coordState) (targetSet, error) {
+	if len(st.forceTargets) > 0 {
+		return targetSet{repos: keySet(st.forceTargets), source: "force-target:"}, nil
+	}
+	id, ok, err := p.repositoryFieldTarget(ctx, issueKey)
+	switch {
+	case errors.Is(err, errInvalidRepoField):
+		log.Printf("WARNING: %v; code waits until a person corrects it or adds force-target: (ADR 0186)", err)
+		return targetSet{invalid: true}, nil
+	case err != nil:
+		return targetSet{}, err
+	case ok:
+		return targetSet{repos: map[string]bool{id: true}, source: "repository field"}, nil
+	}
+	if len(st.targets) > 0 {
+		return targetSet{repos: keySet(st.targets), source: "target:"}, nil
+	}
+	return targetSet{}, nil
+}
+
+func keySet(m map[string]time.Time) map[string]bool {
+	out := make(map[string]bool, len(m))
+	for k := range m {
+		out[k] = true
+	}
+	return out
+}
+
+// codeOutcome is what a cycle's code request means for this repository.
+type codeOutcome int
+
+const (
+	codeNone      codeOutcome = iota // no code request among the records
+	codeWaiting                      // no code target yet, or an invalid repository field
+	codeElsewhere                    // targets are set and this repository is not one
+	codeHere                         // this repository is a code target
+)
+
+// gateCodeRecords keeps a code record only when this repository is a code
+// target of the issue (ADR 0186 item 4). Other agents' records pass. It
+// returns the records kept, what the code request means for this
+// repository and the time of the earliest code request a label addition
+// made, which is the one a hold can replay (zero when there is none).
+func (p *Poller) gateCodeRecords(ctx context.Context, issueKey string, st *coordState, records []issueRecord) ([]issueRecord, codeOutcome, time.Time, error) {
+	if !slices.ContainsFunc(records, isCodeRecord) {
+		return records, codeNone, time.Time{}, nil
+	}
+	var requestAt time.Time
+	if r := firstLabelAddedCode(records); r != nil {
+		requestAt = r.at
+	}
+	targets, err := p.resolveTargets(ctx, issueKey, st)
+	switch {
+	case err != nil:
+		return nil, codeNone, time.Time{}, err
+	case targets.invalid:
+		warnUnholdable(issueKey, requestAt)
+		return withoutAgent(records, agentCode), codeWaiting, requestAt, nil
+	case targets.source == "":
+		log.Printf("%s: a code request waits for a target; code runs only in repositories named by force-target:, the repository field or target: (ADR 0186)", issueKey)
+		warnUnholdable(issueKey, requestAt)
+		return withoutAgent(records, agentCode), codeWaiting, requestAt, nil
+	case !targets.repos[p.selfRepoID]:
+		log.Printf("%s: this repository is not a code target (targets from %s), so the code request starts nothing here", issueKey, targets.source)
+		return withoutAgent(records, agentCode), codeElsewhere, requestAt, nil
+	}
+	return records, codeHere, requestAt, nil
+}
+
+func isCodeRecord(r issueRecord) bool { return r.record.Agent == agentCode }
+
+// firstLabelAddedCode returns the earliest code record a label addition
+// made, or nil.
+func firstLabelAddedCode(records []issueRecord) *issueRecord {
+	var first *issueRecord
+	for i, r := range records {
+		if isCodeRecord(r) && r.eventType == "label_changed" && r.labelAction == "added" && (first == nil || r.at.Before(first.at)) {
+			first = &records[i]
+		}
+	}
+	return first
+}
+
+// warnUnholdable logs a WARNING when a code request that waits for a target
+// cannot be held: only a label addition stays in the changelog to be read
+// again, not, for example, the opened event of an issue created with the
+// request label.
+func warnUnholdable(issueKey string, requestAt time.Time) {
+	if requestAt.IsZero() {
+		log.Printf("WARNING: %s: a code request that did not come from adding a label cannot wait for a target, so it is dropped; add the request label again once a target is set (ADR 0186)", issueKey)
+	}
+}
+
+// heldCodeDropped reports whether the record cap dropped every code record
+// that gating kept.
+func heldCodeDropped(gated []issueRecord, kept []DispatchRecord) bool {
+	return slices.ContainsFunc(gated, isCodeRecord) && !slices.ContainsFunc(kept, func(r DispatchRecord) bool { return r.Agent == agentCode })
+}
+
+// planCandidate queues the write of this repository's candidate: label
+// (ADR 0186 item 2). The label is needed while this repository has
+// something left to do for the issue: a triage request of this cycle, or a
+// code request waiting for a target. A request that needs it registers the
+// repository; once nothing needs it, the repository removes it: right away
+// when targets are set and it is not one, and after the commit when it acts
+// on the request as a target, so a failed commit keeps the label for the
+// replay.
+func (p *Poller) planCandidate(pc *pendingCheckpoint, st *coordState, records []issueRecord, code codeOutcome) {
+	_, registered := st.candidateAt(p.selfRepoID)
+	needed := code == codeWaiting || slices.ContainsFunc(records, func(r issueRecord) bool { return r.record.Agent == agentTriage })
+	switch {
+	case needed && !registered:
+		// A present candidate: label that another account added last is
+		// removed first: adding a label the issue has changes nothing, and
+		// the shared account must be its last author.
+		own, err := formatCoordLabel(coordCandidate, p.selfRepoID)
+		if err == nil && slices.ContainsFunc(st.ignored, func(l ignoredLabel) bool { return strings.EqualFold(l.label, own) }) {
+			pc.coordWrites = append(pc.coordWrites, coordWrite{kind: coordCandidate})
+		}
+		pc.coordWrites = append(pc.coordWrites, coordWrite{kind: coordCandidate, add: true})
+	case needed || !registered:
+	case code == codeElsewhere:
+		pc.coordWrites = append(pc.coordWrites, coordWrite{kind: coordCandidate})
+	case code == codeHere:
+		pc.coordWrites = append(pc.coordWrites, coordWrite{kind: coordCandidate, afterCommit: true})
+	}
+}
+
+// withoutAgent returns records without those of agent.
+func withoutAgent(records []issueRecord, agent string) []issueRecord {
+	var kept []issueRecord
+	for _, r := range records {
+		if r.record.Agent != agent {
+			kept = append(kept, r)
+		}
+	}
+	return kept
 }

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"net/url"
 	"strings"
 )
 
@@ -146,7 +147,11 @@ func repoIdentity(opts Options) (string, error) {
 	repo := strings.Trim(opts.TargetRepo, "/")
 	var id string
 	if opts.TargetForge == TargetForgeGitLab {
-		id = strings.ToLower(withoutDefaultPort(gitlabInstanceSegment(opts.GitLabURL)) + "/" + repo)
+		scheme := ""
+		if u, err := url.Parse(opts.GitLabURL); err == nil {
+			scheme = u.Scheme
+		}
+		id = strings.ToLower(withoutDefaultPort(gitlabInstanceSegment(opts.GitLabURL), scheme) + "/" + repo)
 	} else {
 		id = strings.ToLower("github.com/" + repo)
 	}
@@ -156,12 +161,14 @@ func repoIdentity(opts Options) (string, error) {
 	return id, nil
 }
 
-// withoutDefaultPort drops :443 or :80 from the host at the start of
-// segment, a host and optional path prefix, so https://host and
-// https://host:443 name the same instance.
-func withoutDefaultPort(segment string) string {
+// withoutDefaultPort drops the default port of scheme, 443 for https or 80
+// for http, from the host at the start of segment, a host and optional path
+// prefix, so https://host and https://host:443 name the same instance. Any
+// other port stays: https://host:80 is another endpoint.
+func withoutDefaultPort(segment, scheme string) string {
 	host, path, _ := strings.Cut(segment, "/")
-	if h, port, err := net.SplitHostPort(host); err == nil && (port == "443" || port == "80") {
+	defaults := map[string]string{"https": "443", "http": "80"}
+	if h, port, err := net.SplitHostPort(host); err == nil && port == defaults[strings.ToLower(scheme)] {
 		host = h
 	}
 	if path == "" {
