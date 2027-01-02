@@ -570,7 +570,7 @@ role_attestation:
 | `signing` | `true` | When `true`, writers sign. When `false`, writers post without a carrier and without the unsigned notice, except that a writer refuses to update a Jira comment or issue that still carries a `fullsend.attestation` property (see [Signing failures](#signing-failures-and-unsigned-posts)). Receivers verify every present attestation whatever this value is. |
 | `trusted_workflow_repositories` | empty | Repositories, as `owner/repo`, that may host the signing workflow, on the server of the run platform. `fullsend-ai/fullsend` is always trusted, as in the mint. |
 | `allowed_workflow_files` | `reusable-dispatch.yml`, `reusable-prioritize.yml` | Either a list of explicit workflow file basenames, or the scalar `*`. `*` authorizes any basename; the [workflow host and file location rules](#workflow-authorization) still apply. A `*` inside a list, or any other scalar, is an invalid configuration. |
-| `sigstore` | omitted | Omitted selects the [public Sigstore instance](#public-sigstore-default). Otherwise a mapping that selects an [alternate Sigstore instance](#alternate-sigstore-instance). |
+| `sigstore` | omitted | Omitted selects the [public Sigstore instance](#public-sigstore-default), unless a parent layer sets an alternate one, which an omitted field inherits. An empty mapping (`{}`) explicitly selects the public instance and overrides an inherited alternate one. Otherwise a mapping that selects an [alternate Sigstore instance](#alternate-sigstore-instance). |
 
 The effective configuration for a repository whose configuration has no
 `role_attestation` block is the default column: signing is on, the explicit
@@ -641,6 +641,20 @@ the integrity-protected `SigningConfig` names. Those are identifiers or
 service endpoints, not documents with fixed bytes. They must still use HTTPS.
 A `ClientTrustConfig` that lacks a `TrustedRoot` is invalid for receivers, and
 one that lacks a `SigningConfig` is invalid for writers.
+
+The writer reaches the alternate instance from the trusted host process, and
+the configuration decides where it connects. A writer therefore connects only
+to public addresses. It fetches the `ClientTrustConfig` document and sends
+requests to the Fulcio, Rekor, and timestamp-authority endpoints the
+`SigningConfig` names through a client that ignores environment proxies,
+follows no redirect to another host or to plain HTTP, and refuses loopback,
+private, link-local, and other reserved destination addresses, checked on
+every connection. An alternate instance that is reachable only on an internal
+network, such as the Sigstore services of a self-hosted GitHub Enterprise
+Server deployment on a private network, is not usable by a v1 writer and
+fails as a [trust failure](#trust-failures). v1 defines no opt-out. An
+operator hosts those services, or a front end for them, at a public address. A
+later version may define a narrowly scoped opt-in for internal instances.
 
 ### Trust failures
 

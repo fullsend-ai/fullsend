@@ -444,6 +444,7 @@ func clonePerRepo(src *perRepoConfig) *perRepoConfig {
 	out.Artifacts = cloneArtifacts(src.Artifacts)
 	out.Progress = cloneProgress(src.Progress)
 	out.TraceContextBlock = cloneTraceContext(src.TraceContextBlock)
+	out.RoleAttestationBlock = cloneRoleAttestation(src.RoleAttestationBlock)
 	out.Connections = cloneSecretConnections(src.Connections)
 	out.Secrets = cloneSecretSources(src.Secrets)
 	out.EntitySources = cloneEntitySources(src.EntitySources)
@@ -588,6 +589,11 @@ func applyManagedLayer(out, child *perRepoConfig) {
 	// installation ID belong together.
 	if child.TraceContextBlock != nil {
 		out.TraceContextBlock = cloneTraceContext(child.TraceContextBlock)
+	}
+	// role_attestation merges field by field, as the read-time layering
+	// does; the sigstore mapping is replaced whole.
+	if child.RoleAttestationBlock != nil {
+		out.RoleAttestationBlock = mergeRoleAttestation(out.RoleAttestationBlock, child.RoleAttestationBlock)
 	}
 	// Connections and secrets merge by name; a more-specific layer replaces
 	// a whole entry, matching ConfigConnections and ConfigSecrets.

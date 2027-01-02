@@ -1320,6 +1320,11 @@ type perRepoConfig struct {
 	// Go forbids a field and method sharing a name on the same type.
 	TraceContextBlock *TraceContextConfig `yaml:"trace_context,omitempty"`
 
+	// RoleAttestationBlock is the role_attestation block (Role attestation
+	// v1, ADR 0168). Each field falls through to the parent layer; it backs
+	// the ConfigRoleAttestation() accessor.
+	RoleAttestationBlock *RoleAttestationConfig `yaml:"role_attestation,omitempty"`
+
 	// parent is the next layer in the fallback chain. Getters consult
 	// parent when the local field is unset. Excluded from YAML
 	// serialization so Marshal emits only locally-set values.
@@ -1458,6 +1463,7 @@ type perRepoConfigMarshal struct {
 	Artifacts              *ArtifactsConfig            `yaml:"artifacts,omitempty"`
 	Progress               *ProgressConfig             `yaml:"progress,omitempty"`
 	TraceContext           *TraceContextConfig         `yaml:"trace_context,omitempty"`
+	RoleAttestation        *RoleAttestationConfig      `yaml:"role_attestation,omitempty"`
 }
 
 // MarshalYAML implements yaml.Marshaler to preserve the nil-vs-empty
@@ -1493,6 +1499,9 @@ func (c *perRepoConfig) MarshalYAML() (interface{}, error) {
 	}
 	if !c.Progress.IsZero() {
 		h.Progress = c.Progress
+	}
+	if !c.RoleAttestationBlock.IsZero() {
+		h.RoleAttestation = c.RoleAttestationBlock
 	}
 	if c.Roles != nil {
 		h.Roles = &c.Roles
@@ -1583,8 +1592,8 @@ func ValidateRuntimeAuthorization(r ConfigReader) error {
 
 // validateLocalFields checks the fields that do not need a resolved
 // parent chain: version, roles, tracker, runtime, trace_context,
-// status_notifications, inference provider, authorization providers,
-// and model aliases. It is split out of Validate so a repos.yaml config
+// role_attestation, status_notifications, inference provider,
+// authorization providers, and model aliases. It is split out of Validate so a repos.yaml config
 // managed-configuration layer (ADR 0122) can be checked without pulling in
 // the agent-allowlist / override-only-custom-agent checks below, which need
 // information (the other repos.yaml config layers, config.base.yaml) that isn't
@@ -1657,6 +1666,9 @@ func (c *perRepoConfig) validateLocalFields() error {
 		return err
 	}
 	if err := ValidateTraceContext(c.TraceContextBlock); err != nil {
+		return err
+	}
+	if err := validateRoleAttestation(c.RoleAttestationBlock); err != nil {
 		return err
 	}
 	// Validate the merged view, as ValidateAgentEntries does above: a bad

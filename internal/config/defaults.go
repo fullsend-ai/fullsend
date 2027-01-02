@@ -68,6 +68,12 @@ func (d *perRepoDefaults) JiraAuthorization() *AuthorizationProvider { return ni
 // TraceContext returns nil — no trace_context block by default.
 func (d *perRepoDefaults) TraceContext() *TraceContextConfig { return nil }
 
+// ConfigRoleAttestation returns an empty block; ResolveRoleAttestation
+// supplies the v1 defaults for every unset field.
+func (d *perRepoDefaults) ConfigRoleAttestation() RoleAttestationConfig {
+	return RoleAttestationConfig{}
+}
+
 // ConfigMintURL returns the default mint URL (hosted public mint).
 func (d *perRepoDefaults) ConfigMintURL() string { return DefaultPerRepoMintURL }
 
