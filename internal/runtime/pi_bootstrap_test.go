@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -907,11 +908,16 @@ func TestPiAgentTool_ManifestBlock(t *testing.T) {
 			"fable":   "anthropic-vertex/claude-fable-5-1",
 		}, m.Agent.Models)
 		assert.Equal(t, map[string][]string{
-			"google-vertex":     piGoogleVertexModels,
+			"google-vertex":     slices.Concat(piGoogleVertexModels, piGoogleVertexUnbundledModels),
 			piXaiVertexProvider: piXaiVertexModels,
 		}, m.Agent.ProviderModels,
 			"the extension needs a closed id list for every provider a run can serve with no model-table entry")
 		assert.Contains(t, m.Agent.ProviderModels["google-vertex"], "gemini-3.8-flash", "the spec documented in docs/runtimes/pi.md")
+		assert.Contains(t, m.Agent.ProviderModels["google-vertex"], "gemini-helium",
+			"an id the pinned pi serves through its custom-model fallback")
+		for _, dropped := range []string{"gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.5-pro"} {
+			assert.NotContains(t, m.Agent.ProviderModels["google-vertex"], dropped, "pi 1.12.0 dropped %s from its catalog", dropped)
+		}
 		assert.Equal(t, []string{"xai/grok-4.6"}, m.Agent.ProviderModels[piXaiVertexProvider],
 			"the publisher-qualified wire id the vendored extension registers, so xai-vertex/xai/grok-4.6 resolves and an invented Grok id does not")
 		hooksExt := cfg + "/fullsend-hooks.js"
@@ -1349,4 +1355,16 @@ func TestPiManifestHash(t *testing.T) {
 
 	forgetPiManifestHash(t, "sb-hash")
 	assert.Empty(t, piManifestHash("sb-hash"), "and the test helper clears it again")
+}
+
+// piGoogleVertexModels is an exact copy of pi's bundled catalog and
+// piGoogleVertexUnbundledModels holds only the ids pi serves through its
+// custom-model fallback, so an id is in one list or the other, never both:
+// once pi bundles an id it moves (check-vertex-catalog.sh enforces the move).
+func TestPiGoogleVertexModelLists_Disjoint(t *testing.T) {
+	t.Parallel()
+	for _, id := range piGoogleVertexUnbundledModels {
+		assert.NotContains(t, piGoogleVertexModels, id,
+			"%s is in both piGoogleVertexModels and piGoogleVertexUnbundledModels", id)
+	}
 }

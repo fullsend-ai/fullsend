@@ -26,6 +26,11 @@ your project does not serve it; `fable` → `claude-fable-5-1`, with no built-in
 | Grok | `xai-vertex/xai/grok-4.6` | vendored extension |
 | GPT | `openai/gpt-5.6-luna` | pi built-in |
 
+Gemini Helium (`google-vertex/gemini-helium`) **needs a sandbox image with pi 1.12.0 or later**.
+On pi 1.7.0, in images up to v0.60.0, every call fails with a 400. pi does not bundle Helium yet,
+so it logs a `Using custom model id` warning, and **pi overstates its cost by about 2.7x**: it
+applies the prices of its default Vertex model until a pi release bundles Helium.
+
 The OTEL GenAI identity (`gen_ai.system` / `gen_ai.provider.name`) on the
 agent span is the serving-endpoint prefix of that spec, not the model
 publisher and not the runtime name: `anthropic-vertex`, `google-vertex`,

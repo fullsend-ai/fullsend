@@ -186,7 +186,7 @@ the post-script do not get it.
 ```bash
 # try a repo's triage on pi with Gemini Flash, without touching its config
 fullsend run triage --fullsend-dir . --target-repo ../repo \
-  --runtime pi --model google-vertex/gemini-2.5-flash --effort medium
+  --runtime pi --model google-vertex/gemini-3.8-flash --effort medium
 ```
 
 On pi, and on Claude Code when the agent's `subagents` block has a live entry, when the agent's

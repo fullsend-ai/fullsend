@@ -7,6 +7,11 @@
 # Gemini id -- so an id pi serves but the table lacks is rejected by us, and
 # an id the table has but pi dropped reaches Vertex as an unknown model.
 #
+# piGoogleVertexUnbundledModels holds ids the pinned pi serves only through
+# its custom-model fallback. Once pi bundles one, it must move to
+# piGoogleVertexModels, so this script also fails when an unbundled id shows
+# up in the catalog.
+#
 # Check the DATA FILE, not the generated wrapper: the wrapper was unchanged
 # between 0.84.4 and 0.85.0 while the data file gained gemini-3.8-flash, so
 # reading the wrapper says "unchanged" and is wrong (#7018).
@@ -62,13 +67,34 @@ node -e '
 sed -n '/^var piGoogleVertexModels/,/^}/p' "${BOOTSTRAP}" \
 	| grep -oE '"[^"]+"' | tr -d '"' | sort >"${TMP}/table.txt"
 
+# The unbundled ids, sorted. The list is empty once pi bundles every id in it,
+# so zero matches is valid here (grep exits 1); a missing declaration is not.
+grep -q '^var piGoogleVertexUnbundledModels' "${BOOTSTRAP}" \
+	|| { echo "check-vertex-catalog.sh: no piGoogleVertexUnbundledModels declaration in ${BOOTSTRAP}" >&2; exit 1; }
+sed -n '/^var piGoogleVertexUnbundledModels/,/^}/p' "${BOOTSTRAP}" \
+	| { grep -oE '"[^"]+"' || true; } | tr -d '"' | sort >"${TMP}/unbundled.txt"
+
+STATUS=0
+
 if diff -u "${TMP}/upstream.txt" "${TMP}/table.txt" >"${TMP}/delta.txt"; then
 	echo "OK: piGoogleVertexModels matches pi ${PINNED} ($(wc -l <"${TMP}/upstream.txt" | tr -d ' ') ids)"
-	exit 0
+else
+	echo "MISMATCH: piGoogleVertexModels vs pi ${PINNED} google-vertex catalog" >&2
+	echo "  (-) upstream only -> add it to piGoogleVertexModels" >&2
+	echo "  (+) table only    -> pi dropped it" >&2
+	sed -n '3,$p' "${TMP}/delta.txt" >&2
+	STATUS=1
 fi
 
-echo "MISMATCH: piGoogleVertexModels vs pi ${PINNED} google-vertex catalog" >&2
-echo "  (-) upstream only -> add it to piGoogleVertexModels" >&2
-echo "  (+) table only    -> pi dropped it" >&2
-sed -n '3,$p' "${TMP}/delta.txt" >&2
-exit 1
+# Ids in both the unbundled list and pi's catalog.
+comm -12 "${TMP}/upstream.txt" "${TMP}/unbundled.txt" >"${TMP}/now-bundled.txt"
+if [[ -s "${TMP}/now-bundled.txt" ]]; then
+	echo "BUNDLED: pi ${PINNED} now bundles ids listed in piGoogleVertexUnbundledModels" >&2
+	echo "  -> move each id from piGoogleVertexUnbundledModels to piGoogleVertexModels" >&2
+	sed 's/^/  /' "${TMP}/now-bundled.txt" >&2
+	STATUS=1
+else
+	echo "OK: no piGoogleVertexUnbundledModels id is in pi ${PINNED}'s catalog ($(wc -l <"${TMP}/unbundled.txt" | tr -d ' ') ids)"
+fi
+
+exit "${STATUS}"
