@@ -15,9 +15,14 @@
 package behaviourfail
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"os"
+	"strings"
 	"sync"
+	"time"
 )
 
 // Class is the classification of a behaviour-suite failure: an
@@ -121,6 +126,81 @@ type FailureRecord struct {
 type Recorder struct {
 	mu       sync.Mutex
 	failures []FailureRecord
+	rows     io.Writer
+	template Row
+}
+
+// Row is one line of a run's observations: a scenario row that started or
+// ended. A start without an end is a row the run did not finish. The first line
+// of each attempt has no row and says which run it is.
+type Row struct {
+	Suite   string `json:"suite"`
+	Attempt int    `json:"attempt"` // 2 for the infra retry
+
+	// Row is the feature file and the line godog runs, which is the example's
+	// for an outline: "features/a.feature:12".
+	Row    string `json:"row,omitempty"`
+	Status string `json:"status"`
+	Class  Class  `json:"class,omitempty"` // of a fail
+	At     int64  `json:"at"`              // Unix milliseconds
+
+	Run map[string]string `json:"run,omitempty"` // RunIdentity, of a RowRun
+}
+
+// Row statuses.
+const (
+	RowRun   = "run"
+	RowStart = "start"
+	RowPass  = "pass"
+	RowFail  = "fail"
+	RowSkip  = "skip" // by its tags, before its first step
+
+	// RowUnfinished did not fail, but a step of it skipped the rest.
+	RowUnfinished = "unfinished"
+)
+
+// RunIdentity says which run of a workflow this process is part of, so that two
+// files can be shown to be from the same one. It is empty outside Actions.
+func RunIdentity() map[string]string {
+	id := map[string]string{}
+	for _, name := range []string{"GITHUB_REPOSITORY", "GITHUB_WORKFLOW", "GITHUB_EVENT_NAME", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "GITHUB_SHA", "ENVIRONMENT"} {
+		if v := os.Getenv(name); v != "" {
+			id[strings.ToLower(strings.TrimPrefix(name, "GITHUB_"))] = v
+		}
+	}
+	return id
+}
+
+// ObserveRows makes RecordRow write to w, and writes the attempt's first line.
+// Call it before the suite starts.
+func (r *Recorder) ObserveRows(w io.Writer, suite string, attempt int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.rows, r.template = w, Row{Suite: suite, Attempt: attempt}
+	r.write(Row{Status: RowRun, Run: RunIdentity()})
+}
+
+// RecordRow writes one line, at once: a run that is killed keeps what it wrote.
+// A line that cannot be written is lost, and its row then counts as missing.
+func (r *Recorder) RecordRow(row, status string, class Class) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.write(Row{Row: row, Status: status, Class: class})
+}
+
+func (r *Recorder) write(line Row) {
+	if r.rows == nil {
+		return
+	}
+	line.Suite, line.Attempt, line.At = r.template.Suite, r.template.Attempt, time.Now().UnixMilli()
+	data, err := json.Marshal(line)
+	if err != nil {
+		return
+	}
+	_, _ = r.rows.Write(append(data, '\n'))
 }
 
 // RecordFailure appends one classified failure. msg must already be

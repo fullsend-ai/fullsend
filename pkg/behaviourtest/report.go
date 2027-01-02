@@ -74,6 +74,38 @@ func suiteFeaturePaths(t *testing.T, suite string, featurePaths []string) []stri
 	return sel.Paths
 }
 
+// observationsFile has one line for every scenario row the run started and
+// ended, skipped ones too, under BEHAVIOUR_ARTIFACT_DIR. The completion report
+// names only failures, so it cannot show that every row ran.
+const observationsFile = "observations.jsonl"
+
+// observeRows makes the run write observationsFile. An infra retry adds to
+// attempt 1's lines. Best effort, like the completion report: without the
+// file, the run counts as not observed.
+func observeRows(t *testing.T, rec *behaviourfail.Recorder, suite string) {
+	t.Helper()
+	dir := strings.TrimSpace(os.Getenv(artifactDirEnv))
+	if dir == "" {
+		return
+	}
+	path, attempt := filepath.Join(dir, observationsFile), 2
+	if os.Getenv(retryselect.EnvVar) == "" {
+		attempt = 1
+		_ = os.Remove(path) // an earlier run's
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Logf("observing rows: %v", err)
+		return
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		t.Logf("observing rows: %v", err)
+		return
+	}
+	t.Cleanup(func() { _ = f.Close() })
+	rec.ObserveRows(f, suite, attempt)
+}
+
 // failRun handles a bootstrap-phase suite failure for both runners: it
 // classifies err, records it on the run's shared failure recorder
 // (source "bootstrap"), writes the completion report, and fails the test

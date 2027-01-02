@@ -1,9 +1,11 @@
 package behaviourfail
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -202,4 +204,39 @@ func TestRecordScenarioFailureCarriesFeature(t *testing.T) {
 	assert.NotPanics(t, func() {
 		nilRecorder.RecordScenarioFailure("features/a.feature", "x", Scenario, "boom")
 	})
+}
+
+func TestRunIdentity(t *testing.T) {
+	want := map[string]string{"repository": "o/r", "workflow": "w", "event_name": "push", "run_id": "7", "run_attempt": "2", "sha": "c0ffee"}
+	for key, value := range want {
+		t.Setenv("GITHUB_"+strings.ToUpper(key), value)
+	}
+	t.Setenv("ENVIRONMENT", "")
+	assert.Equal(t, want, RunIdentity(), "what is not set must be absent")
+	t.Setenv("ENVIRONMENT", "stage")
+	assert.Equal(t, "stage", RunIdentity()["environment"])
+}
+
+func TestRecordRow(t *testing.T) {
+	t.Parallel()
+
+	var none *Recorder
+	none.RecordRow("features/a.feature:2", RowStart, "")
+	r := &Recorder{}
+	r.RecordRow("features/a.feature:2", RowStart, "") // nobody observes yet
+
+	var out bytes.Buffer
+	r.ObserveRows(&out, "behaviour", 2)
+	r.RecordRow("features/a.feature:2", RowStart, "")
+	r.RecordRow("features/a.feature:2", RowFail, Infrastructure)
+
+	lines := strings.Split(strings.TrimSuffix(out.String(), "\n"), "\n")
+	require.Len(t, lines, 3)
+	assert.Contains(t, lines[0], `"status":"run"`)
+	assert.NotContains(t, lines[1], "class")
+	var row Row
+	require.NoError(t, json.Unmarshal([]byte(lines[2]), &row))
+	assert.Positive(t, row.At)
+	row.At = 0
+	assert.Equal(t, Row{Suite: "behaviour", Attempt: 2, Row: "features/a.feature:2", Status: RowFail, Class: Infrastructure}, row)
 }
