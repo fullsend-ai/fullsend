@@ -4,7 +4,9 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -211,52 +213,8 @@ func givenDisabledCustomHarness(w *world.World, name, doc string) error {
 		return fmt.Errorf("harness name and contents are required")
 	}
 
-	harnessPath := filepath.Join(".fullsend", "harness", name+".yaml")
-	if err := w.SCM.CommitFile(context.Background(), w.Org, w.RepoName, harnessPath, fmt.Sprintf("behaviour: add harness %s", name), []byte(doc)); err != nil {
-		return fmt.Errorf("committing harness: %w", err)
-	}
-
-	if err := commitLocalHarnessResources(context.Background(), w, name, doc); err != nil {
-		return err
-	}
-
-	// Snapshot agents before modification so CleanupScenario can restore.
-	if err := snapshotAgents(w); err != nil {
-		return fmt.Errorf("snapshotting agents: %w", err)
-	}
-
-	cfgPath := filepath.Join(".fullsend", "config.yaml")
-	cfgData, err := w.SCM.GetFileContent(context.Background(), w.Org, w.RepoName, cfgPath)
-	if err != nil {
-		return fmt.Errorf("reading config: %w", err)
-	}
-	cfg, err := config.ParsePerRepoConfigWriter(cfgData)
-	if err != nil {
-		return fmt.Errorf("parsing config: %w", err)
-	}
 	disabled := false
-	entry := config.AgentEntry{Name: name, Source: "harness/" + name + ".yaml", Enabled: &disabled}
-	agents := cfg.AgentEntries()
-	found := false
-	for i, a := range agents {
-		if strings.EqualFold(a.DerivedName(), name) {
-			agents[i] = entry
-			found = true
-			break
-		}
-	}
-	if !found {
-		agents = append(agents, entry)
-	}
-	cfg.SetAgents(agents)
-	merged, err := cfg.Marshal()
-	if err != nil {
-		return err
-	}
-	if err := w.SCM.CommitFile(context.Background(), w.Org, w.RepoName, cfgPath, fmt.Sprintf("behaviour: register disabled harness %s", name), merged); err != nil {
-		return fmt.Errorf("updating config: %w", err)
-	}
-	return nil
+	return addLocalHarness(context.Background(), w, config.AgentEntry{Name: name, Source: "harness/" + name + ".yaml", Enabled: &disabled}, doc, doc, fmt.Sprintf("behaviour: add disabled harness %s", name))
 }
 
 // givenFullsendFile commits doc to .fullsend/<rel> in the test repository,
@@ -286,12 +244,17 @@ func givenCustomHarness(w *world.World, name, doc string) error {
 	}
 	w.DispatchAgent = name
 
-	harnessPath := filepath.Join(".fullsend", "harness", name+".yaml")
-	if err := w.SCM.CommitFile(context.Background(), w.Org, w.RepoName, harnessPath, fmt.Sprintf("behaviour: add harness %s", name), []byte(doc)); err != nil {
-		return fmt.Errorf("committing harness: %w", err)
-	}
+	return addLocalHarness(context.Background(), w, config.AgentEntry{Name: name, Source: "harness/" + name + ".yaml"}, doc, doc, fmt.Sprintf("behaviour: add harness %s", name))
+}
 
-	if err := commitLocalHarnessResources(context.Background(), w, name, doc); err != nil {
+// addLocalHarness writes a harness file, the .fullsend/ files its resources
+// document references and its config.yaml entry to the enrolled repo, all in
+// one commit where the driver can (see scm.CommitFiles). content is the
+// harness file; resources is the document whose agent, policy, profiles and
+// providers are resolved, which differs when a step prepends a base: field.
+func addLocalHarness(ctx context.Context, w *world.World, entry config.AgentEntry, content, resources, message string) error {
+	files, err := localHarnessResources(entry.Name, resources)
+	if err != nil {
 		return err
 	}
 
@@ -299,52 +262,52 @@ func givenCustomHarness(w *world.World, name, doc string) error {
 	if err := snapshotAgents(w); err != nil {
 		return fmt.Errorf("snapshotting agents: %w", err)
 	}
-
-	cfgPath := filepath.Join(".fullsend", "config.yaml")
-	cfgData, err := w.SCM.GetFileContent(context.Background(), w.Org, w.RepoName, cfgPath)
+	cfgPath := path.Join(".fullsend", "config.yaml")
+	cfgData, err := w.SCM.GetFileContent(ctx, w.Org, w.RepoName, cfgPath)
 	if err != nil {
 		return fmt.Errorf("reading config: %w", err)
 	}
-	cfgW, err := config.ParsePerRepoConfigWriter(cfgData)
+	cfg, err := config.ParsePerRepoConfigWriter(cfgData)
 	if err != nil {
 		return fmt.Errorf("parsing config: %w", err)
 	}
-	entry := config.AgentEntry{Name: name, Source: "harness/" + name + ".yaml"}
-	agents := cfgW.AgentEntries()
-	found := false
-	for i, a := range agents {
-		if strings.EqualFold(a.DerivedName(), name) {
-			agents[i] = entry
-			found = true
-			break
-		}
-	}
-	if !found {
+	agents := cfg.AgentEntries()
+	if i := slices.IndexFunc(agents, func(a config.AgentEntry) bool {
+		return strings.EqualFold(a.DerivedName(), entry.Name)
+	}); i >= 0 {
+		agents[i] = entry
+	} else {
 		agents = append(agents, entry)
 	}
-	cfgW.SetAgents(agents)
-	merged, err := cfgW.Marshal()
+	cfg.SetAgents(agents)
+	merged, err := cfg.Marshal()
 	if err != nil {
 		return err
 	}
-	if err := w.SCM.CommitFile(context.Background(), w.Org, w.RepoName, cfgPath, fmt.Sprintf("behaviour: register harness %s", name), merged); err != nil {
-		return fmt.Errorf("updating config: %w", err)
+
+	// config.yaml goes last, so a driver that commits file by file never
+	// registers a harness whose files are missing.
+	files = append([]forge.TreeFile{setupFile(path.Join("harness", entry.Name+".yaml"), []byte(content))}, files...)
+	files = append(files, setupFile("config.yaml", merged))
+	if err := scm.CommitFiles(ctx, w.SCM, w.Org, w.RepoName, message, files); err != nil {
+		return fmt.Errorf("committing harness: %w", err)
 	}
 	return nil
 }
 
-// commitLocalHarnessResources parses the harness YAML doc and commits
-// any relative resource files (agent, policy) under .fullsend/ on the
-// config repo. This ensures local custom harnesses can reference agent
-// and policy files that exist on disk when the harness is validated.
+// setupFile is a regular file at .fullsend/<rel>.
+func setupFile(rel string, content []byte) forge.TreeFile {
+	return forge.TreeFile{Path: path.Join(".fullsend", rel), Content: content, Mode: "100644"}
+}
+
+// localHarnessResources parses the harness YAML doc and returns the
+// relative resource files (agent, policy, profiles, providers) it
+// references, under .fullsend/. This ensures local custom harnesses can
+// reference files that exist on disk when the harness is validated.
 //
-// This mirrors commitRelativeResources in url_dispatch.go but commits
-// to the config repo with the .fullsend/ prefix instead of to a hosting
-// repo at the repo root.
-func commitLocalHarnessResources(ctx context.Context, w *world.World, harnessName, doc string) error {
-	if w.Org == "" || w.RepoName == "" {
-		return fmt.Errorf("no repo configured; call 'Given the enrolled test repository' before harness operations")
-	}
+// This mirrors commitRelativeResources in url_dispatch.go, which commits to
+// a hosting repo at the repo root instead.
+func localHarnessResources(harnessName, doc string) ([]forge.TreeFile, error) {
 	var h struct {
 		Agent     string   `yaml:"agent"`
 		Policy    string   `yaml:"policy"`
@@ -354,29 +317,15 @@ func commitLocalHarnessResources(ctx context.Context, w *world.World, harnessNam
 		} `yaml:"openshell"`
 	}
 	if err := yaml.Unmarshal([]byte(doc), &h); err != nil {
-		return fmt.Errorf("parsing harness YAML for resource paths: %w", err)
+		return nil, fmt.Errorf("parsing harness YAML for resource paths: %w", err)
 	}
 
-	owner := w.Org
-	repo := w.RepoName
-
+	var files []forge.TreeFile
 	if h.Agent != "" && !strings.HasPrefix(h.Agent, "/") && !strings.HasPrefix(h.Agent, "https://") {
-		agentPath := filepath.Join(".fullsend", h.Agent)
-		if err := w.SCM.CommitFile(ctx, owner, repo, agentPath,
-			fmt.Sprintf("behaviour: add agent resource for %s", harnessName),
-			[]byte(minimalAgentContent)); err != nil {
-			return fmt.Errorf("committing agent resource %s: %w", agentPath, err)
-		}
+		files = append(files, setupFile(h.Agent, []byte(minimalAgentContent)))
 	}
-
 	if h.Policy != "" && !strings.HasPrefix(h.Policy, "/") && !strings.HasPrefix(h.Policy, "https://") {
-		policyPath := filepath.Join(".fullsend", h.Policy)
-		policy := agentnew.BasePolicy()
-		if err := w.SCM.CommitFile(ctx, owner, repo, policyPath,
-			fmt.Sprintf("behaviour: add policy resource for %s", harnessName),
-			policy); err != nil {
-			return fmt.Errorf("committing policy resource %s: %w", policyPath, err)
-		}
+		files = append(files, setupFile(h.Policy, agentnew.BasePolicy()))
 	}
 
 	// Relative profiles/providers entries grant the sandbox network egress
@@ -396,17 +345,12 @@ func commitLocalHarnessResources(ctx context.Context, w *world.World, harnessNam
 			}
 			data, err := scaffold.FullsendRepoFile(rel)
 			if err != nil {
-				return fmt.Errorf("%s entry %q for %s is not a file the per-repo scaffold ships: %w", group.field, rel, harnessName, err)
+				return nil, fmt.Errorf("%s entry %q for %s is not a file the per-repo scaffold ships: %w", group.field, rel, harnessName, err)
 			}
-			dest := filepath.Join(".fullsend", rel)
-			if err := w.SCM.CommitFile(ctx, owner, repo, dest,
-				fmt.Sprintf("behaviour: add %s resource for %s", group.field, harnessName), data); err != nil {
-				return fmt.Errorf("committing %s resource %s: %w", group.field, dest, err)
-			}
+			files = append(files, setupFile(rel, data))
 		}
 	}
-
-	return nil
+	return files, nil
 }
 
 func thenHarnessWorkflowCompletes(w *world.World, agent string) error {

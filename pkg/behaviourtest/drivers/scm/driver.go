@@ -2,6 +2,7 @@ package scm
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/fullsend-ai/fullsend/internal/forge"
 )
@@ -120,4 +121,26 @@ type PullRequestHeadSHAReader interface {
 // forges that can minimize a comment implement it.
 type CommentMinimizedReader interface {
 	ListCommentMinimizedStates(ctx context.Context, owner, repo string, number int) (map[string]bool, error)
+}
+
+// FilesCommitter is an optional extension of Driver that commits several
+// files to the default branch in one commit. It is separate so external
+// Driver implementations keep compiling; use CommitFiles to call it.
+type FilesCommitter interface {
+	CommitFiles(ctx context.Context, owner, repo, message string, files []forge.TreeFile) error
+}
+
+// CommitFiles commits files in one commit when d can, and one by one, in
+// order, otherwise. On GitHub each commit costs four core API reads whatever
+// its size, so a scenario's setup files should share one.
+func CommitFiles(ctx context.Context, d Driver, owner, repo, message string, files []forge.TreeFile) error {
+	if fc, ok := d.(FilesCommitter); ok {
+		return fc.CommitFiles(ctx, owner, repo, message, files)
+	}
+	for _, f := range files {
+		if err := d.CommitFile(ctx, owner, repo, f.Path, message, f.Content); err != nil {
+			return fmt.Errorf("%s: %w", f.Path, err)
+		}
+	}
+	return nil
 }

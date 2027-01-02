@@ -34,7 +34,8 @@
 // job is killed and clock skew between GitHub's creation time and the
 // runner clock. TestSlotReclaimAgeCoversJobLimits fails if the per-attempt
 // -timeout is raised past slotJobTimeLimit, or a job budget past the two
-// attempts it may run plus slotJobOverhead.
+// attempts it may run plus slotJobOverhead. On STAGE the job runs the suite
+// as two halves, so up to four attempts, still one process at a time.
 //
 // Coordination: each org has one collector at a time across all suites.
 // The collector lease is the file slotGCLeasePath in the persistent
