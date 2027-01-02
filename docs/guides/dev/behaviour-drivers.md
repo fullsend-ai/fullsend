@@ -30,6 +30,7 @@ v1 reference implementations:
 - `pkg/behaviourtest/drivers/install/repopool_cfmint_stage.go` (RepoPoolCFMintStage)
 - `pkg/behaviourtest/drivers/install/repopool_external_mint.go` (RepoPoolExternalMint)
 - `pkg/behaviourtest/drivers/install/forgejo_dev.go` (NewForgejoDev: managed Forgejo stack lifecycle in `pkg/behaviourtest/drivers/install/forgejostack/`; repository allocation not implemented yet)
+- `pkg/behaviourtest/drivers/install/forgejo_ext.go` (NewForgejoExt: client of an external Forgejo instance; repository allocation not implemented yet)
 - `pkg/behaviourtest/drivers/install/common/setup.go` (shared helpers: `RunGitHubSetup`, `ResolveInferenceWIFProvider`, `InferenceStatusWIFProvider`, `ProvisionInference`)
 
 ## Runner configuration
@@ -37,15 +38,18 @@ v1 reference implementations:
 Set when starting the suite (not in feature files):
 
 ```
-BEHAVIOUR_SCM=github              # also: gitlab, forgejo (forgejo-dev only); default forgejo when ENVIRONMENT=forgejo-dev
-BEHAVIOUR_CI=githubactions        # also: gitlabci, forgejoactions (forgejo-dev only); default forgejoactions when ENVIRONMENT=forgejo-dev; future: tekton
+BEHAVIOUR_SCM=github              # also: gitlab, forgejo (forgejo-dev and forgejo-ext only); default forgejo in those environments
+BEHAVIOUR_CI=githubactions        # also: gitlabci, forgejoactions (forgejo-dev and forgejo-ext only); default forgejoactions in those environments; future: tekton
 BEHAVIOUR_INSTALL_MODE=per-repo   # v1 default and only supported value
 BEHAVIOUR_CONFIG_PRESET=          # optional local path or HTTPS URL forwarded as github setup --config
 PLAYBACK_RUNTIME=                 # unset: normal "dummy" runtime; "dummy-playback": installs with playback tracking hooks (see behaviour-testing.md)
-ENVIRONMENT=dev                   # mint/infra target: dev (default), stage, github-emulator, or forgejo-dev
+ENVIRONMENT=dev                   # mint/infra target: dev (default), stage, github-emulator, forgejo-dev, or forgejo-ext
+BEHAVIOUR_FORGEJO_URL=            # forgejo-ext only (required): base URL of the external Forgejo instance
+BEHAVIOUR_FORGEJO_TOKEN=          # forgejo-ext only (required): API token for that instance
+BEHAVIOUR_FORGEJO_AGENTS_REF=     # forgejo-ext only (optional): commit of the instance's fullsend-ai/agents; default the head of main
 ```
 
-The suite in `e2e/behaviour/suite_test.go` (or an external runner) calls `behaviourtest.RunSuite`, which selects an `install.Factory` from `ENVIRONMENT` (e.g. `install.NewRepoPoolCFMintPreviews(pool)`) to get the shared `install.Driver` that leases `(org, repo)` slots across the pool orgs and owns mint deploy, repo install, and teardown. It does not reserve an org (`e2etest.AcquireOrg`) or run broad startup cleanup. It runs godog with `pkg/behaviourtest/suite.InitScenario`, which clones a template `*world.World` per scenario. When a scenario calls "Given the enrolled test repository", `install.LeaseDriver.AllocateLease` claims a free slot, creating its repo. A slot whose repo already exists belongs to another holder and is never reset or deleted. The driver then installs fullsend with that org's credential and mint, and the step rebinds the World's org, token, mint URL, and SCM/CI drivers (built from `BEHAVIOUR_SCM` / `BEHAVIOUR_CI` via `World.OrgDrivers`) to the leased org. `DeallocateLease` deletes the slot repo, if it is still this lease's, and frees the slot in the After hook, after scenario cleanup and debug collection. `Driver.Finalize` releases outstanding leases with an error and tears down each deployed mint once. See [Repo allocation via the shared slot driver](behaviour-testing.md#repo-allocation-via-the-shared-slot-driver). Unsupported `BEHAVIOUR_INSTALL_MODE` or `ENVIRONMENT` values fail at suite startup. `ENVIRONMENT` is `dev`, `stage`, `github-emulator`, or `forgejo-dev` (empty defaults to `dev`). `github-emulator` selects `install.NewRepoPoolGitHubEmulator` (see [Running against a GitHub emulator](behaviour-testing.md#running-against-a-github-emulator)).
+The suite in `e2e/behaviour/suite_test.go` (or an external runner) calls `behaviourtest.RunSuite`, which selects an `install.Factory` from `ENVIRONMENT` (e.g. `install.NewRepoPoolCFMintPreviews(pool)`) to get the shared `install.Driver` that leases `(org, repo)` slots across the pool orgs and owns mint deploy, repo install, and teardown. It does not reserve an org (`e2etest.AcquireOrg`) or run broad startup cleanup. It runs godog with `pkg/behaviourtest/suite.InitScenario`, which clones a template `*world.World` per scenario. When a scenario calls "Given the enrolled test repository", `install.LeaseDriver.AllocateLease` claims a free slot, creating its repo. A slot whose repo already exists belongs to another holder and is never reset or deleted. The driver then installs fullsend with that org's credential and mint, and the step rebinds the World's org, token, mint URL, and SCM/CI drivers (built from `BEHAVIOUR_SCM` / `BEHAVIOUR_CI` via `World.OrgDrivers`) to the leased org. `DeallocateLease` deletes the slot repo, if it is still this lease's, and frees the slot in the After hook, after scenario cleanup and debug collection. `Driver.Finalize` releases outstanding leases with an error and tears down each deployed mint once. See [Repo allocation via the shared slot driver](behaviour-testing.md#repo-allocation-via-the-shared-slot-driver). Unsupported `BEHAVIOUR_INSTALL_MODE` or `ENVIRONMENT` values fail at suite startup. `ENVIRONMENT` is `dev`, `stage`, `github-emulator`, `forgejo-dev`, or `forgejo-ext` (empty defaults to `dev`). `github-emulator` selects `install.NewRepoPoolGitHubEmulator` (see [Running against a GitHub emulator](behaviour-testing.md#running-against-a-github-emulator)).
 
 ### Install driver (unified)
 
@@ -56,6 +60,7 @@ The suite uses a single unified `install.Driver` constructed via `install.Factor
 | `dev` (default) | `NewRepoPoolCFMintPreviews` | One public CF Worker preview per mint group leased in the run (four at 12 slots per org) | Pool orgs `halfsend-01` … `halfsend-22` | Vendored binary |
 | `stage` | `NewRepoPoolCFMintStage` | Durable CF Worker at `stage-mint.fullsend.sh` | `halfsend` (single unsuffixed org) | Non-vendored, `--fullsend-ref=main` |
 | `forgejo-dev` | `NewForgejoDev` | None | Managed local Forgejo + Runner stack (see [Managed forgejo-dev stack](#managed-forgejo-dev-stack)) | Not implemented |
+| `forgejo-ext` | `NewForgejoExt` | None | External Forgejo instance at `BEHAVIOUR_FORGEJO_URL`, client only (see [Local forgejo-ext stack](#local-forgejo-ext-stack)) | Not implemented |
 
 Any other `ENVIRONMENT` value fails at suite startup; it never falls back to a GitHub factory.
 
@@ -83,15 +88,18 @@ When the [job-scoped trace collector](behaviour-testing.md#job-scoped-trace-coll
 
 ### Forgejo drivers
 
-`ENVIRONMENT=forgejo-dev` selects the Forgejo drivers. When `BEHAVIOUR_SCM` and `BEHAVIOUR_CI` are unset, they default to `forgejo` and `forgejoactions`. The Forgejo drivers only run together and only in `forgejo-dev`. If you mix them, for example `forgejo-dev` with `BEHAVIOUR_SCM=github`, or `BEHAVIOUR_SCM=forgejo` with `ENVIRONMENT=dev`, the suite fails at startup with an error that names the conflicting variables. It does not fall back to the GitHub or GitLab drivers.
+`ENVIRONMENT=forgejo-dev` and `ENVIRONMENT=forgejo-ext` select the Forgejo drivers. When `BEHAVIOUR_SCM` and `BEHAVIOUR_CI` are unset, they default to `forgejo` and `forgejoactions`. The Forgejo drivers only run together and only in those two environments. If you mix them, for example `forgejo-dev` with `BEHAVIOUR_SCM=github`, or `BEHAVIOUR_SCM=forgejo` with `ENVIRONMENT=dev`, the suite fails at startup with an error that names the conflicting variables. It does not fall back to the GitHub or GitLab drivers. `forgejo-ext` also fails at startup when `BEHAVIOUR_FORGEJO_URL` or `BEHAVIOUR_FORGEJO_TOKEN` is unset, or when the URL is not an `http` or `https` base URL without credentials, query, or fragment. Errors never include the token.
+
+The Forgejo environments provide neither GitHub nor the Fullsend mint. Every other environment provides the `github` and `mint` capabilities on its own, without listing them in `BEHAVIOUR_CAPABILITIES`. Tag a scenario `@requires:capability:github` when it calls GitHub (or a GitHub emulator) directly, and `@requires:capability:mint` when it needs the mint. GitHub runs keep running it, and Forgejo runs skip it. Use these tags rather than `@skip:forgejo`.
 
 The SCM driver is still a minimal stub, and the install driver only manages the Forgejo stack. Forgejo scenarios therefore cannot run end to end yet, so no scenario is tagged `@forgejo` for the CI driver alone:
 
 - `scm/forgejo` implements `scm.Driver`. Every method returns an error.
 - `ci/forgejoactions` implements `ci.Driver` and the optional `ci.RunLister`, `ci.EmptyMatrixWaiter`, and `ci.AgentArtifactDownloader` extensions. Every API call goes through the Forgejo adapter's read-only Actions operations in `internal/forge/forgejo` (run list and get, jobs, per-run artifacts, artifact download, and job logs), which take the base URL with any path prefix. The driver only observes runs; it never dispatches, cancels, or reruns one. See [Forgejo Actions CI driver](#forgejo-actions-ci-driver).
 - `install.NewForgejoDev` starts the [managed forgejo-dev stack](#managed-forgejo-dev-stack) and returns an `install.Driver` whose `Finalize` tears it down and whose `AgentSourceEnv` (`install.AgentSourceEnvReporter`) points `fullsend` at the stack's agent-definition fixture. `AllocateRepo` and `DeallocateRepo` return an error, and `Capacity` is `install.ForgejoDevCapacity` (2, the runner's capacity). It is not an `install.LeaseDriver`.
-- In `forgejo-dev`, the runner's `PoolConfig` has no layout, `TokenFor` or `NewClient`. The driver does not implement `install.SuiteBootstrap`, so the runner's concurrency defaults to `Capacity` and the template `World` has no default org. The run never enumerates the GitHub pool, mints GitHub tokens or builds GitHub clients.
-- The GitHub token check lives in the install drivers that need GitHub access (`NewRepoPoolCFMintPreviews`, `NewRepoPoolCFMintStage`, `NewRepoPoolExternalMint`), not in the runner's general env loading (`e2etest.LoadEnvConfig`). They fail with `e2etest.ErrNoLocalGitHubToken` when a local run has no token, and the suite runner skips the run on that error. `NewForgejoDev` does not need a GitHub token.
+- `install.NewForgejoExt` connects to the external instance as a client and never manages its lifecycle: it never starts, stops, resets, or erases it. The factory authenticates with `BEHAVIOUR_FORGEJO_TOKEN` (`GET /api/v1/user`). It then resolves the instance's `fullsend-ai/agents` repository at `BEHAVIOUR_FORGEJO_AGENTS_REF`, or at the head of its `main` branch when that is unset, and fails with an infrastructure-classified error when either check fails. Both checks are reads. `AgentSourceEnv` points `fullsend` at that repository and commit. `Finalize` does nothing. `AllocateRepo` and `DeallocateRepo` return an error, and `Capacity` is `install.ForgejoExtCapacity` (2). To run a local instance for it, use the [local forgejo-ext stack](#local-forgejo-ext-stack).
+- In `forgejo-dev` and `forgejo-ext`, the runner's `PoolConfig` has no layout, `TokenFor` or `NewClient`. Neither driver implements `install.SuiteBootstrap`, so the runner's concurrency defaults to `Capacity` and the template `World` has no default org. The run never enumerates the GitHub pool, mints GitHub tokens or builds GitHub clients.
+- The GitHub token check lives in the install drivers that need GitHub access (`NewRepoPoolCFMintPreviews`, `NewRepoPoolCFMintStage`, `NewRepoPoolExternalMint`), not in the runner's general env loading (`e2etest.LoadEnvConfig`). They fail with `e2etest.ErrNoLocalGitHubToken` when a local run has no token, and the suite runner skips the run on that error. `NewForgejoDev` and `NewForgejoExt` do not need a GitHub token.
 
 Each stub error is a `*drivers.NotImplementedError` (package `pkg/behaviourtest/drivers`) that names the driver and the operation, for example `forgejo SCM driver: CreateIssue: not implemented`. It satisfies `errors.Is(err, drivers.ErrNotImplemented)`. Use the same sentinel for any other driver operation that is not supported yet.
 
@@ -118,6 +126,27 @@ Each stub error is a `*drivers.NotImplementedError` (package `pkg/behaviourtest/
 - **Diagnostics:** startup, readiness, and teardown failures are infrastructure-classified (`behaviourfail.Mark`). A factory failure fails the run at bootstrap through the normal completion report, so it is eligible for the one infrastructure retry. The error names the failed phase and includes the last 50 log lines of each started container. A failed startup removes what it started. A teardown error is logged as `driver finalize: …` like other drivers' teardown errors.
 
 `TestStack_Integration` in `forgejostack` runs the real stack when `FULLSEND_FORGEJO_STACK_TEST=1`. It checks the canonical URL from the test process and from the runner container (startup already checked it from a job container), that the agent-definition fixture is served at its pinned commit, and that teardown leaves no stack container behind. Run it once per engine by pointing `DOCKER_HOST` or `CONTAINER_HOST` at each engine's socket.
+
+#### Local forgejo-ext stack
+
+The `forgejo-local-*` Make targets manage a persistent local Forgejo and Forgejo Runner stack, separate from the disposable `forgejo-dev` stack, for `ENVIRONMENT=forgejo-ext` runs. The behaviour suite never manages it: all lifecycle steps belong to these targets, which run `hack/forgejo-local` (`forgejostack.LocalUp`, `LocalDown`, and `LocalReset`):
+
+| Target | Effect |
+|--------|--------|
+| `make forgejo-local-up` | Starts the stack, or restarts its containers on the kept state, and waits for the same readiness as `forgejo-dev`. It seeds the stack on the first run and after a reset. Running it again is safe. |
+| `make forgejo-local-down` | Stops the runner, then Forgejo, and removes the stack's containers, including leftover job containers. Volumes and the state directory are kept. |
+| `make forgejo-local-reset` | Removes the containers, the three volumes, and the state files, then runs `up` to seed a fresh stack with new credentials. |
+| `make forgejo-local-behaviour-test` | Runs `up`, loads the state directory's `env` file, and runs the standard `make behaviour-test` with `ENVIRONMENT=forgejo-ext`. `GODOG_TAGS` defaults to `@forgejo`; set it to select other scenarios. |
+
+- **Engine and versions:** the stack reuses the `forgejo-dev` pins, engine socket selection, Docker and Podman support, host networking, runner capacity of 2, and readiness checks from `forgejostack`. Only the persistence differs.
+- **Persistence:** containers are named `fullsend-forgejo-local-forgejo` and `fullsend-forgejo-local-runner`. Forgejo's data and configuration and the runner's registration live in the named volumes `fullsend-forgejo-local-forgejo-data`, `-forgejo-config`, and `-runner-data`, which outlive the containers. Forgejo listens on the fixed loopback port `FORGEJO_LOCAL_PORT` (default 3917), so its URL stays `http://127.0.0.1:3917/` across restarts. Changing the port of an existing stack fails until you reset it.
+- **Seeded fixtures:** besides the agent-definition fixture, the stack seeds the following:
+  - The local admin `fullsend-admin` and its API token.
+  - The public organization `fullsend-local`, with the repositories `workflows` and `consumer`, both with Actions enabled. Declare `fullsend-local/workflows` with `workflow_host: true` in `repos.yaml` to use it as the instance's [workflow host](../../cli/repos.md#forgejo-workflow-hosts).
+  - Three local-only actor accounts for permission coverage, each with an API token: `fullsend-write` (write collaborator on `consumer`), `fullsend-read` (read collaborator), and `fullsend-outsider` (no access).
+- **Credentials:** every generated credential stays in `FORGEJO_LOCAL_STATE_DIR` (default `.forgejo-local/`, git-ignored, mode 0700). This covers Forgejo's secret key, the admin and actor passwords, and the tokens. `state.json` holds them all. `env` holds the shell assignments for a `forgejo-ext` run: `ENVIRONMENT`, `BEHAVIOUR_FORGEJO_URL`, and `BEHAVIOUR_FORGEJO_TOKEN` (the admin token). Both files are mode 0600. A state directory that already exists must not be group- or world-writable; `up` refuses to write into one that is. Each credential is saved before it is used, and the admin user, the agents organization and repository, and the fixture commit are reused when they already exist, so an interrupted first `up` resumes on the next one. `reset` keeps the state files if it cannot remove a volume, so run it again. If `up` keeps failing, run `make forgejo-local-reset`.
+
+To point `forgejo-ext` at another instance, set `ENVIRONMENT=forgejo-ext`, `BEHAVIOUR_FORGEJO_URL`, and `BEHAVIOUR_FORGEJO_TOKEN` yourself and run `make behaviour-test`. The instance needs a `fullsend-ai/agents` repository; the suite does not create it.
 
 ## Adding an SCM driver
 
