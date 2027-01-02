@@ -312,6 +312,47 @@ func TestGivenRepositoryAgentSettings_Trigger(t *testing.T) {
 	assert.Equal(t, config.AgentEntry{Name: "review", Trigger: `event.transition.kind == "comment_added"`}, review)
 }
 
+func TestGivenRepositoryAgentSettings_TriggerModes(t *testing.T) {
+	t.Parallel()
+	const path = "org/repo/.fullsend/config.yaml"
+	const original = perRepoDummyConfig + `agents:
+  - source: harness/lint.yaml
+    model: haiku
+    trigger_modes: {manual: true, bot: false}
+`
+	scm := &fakeURLSCM{files: map[string][]byte{path: []byte(original)}}
+	w := &world.World{Org: "org", RepoName: "repo", SCM: scm}
+
+	require.NoError(t, givenRepositoryAgentSettings(w, `
+review:
+  trigger_modes: {manual: true, human: false, bot: false}
+lint:
+  trigger: "true"
+  trigger_modes: {manual: false}
+`))
+	written, err := config.ParsePerRepoConfig(scm.files[path])
+	require.NoError(t, err)
+	on, off := true, false
+	review, ok := config.AgentSettingsFor(written.AgentEntries(), "review")
+	require.True(t, ok)
+	assert.Equal(t, config.AgentEntry{
+		Name: "review", TriggerModes: config.TriggerModes{Manual: &on, Human: &off, Bot: &off},
+	}, review)
+	lint, ok := config.AgentSettingsFor(written.AgentEntries(), "lint")
+	require.True(t, ok)
+	assert.Equal(t, config.AgentEntry{
+		Source: "harness/lint.yaml", Model: "haiku", Trigger: "true",
+		TriggerModes: config.TriggerModes{Manual: &off, Bot: &off},
+	}, lint, "keep the existing bot mode and leave human unset")
+
+	require.NoError(t, RestoreAgents(context.Background(), w))
+	restored, err := config.ParsePerRepoConfig(scm.files[path])
+	require.NoError(t, err)
+	before, err := config.ParsePerRepoConfig([]byte(original))
+	require.NoError(t, err)
+	assert.Equal(t, before.AgentEntries(), restored.AgentEntries())
+}
+
 func TestGivenRepositoryAgentSettings_Subagents(t *testing.T) {
 	t.Parallel()
 	existing := perRepoDummyConfig + "agents:\n  - name: review\n    subagents:\n      style: sonnet\n"
@@ -333,7 +374,15 @@ func TestGivenRepositoryAgentSettings_Subagents(t *testing.T) {
 
 func TestGivenRepositoryAgentSettings_RejectsWhatTheRunnerWouldReject(t *testing.T) {
 	t.Parallel()
-	for _, doc := range []string{"coder:\n  runtime: dummy\n", "triage:\n  runtime: nonexistent\n", "triage:\n  effort: turbo\n", "review:\n  trigger: event.x ==\n", ""} {
+	for _, doc := range []string{
+		"coder:\n  runtime: dummy\n",
+		"triage:\n  runtime: nonexistent\n",
+		"triage:\n  effort: turbo\n",
+		"review:\n  trigger: event.x ==\n",
+		"review:\n  model: haiku\n  trigger_modes: {humans: false}\n",
+		"review:\n  model: haiku\n  trigger_modes: {bot: invalid}\n",
+		"",
+	} {
 		scmDriver := &recordingSCM{fakeCleanupSCM: fakeCleanupSCM{fileContent: []byte(perRepoDummyConfig)}}
 		w := &world.World{Org: "org", RepoOwner: "org", RepoName: "repo", SCM: scmDriver}
 		err := givenRepositoryAgentSettings(w, doc)

@@ -3,6 +3,7 @@ package steps
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -197,7 +198,7 @@ func readPerRepoConfig(ctx context.Context, w *world.World, cfgPath string) (con
 	return cfg, nil
 }
 
-// givenRepositoryAgentSettings commits per-agent runtime/model/effort (a
+// givenRepositoryAgentSettings commits per-agent settings (a
 // YAML mapping of agent name → settings) into the enrolled repo's
 // .fullsend/config.yaml as agents: entries — on the entry with that name
 // when present, else as a name-only entry for a built-in agent — and
@@ -209,10 +210,11 @@ func givenRepositoryAgentSettings(w *world.World, doc string) error {
 		return fmt.Errorf("no repo configured; call 'Given the enrolled test repository' before runtime operations")
 	}
 	var settings map[string]struct {
-		Runtime string `yaml:"runtime"`
-		Model   string `yaml:"model"`
-		Effort  string `yaml:"effort"`
-		Trigger string `yaml:"trigger"`
+		Runtime      string              `yaml:"runtime"`
+		Model        string              `yaml:"model"`
+		Effort       string              `yaml:"effort"`
+		Trigger      string              `yaml:"trigger"`
+		TriggerModes config.TriggerModes `yaml:"trigger_modes"`
 		// Subagents maps persona names to models (agents[].subagents).
 		Subagents map[string]*string `yaml:"subagents"`
 	}
@@ -251,8 +253,8 @@ func givenRepositoryAgentSettings(w *world.World, doc string) error {
 			subagents = st.Subagents
 		}
 		agents = config.UpsertAgentSettings(agents, name, runtimeName, model, effort, subagents)
-		if st.Trigger != "" {
-			setAgentTrigger(agents, name, st.Trigger)
+		if st.Trigger != "" || st.TriggerModes.Set() {
+			setAgentTriggers(agents, name, st.Trigger, st.TriggerModes)
 		}
 	}
 	cfg.SetAgents(agents)
@@ -269,15 +271,20 @@ func givenRepositoryAgentSettings(w *world.World, doc string) error {
 	return nil
 }
 
-// setAgentTrigger sets agents[].trigger on the entry named name, which
-// UpsertAgentSettings has just ensured exists.
-func setAgentTrigger(agents []config.AgentEntry, name, trigger string) {
+// setAgentTriggers updates the entry created or found by UpsertAgentSettings.
+// Merge the pointers so an explicit false overrides true and omitted modes stay put.
+func setAgentTriggers(agents []config.AgentEntry, name, trigger string, modes config.TriggerModes) {
 	lower := strings.ToLower(name)
 	for i := range agents {
-		if strings.ToLower(agents[i].DerivedName()) == lower {
-			agents[i].Trigger = trigger
-			return
+		agent := &agents[i]
+		if strings.ToLower(agent.DerivedName()) != lower {
+			continue
 		}
+		agent.Trigger = cmp.Or(trigger, agent.Trigger)
+		agent.TriggerModes.Manual = cmp.Or(modes.Manual, agent.TriggerModes.Manual)
+		agent.TriggerModes.Human = cmp.Or(modes.Human, agent.TriggerModes.Human)
+		agent.TriggerModes.Bot = cmp.Or(modes.Bot, agent.TriggerModes.Bot)
+		return
 	}
 }
 
