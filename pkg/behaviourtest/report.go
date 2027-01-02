@@ -58,7 +58,10 @@ const stepSummaryEnv = "GITHUB_STEP_SUMMARY"
 // the scenarios that failed there (or the whole suite when the report
 // cannot narrow it). A report that cannot be read or does not match
 // this suite fails the run during bootstrap.
-func suiteFeaturePaths(t *testing.T, suite string, featurePaths []string) []string {
+//
+// skipCollector is true when such a targeted retry has no trace step, so
+// the trace collector does not have to start automatically.
+func suiteFeaturePaths(t *testing.T, suite string, featurePaths []string) (paths []string, skipCollector bool) {
 	t.Helper()
 	reportPath := os.Getenv(retryselect.EnvVar)
 	sel, err := retryselect.Select(os.DirFS("."), featurePaths, reportPath)
@@ -68,10 +71,11 @@ func suiteFeaturePaths(t *testing.T, suite string, featurePaths []string) []stri
 	switch {
 	case sel.Targeted:
 		t.Logf("[infra-retry] rerunning only the scenarios that failed in attempt 1: %s", strings.Join(sel.Paths, " "))
+		skipCollector = !steps.RetryNeedsTraceCollector(sel.Paths)
 	case reportPath != "":
 		t.Logf("[infra-retry] rerunning the whole suite: %s", sel.Reason)
 	}
-	return sel.Paths
+	return sel.Paths, skipCollector
 }
 
 // failRun handles a bootstrap-phase suite failure for both runners: it

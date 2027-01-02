@@ -49,6 +49,10 @@ type PoolConfig struct {
 	Binary string
 	// GCPProjectID is the inference GCP project ("" skips inference).
 	GCPProjectID string
+	// SkipAutoTraceCollector keeps the trace collector off unless
+	// BEHAVIOUR_TRACE_COLLECTOR asks for it. An infra retry without a
+	// trace step sets it, so it does not wait for a tunnel it never uses.
+	SkipAutoTraceCollector bool
 	// Logf is the suite logger.
 	Logf func(string, ...any)
 }

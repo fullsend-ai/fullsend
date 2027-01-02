@@ -364,6 +364,26 @@ func TestGivenUntrustedVaultOverridePR(t *testing.T) {
 	require.ErrorContains(t, givenUntrustedVaultOverridePR(ctx, vaultWorld(srv, &fakeVaultSCM{}), "JIRA_TOKEN"), "reading config")
 }
 
+func TestRetryNeedsTraceCollector(t *testing.T) {
+	t.Chdir(t.TempDir())
+	require.NoError(t, os.WriteFile("plain.feature", []byte("Feature: plain\n  Scenario: run\n    Then it passes\n"), 0o600))
+	require.NoError(t, os.WriteFile("broken.feature", []byte("bad input"), 0o600))
+	require.NoError(t, os.WriteFile("mixed.feature", []byte(`Feature: mixed
+  Scenario: ordinary
+    Then it passes
+  Scenario Outline: requires collector
+    Then the trace collector received a trace from the harness "<agent>" run
+    Examples:
+      | agent |
+      | demo  |
+`), 0o600))
+	assert.False(t, RetryNeedsTraceCollector([]string{"plain.feature:2", "plain.feature:2"}))
+	assert.True(t, RetryNeedsTraceCollector(nil))
+	for _, path := range []string{"features", "missing.feature", "broken.feature", "mixed.feature:2"} {
+		assert.True(t, RetryNeedsTraceCollector([]string{"plain.feature:2", path}), path)
+	}
+}
+
 func TestGivenVaultTraceCollectorHeaders(t *testing.T) {
 	ctx := context.Background()
 	srv := &fakeVaultServer{}

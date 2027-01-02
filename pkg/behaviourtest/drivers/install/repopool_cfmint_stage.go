@@ -115,7 +115,7 @@ func NewRepoPoolCFMintStage(pool PoolConfig) (Driver, error) {
 		return md, cleanup, nil
 	}
 
-	return buildPoolDriver(pool, plan, newMint, stageSetupOpts(), startTraceCollector(logf))
+	return buildPoolDriver(pool, plan, newMint, stageSetupOpts(), startTraceCollector(logf, pool.SkipAutoTraceCollector))
 }
 
 // Compile-time check: NewRepoPoolCFMintStage satisfies Factory.

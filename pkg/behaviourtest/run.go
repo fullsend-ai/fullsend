@@ -48,7 +48,7 @@ func RunSuite(t *testing.T, opts SuiteOptions) {
 	if err := opts.validate(); err != nil {
 		failRun(t, nil, behaviourSuiteName, fmt.Errorf("invalid suite options: %w", err))
 	}
-	featurePaths := suiteFeaturePaths(t, behaviourSuiteName, opts.FeaturePaths)
+	featurePaths, skipCollector := suiteFeaturePaths(t, behaviourSuiteName, opts.FeaturePaths)
 
 	cfg := env.LoadRunnerConfig()
 	if err := cfg.Validate(); err != nil {
@@ -66,6 +66,7 @@ func RunSuite(t *testing.T, opts SuiteOptions) {
 	// orgs; there is no exclusive org lock and no broad startup cleanup.
 	// Abandoned slot repos are reclaimed by the allocator's GC.
 	pool := poolConfigFor(cfg.Environment, e2eCfg, binary, t.Logf)
+	pool.SkipAutoTraceCollector = skipCollector
 	factory, err := installFactoryFor(cfg.Environment)
 	if err != nil {
 		failRun(t, nil, behaviourSuiteName, err)

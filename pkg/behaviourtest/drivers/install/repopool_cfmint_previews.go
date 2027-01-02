@@ -86,7 +86,7 @@ func NewRepoPoolCFMintPreviews(pool PoolConfig) (Driver, error) {
 	// be deployed with it as its trace destination. Collection is
 	// diagnostic: if the headers file cannot be written, a mint is
 	// deployed without tracing and the collector still serves workflows.
-	traces := startTraceCollector(logf)
+	traces := startTraceCollector(logf, pool.SkipAutoTraceCollector)
 
 	logf("[cfmint] %d preview mint group(s); status group %s", len(plan.groups), plan.statusGroup)
 	newMint := func(group mintGroup, cred orgCredential) (mintDriver, func(), error) {
