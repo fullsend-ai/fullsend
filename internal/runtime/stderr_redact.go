@@ -44,8 +44,9 @@ import (
 // makes the writer mask a value at the start of the next line, and only that
 // line (maskWrappedFieldValue). Limits: a value wrapped over more than one
 // line is masked on its first line only; a value behind a per-line log
-// prefix, in a YAML list item, or a bare one with no digit or no letter is
-// not matched there (the shared patterns still apply to every line); a
+// prefix, in a YAML list item, or a bare one with no digit or no letter and
+// no Basic, Bearer or Token scheme word before it is not matched there (the
+// shared patterns still apply to every line); a
 // version or model name after a field name is masked like a value.
 //
 // A PEM private key spans many lines, so no single line matches the shared
@@ -113,15 +114,17 @@ var stderrWrappedFieldKeyRe = regexp.MustCompile(`(?i)(?:^|[\s{,("'])[A-Za-z0-9_
 // a quote or a delimiter. stderrURLSchemeRe tells a URL from a value.
 var (
 	stderrWrappedFieldQuotedRe = regexp.MustCompile(`^\s*(?:"((?:[^"\\\r\n]|\\.)+)|'((?:[^'\\\r\n]|\\.)+))`)
-	stderrWrappedFieldBareRe   = regexp.MustCompile(`(?i)^\s*(?:(?:basic|bearer|token)\s+)?([^\s'",;}\]]{8,})`)
+	stderrWrappedFieldBareRe   = regexp.MustCompile(`(?i)^\s*((?:basic|bearer|token)\s+)?([^\s'",;}\]]{8,})`)
 	stderrURLSchemeRe          = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9+.-]*://`)
 )
 
 // maskWrappedFieldValue masks the value at the start of line, for a line
 // that follows one stderrWrappedFieldKeyRe matched. A bare value must hold
 // both a letter and a digit, as generated credentials and most passwords do,
-// and is left alone when it is a URL or ends in a colon (a nested key such
-// as "minLength:"), so ordinary text after a field name stays readable.
+// unless an auth scheme word (Basic, Bearer, Token) comes before it; other
+// scheme words such as Digest are not recognised. A bare value is left
+// alone when it is a URL or ends in a colon (a nested key such as
+// "minLength:"), so ordinary text after a field name stays readable.
 func maskWrappedFieldValue(line string) string {
 	if loc := stderrWrappedFieldQuotedRe.FindStringSubmatchIndex(line); loc != nil {
 		// The value runs to the quote that opened it, so a double-quoted
@@ -151,12 +154,13 @@ func maskWrappedFieldValue(line string) string {
 	if loc == nil {
 		return line
 	}
-	value := line[loc[2]:loc[3]]
-	if !strings.ContainsAny(value, "0123456789") || !strings.ContainsFunc(value, unicode.IsLetter) ||
+	value := line[loc[4]:loc[5]]
+	hasScheme := loc[2] >= 0
+	if !hasScheme && (!strings.ContainsAny(value, "0123456789") || !strings.ContainsFunc(value, unicode.IsLetter)) ||
 		strings.HasSuffix(value, ":") || stderrURLSchemeRe.MatchString(value) {
 		return line
 	}
-	return line[:loc[2]] + stderrKeyRunMask + line[loc[3]:]
+	return line[:loc[4]] + stderrKeyRunMask + line[loc[5]:]
 }
 
 func newStderrRedactingWriter(w io.Writer) *stderrRedactingWriter {
