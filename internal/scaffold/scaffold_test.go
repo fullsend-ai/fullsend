@@ -233,7 +233,7 @@ func TestShimStopFixAuthorizationRuntime(t *testing.T) {
 	// applies the script's --jq expression to the given permission response
 	// (or fails when response == "FAIL"). It returns the combined output and
 	// whether the label mutation (`gh pr edit`) ran.
-	runScenario := func(t *testing.T, script, commentUser, issueUser, response string) (string, bool) {
+	runScenario := func(t *testing.T, script, commentUser, issueUser, response, body string) (string, bool) {
 		t.Helper()
 		dir := t.TempDir()
 		logPath := filepath.Join(dir, "gh.log")
@@ -259,6 +259,7 @@ func TestShimStopFixAuthorizationRuntime(t *testing.T) {
 			"REPO=octo/repo",
 			"PR_NUMBER=1",
 			"GH_TOKEN=stub",
+			"COMMENT_BODY="+body,
 		)
 		out, err := cmd.CombinedOutput()
 		require.NoError(t, err, "script must exit 0 (fail-closed, not error): %s", out)
@@ -279,7 +280,7 @@ func TestShimStopFixAuthorizationRuntime(t *testing.T) {
 			t.Run("pr author escape hatch", func(t *testing.T) {
 				// Author with only read access can still stop on their own PR,
 				// and the permission API is never consulted.
-				out, labeled := runScenario(t, script, "alice", "alice", `{"role_name":"read"}`)
+				out, labeled := runScenario(t, script, "alice", "alice", `{"role_name":"read"}`, "/fs-fix-stop")
 				assert.True(t, labeled, "PR author must be able to stop the fix agent")
 				assert.Contains(t, out, "label create fs:fix:no-fix")
 				assert.Contains(t, out, "--add-label fs:fix:no-fix")
@@ -291,38 +292,66 @@ func TestShimStopFixAuthorizationRuntime(t *testing.T) {
 			})
 
 			t.Run("write collaborator authorized", func(t *testing.T) {
-				_, labeled := runScenario(t, script, "bob", "alice", `{"role_name":"write"}`)
+				_, labeled := runScenario(t, script, "bob", "alice", `{"role_name":"write"}`, "/fs-fix-stop")
 				assert.True(t, labeled, "write-access collaborator must be authorized")
 			})
 
 			t.Run("custom role with maintain flags authorized", func(t *testing.T) {
 				_, labeled := runScenario(t, script, "bob", "alice",
-					`{"permission":"write","user":{"login":"custom-role-maintainer","type":"User","permissions":{"admin":false,"maintain":true,"push":true,"triage":true,"pull":true},"role_name":"Repo Maintainer"},"role_name":"Repo Maintainer"}`)
+					`{"permission":"write","user":{"login":"custom-role-maintainer","type":"User","permissions":{"admin":false,"maintain":true,"push":true,"triage":true,"pull":true},"role_name":"Repo Maintainer"},"role_name":"Repo Maintainer"}`, "/fs-fix-stop")
 				assert.True(t, labeled, "custom role with effective maintain must be authorized")
 			})
 
 			t.Run("custom role with triage flags denied", func(t *testing.T) {
 				_, labeled := runScenario(t, script, "bob", "alice",
-					`{"permission":"read","role_name":"Helper","user":{"permissions":{"triage":true,"pull":true}}}`)
+					`{"permission":"read","role_name":"Helper","user":{"permissions":{"triage":true,"pull":true}}}`, "/fs-fix-stop")
 				assert.False(t, labeled, "stop-fix requires write; effective triage must be denied")
 			})
 
 			t.Run("custom role without effective permission denied", func(t *testing.T) {
-				_, labeled := runScenario(t, script, "bob", "alice", `{"role_name":"Mystery"}`)
+				_, labeled := runScenario(t, script, "bob", "alice", `{"role_name":"Mystery"}`, "/fs-fix-stop")
 				assert.False(t, labeled, "custom role with no effective permission must be denied")
 			})
 
 			t.Run("read collaborator denied", func(t *testing.T) {
-				out, labeled := runScenario(t, script, "bob", "alice", `{"role_name":"read"}`)
+				out, labeled := runScenario(t, script, "bob", "alice", `{"role_name":"read"}`, "/fs-fix-stop")
 				assert.False(t, labeled, "read-only collaborator must be denied")
 				assert.Contains(t, out, "not authorized")
 			})
 
 			t.Run("api failure fails closed", func(t *testing.T) {
-				out, labeled := runScenario(t, script, "bob", "alice", "FAIL")
+				out, labeled := runScenario(t, script, "bob", "alice", "FAIL", "/fs-fix-stop")
 				assert.False(t, labeled, "API failure must fail closed (deny)")
 				assert.Contains(t, out, "Permission API call failed",
 					"API failure must emit a diagnostic warning")
+			})
+
+			t.Run("trailing newline accepted", func(t *testing.T) {
+				_, labeled := runScenario(t, script, "alice", "alice",
+					`{"role_name":"read"}`, "/fs-fix-stop\n")
+				assert.True(t, labeled,
+					"/fs-fix-stop with a trailing newline must stop the fix agent")
+			})
+
+			t.Run("surrounding whitespace accepted", func(t *testing.T) {
+				_, labeled := runScenario(t, script, "alice", "alice",
+					`{"role_name":"read"}`, "  /fs-fix-stop  \n")
+				assert.True(t, labeled,
+					"/fs-fix-stop with surrounding whitespace must stop the fix agent")
+			})
+
+			t.Run("mixed case accepted", func(t *testing.T) {
+				_, labeled := runScenario(t, script, "alice", "alice",
+					`{"role_name":"read"}`, "/FS-FIX-STOP")
+				assert.True(t, labeled,
+					"/fs-fix-stop must remain case-insensitive")
+			})
+
+			t.Run("extra text rejected", func(t *testing.T) {
+				_, labeled := runScenario(t, script, "alice", "alice",
+					`{"role_name":"read"}`, "/fs-fix-stop please")
+				assert.False(t, labeled,
+					"only the exact /fs-fix-stop command may stop the fix agent")
 			})
 		})
 	}
