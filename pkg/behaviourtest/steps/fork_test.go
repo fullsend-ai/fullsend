@@ -1320,10 +1320,14 @@ func TestGivenActorFork_RateLimitedPastDeadlineFailsOnce(t *testing.T) {
 	processStart = time.Now().Add(-forkRateLimitWaitsEndBy)
 
 	outsider := &fakeForkSCM{createUserForkErr: forkRateLimitErr(0)}
-	w := &world.World{RepoOwner: "org", RepoName: "repo", OutsiderSCM: outsider}
+	var logs []string
+	w := &world.World{RepoOwner: "org", RepoName: "repo", OutsiderSCM: outsider, Logf: func(format string, args ...any) {
+		logs = append(logs, fmt.Sprintf(format, args...))
+	}}
 	start := time.Now()
 	err := givenActorFork(w, actorOutsider)
 	require.Error(t, err)
+	assert.Equal(t, []string{"[fork] the outsider's fork request was rate limited 28m0s after the test binary started"}, logs)
 	assert.Less(t, time.Since(start), 10*time.Second, "no wait past the deadline")
 	assert.Equal(t, 1, outsider.createUserForkCalls)
 	assert.Contains(t, err.Error(), "fork creation still rate limited after 1 attempt over")

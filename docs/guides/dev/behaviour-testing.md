@@ -1541,7 +1541,9 @@ server, so each server creates its own tunnel instead:
    `cloudflared tunnel run` with the token in its `TUNNEL_TOKEN` environment
    variable. The token reaches the container through Podman's environment,
    never a command line. `Start` waits up to 2 minutes for the connector to
-   report ready. A named tunnel is not replaced: a connector that never gets
+   report ready. If the connector process exits before then, its output is
+   logged and the same container is started once more, within the same 2
+   minutes. A named tunnel is not replaced: a connector that never gets
    ready fails the start as `infrastructure`.
 
 `Stop` removes the tunnel container, then deletes the DNS record, then the
@@ -1926,9 +1928,10 @@ Reference: [`createFork`](../../../pkg/behaviourtest/steps/fork.go) — retries 
 
 Every `owned by the outsider` fork scenario creates its fork under the same personal account, `fstest-outsider`. The fullsend-ai/agents behaviour suite also uses that account, with its own token. GitHub does not document how it keys its secondary rate limits; this section assumes they apply per account, so every shard and merge group in fullsend and fullsend-ai/agents shares one limit for content creation.
 
-GitHub can answer `POST /forks` with a rate-limit 403 even when the account's core quota is nearly full. In #10370 that 403 carried no `Retry-After` and was still there when the infrastructure retry ran about 15 minutes later. GitHub warns that "continuing to make requests while you are rate limited may result in the banning of your integration", so the step sends few, widely spaced requests:
+GitHub can answer `POST /forks` with a rate-limit 403 even when the account's core quota is nearly full. In #10370 that 403 carried no `Retry-After` and was still there when the infrastructure retry ran about 15 minutes later. In the runs of 14–21 and 28 December 2026, a simple model fits 97–99% of the actor fork requests: 10 forks are accepted in an hour, then every request is refused for 30 minutes. The model is measured, not documented by GitHub. Each run makes two of these forks, so runs that overlap can use up the 10. GitHub warns that "continuing to make requests while you are rate limited may result in the banning of your integration", so the step sends few, widely spaced requests:
 
 - The fork request does not retry a rate limit itself (`forge.WithoutRateLimitWait`).
+- Each rate-limited request is logged as `[fork] the outsider's fork request was rate limited ...`, so a scenario that passes after waiting still shows it.
 - After a rate-limited request, the step waits 2, 4, 8 and then 14 minutes before each repeat: at most 5 rate-limited requests per fork. Setup runs before any fork, so the deadline below usually cuts the last wait. When `Retry-After`, or the reset of an exhausted core quota, is further off than the scheduled wait, the step waits that long instead.
 - No wait may end more than 28 minutes after the test binary started. CI refuses the infrastructure retry once attempt 1 has run 40 minutes (`INFRA_RETRY_MAX_ATTEMPT1_SECONDS`), counted from before `go test` builds the binary, and `go test` stops at 45 minutes. The 28 minutes leave room for the build (about 1 to 3 minutes), up to 2 minutes of "already being forked" polling, and about 5 minutes for the rest of the scenario. The step does not start a wait that would end later. A fork that is first rate limited after the deadline makes one request and fails; the client's old 5 retries over about 4 minutes did not outlast this limit either.
 

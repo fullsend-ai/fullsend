@@ -511,15 +511,33 @@ func (b *openBao) startNamedTunnel(ctx context.Context, metricsPort int, suffix 
 		return "", fmt.Errorf("starting tunnel container: %w: %s", err, strings.TrimSpace(string(out)))
 	}
 	metricsURL := fmt.Sprintf("http://127.0.0.1:%d", metricsPort)
+	attempt := 1
 	if err := b.poll(ctx, "cloudflared named tunnel", b.tunnelTimeout, func() (bool, error) {
 		_, status, err := b.get(ctx, metricsURL+"/ready")
+		// cloudflared can exit when its first connection to Cloudflare
+		// fails. Start it again once, within the same timeout.
+		if err != nil && attempt == 1 && b.tunnelExited(ctx) {
+			b.logTunnelOutput(1, 2)
+			attempt = 2
+			b.logf("[openbao] cloudflared exited before the named tunnel was ready; starting it once more")
+			if out, err := b.run(ctx, nil, "podman", "start", b.tunnelName); err != nil {
+				b.logf("[openbao] WARNING: starting %s again: %v: %s", b.tunnelName, err, strings.TrimSpace(string(out)))
+			}
+		}
 		return err == nil && status == http.StatusOK, nil
 	}); err != nil {
-		b.logTunnelOutput(1, 1)
+		b.logTunnelOutput(attempt, attempt)
 		return "", behaviourfail.Mark(err, namedTunnelNotReadyReason)
 	}
 	b.logf("[openbao] named tunnel %s routes %s to the server", name, host)
 	return host, nil
+}
+
+// tunnelExited reports whether podman says the connector has stopped. An
+// error counts as still running, so it never causes a restart.
+func (b *openBao) tunnelExited(ctx context.Context) bool {
+	out, err := b.run(ctx, nil, "podman", "inspect", "--format", "{{.State.Running}}", b.tunnelName)
+	return err == nil && strings.TrimSpace(string(out)) == "false"
 }
 
 // deleteNamedTunnel deletes the server's DNS record, then its tunnel.
