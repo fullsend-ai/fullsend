@@ -53,6 +53,27 @@ if ! python3 -c "import jsonschema" 2>/dev/null; then
   exit 1
 fi
 
+# Agent output schemas declare JSON Schema Draft 2020-12. A jsonschema without
+# Draft202012Validator (3.x) silently validates them against an older draft,
+# so require the same floor the runner-side install uses: jsonschema 4.18.0
+# or later with Draft202012Validator, whatever draft a schema declares.
+if ! _jsonschema_version="$(python3 -c '
+import re, sys
+import jsonschema
+try:
+    from importlib.metadata import version
+    v = version("jsonschema")
+except Exception:
+    v = str(getattr(jsonschema, "__version__", "unknown"))
+print(v)
+m = re.match(r"(\d+)\.(\d+)", v)
+ok = hasattr(jsonschema, "Draft202012Validator") and m and (int(m.group(1)), int(m.group(2))) >= (4, 18)
+sys.exit(0 if ok else 1)
+' 2>/dev/null)"; then
+  echo "FAIL: python3 jsonschema ${_jsonschema_version:-unknown} is too old; jsonschema 4.18.0 or later (with Draft202012Validator) is required to validate JSON Schema Draft 2020-12"
+  exit 1
+fi
+
 if ! python3 -m json.tool "${CANDIDATE}" > /dev/null 2>&1; then
   echo "FAIL: ${CANDIDATE} is not valid JSON"
   exit 1
