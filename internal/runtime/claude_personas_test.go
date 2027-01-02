@@ -422,3 +422,65 @@ func TestClaudeRuntime_Bootstrap_PersonaConfigErrorFailsFirst(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "subagents.nope")
 }
+
+// writeClaudeTestAgent writes an agent definition and returns its path.
+func writeClaudeTestAgent(t *testing.T, data string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "agent.md")
+	require.NoError(t, os.WriteFile(path, []byte(data), 0o644))
+	return path
+}
+
+func TestCheckClaudeSubagents_RejectsWhatBootstrapRejects(t *testing.T) {
+	// The pre-sandbox check fails with Bootstrap's own error for each
+	// configuration error that discovery alone decides (#10142).
+	skill := claudePersonaSkill(t)
+	writePersonaFile(t, skill, "broken", "---\nname: other\n---\n")
+	agent := writeClaudeTestAgent(t, claudeTestAgent)
+	tests := map[string]struct {
+		skill string
+		cfg   map[string]*string
+		want  string
+	}{
+		"default with no persona": {t.TempDir(), map[string]*string{"default": strp("haiku")}, errClaudeDefaultNoPersona.Error()},
+		"unknown key":             {skill, map[string]*string{"nope": strp("haiku")}, `subagents.nope: no persona "nope" was discovered; discovered personas: correctness, style`},
+		"unknown key, no persona": {t.TempDir(), map[string]*string{"nope": strp("haiku")}, `subagents.nope: no persona "nope" was discovered; discovered personas: none`},
+		"skipped key":             {skill, map[string]*string{"broken": strp("haiku")}, "subagents.broken: persona"},
+		"skipped under default":   {skill, map[string]*string{"default": strp("haiku")}, "subagents.default would have applied to it"},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			err := CheckClaudeSubagents(agent, tc.cfg, []string{tc.skill}, "review")
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.want)
+			_, _, bootErr := claudePersonas(claudePersonaInput(tc.skill, tc.cfg), []byte(claudeTestAgent), false)
+			require.Error(t, bootErr, "Bootstrap must reject what the pre-sandbox check rejects")
+			assert.Equal(t, bootErr.Error(), err.Error())
+		})
+	}
+}
+
+func TestCheckClaudeSubagents_AcceptsWhatBootstrapSkips(t *testing.T) {
+	skill := claudePersonaSkill(t)
+	agent := writeClaudeTestAgent(t, claudeTestAgent)
+	nonDelegating := writeClaudeTestAgent(t, "---\nname: review\ntools: Read, Grep\n---\nbody\n")
+	tests := map[string]struct {
+		agent string
+		skill string
+		cfg   map[string]*string
+	}{
+		"no block":                       {agent, t.TempDir(), nil},
+		"only tombstones":                {agent, t.TempDir(), map[string]*string{"default": nil, "nope": nil}},
+		"default with personas":          {agent, skill, map[string]*string{"default": strp("haiku")}},
+		"named persona":                  {agent, skill, map[string]*string{"correctness": strp("haiku")}},
+		"non-delegating agent, default":  {nonDelegating, t.TempDir(), map[string]*string{"default": strp("haiku")}},
+		"non-delegating agent, unknown":  {nonDelegating, skill, map[string]*string{"nope": strp("haiku")}},
+		"unreadable agent left for boot": {filepath.Join(t.TempDir(), "missing.md"), t.TempDir(), map[string]*string{"default": strp("haiku")}},
+		"unparsable agent left for boot": {writeClaudeTestAgent(t, "---\nname: [\n---\n"), t.TempDir(), map[string]*string{"default": strp("haiku")}},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			assert.NoError(t, CheckClaudeSubagents(tc.agent, tc.cfg, []string{tc.skill}, "review"))
+		})
+	}
+}

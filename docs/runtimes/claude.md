@@ -79,8 +79,13 @@ one entry that is not `~`, the runner resolves skill personas itself ([ADR 0104]
   lets a `model` argument override the persona's model.
 - `subagents.default` covers only personas that name no model. Children that name no persona
   (`Explore`, `general-purpose`) keep Claude Code's own model resolution. When no persona is
-  registered for `default` to apply to (as on an agent such as `retro`), Bootstrap fails rather
+  registered for `default` to apply to (as on an agent such as `retro`), the run fails rather
   than accept a setting that would do nothing.
+- A key that names no persona, and a `subagents.default` with no persona to apply to, are
+  checked before the sandbox is created, so such a run fails within seconds. Personas come
+  from the `sub-agents/*.md` files in the agent's skills, and not every built-in agent has
+  them, so check the agent's skills in the agents repository before you copy a `subagents`
+  block from one agent to another. `repos install` does not check this yet.
 - An agent whose `tools:` leave out `Agent` and `Task` dispatches no sub-agents, so its whole
   `subagents` block is ignored with a warning, as on pi: its keys and models are not validated.
   `Agent()` or `Task()` with an empty list allows no sub-agent type, so no persona is registered
