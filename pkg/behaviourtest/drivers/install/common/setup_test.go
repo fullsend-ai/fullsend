@@ -599,8 +599,9 @@ func setupCLIErr(output string) error {
 }
 
 // TestMarkGitHubSetupTransient pins the anchored signatures behind the
-// GitHub 5xx and stream-reset marks on `github setup` failures (#9497)
-// and the fresh-repo 404 on git data or the secrets public key (#10324):
+// GitHub 5xx, GraphQL server error, timeout and stream-reset marks on
+// `github setup` failures (#9497) and the fresh-repo 404 on git data,
+// a variable or the secrets public key (#10324):
 // the observed CLI texts are marked with their reason, and every other
 // setup failure — another 404 or 4xx, a validation error, a non-GitHub
 // error, an unobserved transport error, a panic — passes through
@@ -653,6 +654,43 @@ func TestMarkGitHubSetupTransient(t *testing.T) {
 		"404 on get public key": {
 			err:        setupCLIErr("Error: setting repo secret FULLSEND_GCP_WIF_PROVIDER: get public key: github api: 404 Not Found"),
 			wantReason: "setup: github not found on fresh repo",
+		},
+		"404 on create variable": {
+			err:        setupCLIErr("Error: setting repo variable FULLSEND_GCP_REGION: create variable FULLSEND_GCP_REGION: github api: 404 Not Found"),
+			wantReason: "setup: github not found on fresh repo",
+		},
+		"403 on create variable": {
+			err: setupCLIErr("Error: setting repo variable FULLSEND_GCP_REGION: create variable FULLSEND_GCP_REGION: github api: 403 Resource not accessible by integration"),
+		},
+		"graphql server error on create commit on branch": {
+			err:        setupCLIErr("Error: committing scaffold files: create commit on branch: github graphql: : Something went wrong while executing your query on 2026-12-28T23:38:51Z. Please include `5808:2EB929` when reporting this issue."),
+			wantReason: "setup: github graphql server error",
+		},
+		"untyped graphql error with another message": {
+			err: setupCLIErr("Error: committing scaffold files: create commit on branch: github graphql: : Variable $input of type CreateCommitOnBranchInput! was provided invalid value"),
+		},
+		"typed graphql error": {
+			err: setupCLIErr("Error: committing scaffold files: create commit on branch: github graphql: FORBIDDEN: Something went wrong while executing your query"),
+		},
+		"timeout on create blob after every attempt": {
+			err:        setupCLIErr(`Error: committing scaffold files: create blob for .fullsend/bin/fullsend: create blob: http POST /repos/org/repo/git/blobs: Post "https://api.github.com/repos/org/repo/git/blobs": context deadline exceeded (Client.Timeout exceeded while awaiting headers) (after 5 attempts)`),
+			wantReason: "setup: github timeout",
+		},
+		"timeout on a graphql commit after every attempt": {
+			err:        setupCLIErr(`Error: committing scaffold files: create commit on branch: http POST https://api.github.com/graphql: Post "https://api.github.com/graphql": context deadline exceeded (Client.Timeout exceeded while awaiting headers) (after 5 attempts)`),
+			wantReason: "setup: github timeout",
+		},
+		"timeout of another client": {
+			err: setupCLIErr(`Error: fetching preset: Get "https://example.com/preset.yaml": context deadline exceeded (Client.Timeout exceeded while awaiting headers) (after 5 attempts)`),
+		},
+		"tls handshake timeout": {
+			err: setupCLIErr(`Error: committing scaffold files: create commit on branch: http POST https://api.github.com/graphql: Post "https://api.github.com/graphql": net/http: TLS handshake timeout (after 5 attempts)`),
+		},
+		"timeout the client did not give up on": {
+			err: setupCLIErr(`Error: fetching preset: Get "https://example.com/preset.yaml": context deadline exceeded (Client.Timeout exceeded while awaiting headers)`),
+		},
+		"400 on create blob": {
+			err: setupCLIErr("Error: committing scaffold files: create blob for .fullsend/bin/fullsend: github api: 400 We received a malformed request from your client."),
 		},
 		"404 on repo lookup": {
 			err: setupCLIErr("Error: getting repo info: get repo org/repo: github api: 404 Not Found"),

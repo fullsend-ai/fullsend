@@ -4078,7 +4078,40 @@ func TestDoRetriesOnTimeout_Exhausted(t *testing.T) {
 	_, err := client.do(context.Background(), http.MethodGet, "/test", nil)
 	require.Error(t, err)
 	assert.Equal(t, int32(maxRetries), attempts.Load(), "expected all retry attempts to be used")
-	assert.Contains(t, err.Error(), "after 5 attempts")
+	// The behaviour suite matches this text to classify a failed
+	// `github setup` (githubSetupTransientSignatures).
+	assert.Regexp(t, `^http GET /test: .*\(Client\.Timeout exceeded while awaiting headers\) \(after 5 attempts\)$`, err.Error())
+}
+
+// The behaviour suite matches these texts to classify a failed `github setup`
+// (githubSetupTransientSignatures), and its tests use copies of them.
+func TestSetupErrorTexts(t *testing.T) {
+	t.Run("graphql timeout names the full URL", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+			time.Sleep(200 * time.Millisecond)
+		}))
+		defer srv.Close()
+		client := newTestClient(t, srv)
+		client.http.Timeout = 50 * time.Millisecond
+
+		_, err := client.createCommitOnBranch(context.Background(), "org", "repo", "main", "abc123", "msg", regularFile, nil)
+		require.Error(t, err)
+		assert.Regexp(t, `^create commit on branch: http POST http://[^ ]+/graphql: .*\(Client\.Timeout exceeded while awaiting headers\) \(after 5 attempts\)$`, err.Error())
+	})
+
+	t.Run("404 on a new repository", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusNotFound)
+			fmt.Fprint(w, `{"message":"Not Found"}`)
+		}))
+		defer srv.Close()
+		client := newTestClient(t, srv)
+
+		err := client.CreateOrUpdateRepoVariable(context.Background(), "org", "repo", "MY_VAR", "v")
+		assert.EqualError(t, err, "create variable MY_VAR: github api: 404 Not Found")
+		err = client.CreateRepoSecret(context.Background(), "org", "repo", "MY_SECRET", "v")
+		assert.EqualError(t, err, "get public key: github api: 404 Not Found")
+	})
 }
 
 func TestDoDoesNotRetryOnCallerContextCancel(t *testing.T) {

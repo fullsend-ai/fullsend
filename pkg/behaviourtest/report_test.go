@@ -8,12 +8,14 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/fullsend-ai/fullsend/internal/behaviourfail"
+	"github.com/fullsend-ai/fullsend/pkg/behaviourtest/retryselect"
 	"github.com/fullsend-ai/fullsend/pkg/behaviourtest/world"
 )
 
@@ -243,6 +245,34 @@ func TestReportStepSummaryCarriesOnlyLabelsCountsAndSuite(t *testing.T) {
 	assert.NotContains(t, summary, "<img", "markdown from error text never reaches the summary")
 	assert.NotContains(t, summary, "ghp_", "credentials never reach the summary")
 	assert.NotContains(t, summary, "https://example.com", "links from error text never reach the summary")
+}
+
+// Only a retry that fails as infrastructure again gets the note that the
+// failure can be a regression.
+func TestReportStepSummaryNotesRepeatedInfrastructureFailure(t *testing.T) {
+	const note = "a failure that repeats can be a regression"
+	for name, tc := range map[string]struct {
+		retryFrom string
+		class     behaviourfail.Class
+		want      bool
+	}{
+		"first attempt":             {class: behaviourfail.Infrastructure},
+		"retry, infrastructure":     {retryFrom: "attempt-1.json", class: behaviourfail.Infrastructure, want: true},
+		"retry, a scenario failure": {retryFrom: "attempt-1.json", class: behaviourfail.Scenario},
+	} {
+		t.Run(name, func(t *testing.T) {
+			summaryFile := filepath.Join(t.TempDir(), "summary.md")
+			clearReportDestinations(t)
+			t.Setenv(stepSummaryEnv, summaryFile)
+			t.Setenv(retryselect.EnvVar, tc.retryFrom)
+
+			writeCompletionReport(reportWorld(tc.class), "behaviour", nil, 1)
+
+			data, err := os.ReadFile(summaryFile)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, strings.Contains(string(data), note))
+		})
+	}
 }
 
 func TestReportStepSummaryWriteFailureIsBestEffort(t *testing.T) {
