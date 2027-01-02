@@ -1,0 +1,204 @@
+name: behaviour-recording
+
+# Records which lines of the fullsend binary and of the suite each behaviour
+# scenario runs, for hack/behaviour-select. Every scenario of the emulator run gets a VM of its
+# own, with Go's coverage on: the same setup as behaviour-github-emulator.yml,
+# and like there no secrets. The result is the behaviour-recording artifact.
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+
+jobs:
+  list:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      scenarios: ${{ steps.list.outputs.scenarios }}
+      emulator: ${{ steps.list.outputs.emulator }}
+    steps:
+      - name: Checkout fullsend
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      # What the emulator run's shards list, with their workers and runners,
+      # the playback scenario, and that run's emulator.
+      - name: List the scenarios
+        id: list
+        working-directory: e2e/behaviour
+        run: |
+          {
+            awk '!/^#/ { for (i = 4; i <= NF; i++) print "behaviour", $2, $3, $i }' github-emulator/shards.txt
+            awk '/^ *Scenario/ { print "playback", 1, 4, FILENAME ":" FNR }' features/*/playback.feature
+          } | jq -Rnc '[inputs | split(" ") | {suite: .[0], workers: .[1], runners: .[2], feature: .[3]}] | "scenarios=\(tojson)"' -r >> "$GITHUB_OUTPUT"
+          sed -nE 's/^  EMULATOR_REF: ([0-9a-f]{40}) .*/emulator=\1/p' \
+            ../../.github/workflows/behaviour-github-emulator.yml >> "$GITHUB_OUTPUT"
+          grep -q '^emulator=.' "$GITHUB_OUTPUT"
+
+  record:
+    name: record (${{ matrix.scenario.feature }})
+    needs: list
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      # Leave runners for pull requests and the merge queue.
+      max-parallel: 10
+      matrix:
+        scenario: ${{ fromJSON(needs.list.outputs.scenarios) }}
+    steps:
+      - name: Checkout fullsend
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Checkout github-emulator
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: fullsend-ai/github-emulator
+          ref: ${{ needs.list.outputs.emulator }}
+          path: .emulator
+          persist-credentials: false
+
+      - name: Apply emulator workflow dispatch patch
+        working-directory: .emulator
+        run: git apply --index ../e2e/behaviour/github-emulator/workflow-dispatch-secrets.patch
+
+      - name: Set up Go
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: go.mod
+
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+        with:
+          enable-cache: false
+
+      # The emulator's locked dependencies, installed with hashes, as its
+      # own smoke workflow does.
+      - name: Install emulator dependencies
+        run: |
+          python3 -m venv "$RUNNER_TEMP/emu-venv"
+          uv export -q --frozen --no-dev --no-emit-project --format requirements-txt --project .emulator -o "$RUNNER_TEMP/emu-requirements.txt"
+          uv pip install -q --python "$RUNNER_TEMP/emu-venv/bin/python" --require-hashes -r "$RUNNER_TEMP/emu-requirements.txt"
+
+      - name: Run the scenario
+        env:
+          EMULATOR_DIR: ${{ github.workspace }}/.emulator
+          EMULATOR_PY: ${{ runner.temp }}/emu-venv/bin/python
+          STATE_DIR: ${{ runner.temp }}/bt-github-emulator
+          # Read-only job token, only so the emulator can fetch public
+          # github.com actions without the anonymous rate limit.
+          UPSTREAM_TOKEN: ${{ github.token }}
+          BT_SUITE: ${{ matrix.scenario.suite }}
+          FEATURE: ${{ matrix.scenario.feature }}
+          EMULATOR_RUNNERS: ${{ matrix.scenario.runners }}
+          BEHAVIOUR_POOL_SIZE: ${{ matrix.scenario.workers }}
+          GODOG_CONCURRENCY: ${{ matrix.scenario.workers }}
+          SUITE_TIMEOUT: 40m
+          AGENTS_SEED: "1"
+          # The suite and every fullsend binary it builds count the lines they
+          # run, and each process writes its counts here when it exits.
+          GOFLAGS: -cover
+          GOCOVERDIR: ${{ runner.temp }}/cover
+        run: |
+          mkdir -p "$GOCOVERDIR"
+          # The same as the emulator run's.
+          BEHAVIOUR_CAPABILITIES=$(sed -n 's/^  DEFAULT_CAPABILITIES: //p' .github/workflows/behaviour-github-emulator.yml)
+          export BEHAVIOUR_CAPABILITIES
+          [ -n "$BEHAVIOUR_CAPABILITIES" ]
+          e2e/behaviour/github-emulator/run-job.sh "$FEATURE"
+
+      # Only after a pass: a scenario that stopped early has not run all its
+      # code. One without a recording is always selected.
+      - name: Collect what it ran
+        env:
+          FEATURE: ${{ matrix.scenario.feature }}
+          COVER: ${{ runner.temp }}/cover
+          OUT: ${{ runner.temp }}/recorded
+        run: |
+          mkdir -p "$OUT"
+          for meta in "$COVER"/covmeta.*; do
+            hash=${meta##*.}
+            dir="$COVER/$hash"
+            mkdir "$dir"
+            mv "$COVER"/cov*."$hash"* "$dir/"
+            packages=$(go tool covdata pkglist -i="$dir")
+            if ! compgen -G "$dir/covcounters.*" >/dev/null; then
+              # The mint is stopped with a signal and leaves no counts. It is
+              # not part of the fullsend binary, so nothing asks about it.
+              [ "$packages" = github.com/fullsend-ai/fullsend/cmd/mint ] && continue
+              echo "::error::a binary left no counts: $packages"
+              exit 1
+            fi
+            grep -qxE 'github.com/fullsend-ai/fullsend/(cmd/fullsend|pkg/behaviourtest)' <<<"$packages" || continue
+            go tool covdata textfmt -i="$dir" -o="$dir/profile.txt"
+            tail -n +2 "$dir/profile.txt" >> "$OUT/profile.txt"
+          done
+          echo "$FEATURE" > "$OUT/scenario"
+
+      - name: Upload what it ran
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: recorded-${{ strategy.job-index }}
+          path: ${{ runner.temp }}/recorded/
+          if-no-files-found: ignore
+          retention-days: 1
+
+      - name: Upload logs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: behaviour-recording-logs-${{ strategy.job-index }}
+          path: |
+            ${{ runner.temp }}/bt-github-emulator/**/*.log
+            ${{ runner.temp }}/bt-github-emulator/bt-artifacts/
+            !${{ runner.temp }}/bt-github-emulator/stack/runner-*/_work/**
+          if-no-files-found: warn
+
+  join:
+    needs: [list, record]
+    # Scenarios that failed are left out, and the recording says how many of
+    # the planned ones it has. An incomplete one selects every scenario.
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout fullsend
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: go.mod
+
+      - name: Download what each scenario ran
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: recorded-*
+          path: ${{ runner.temp }}/recorded
+
+      - name: Join them
+        shell: bash # with pipefail, or tee hides a failure
+        env:
+          SCENARIOS: ${{ needs.list.outputs.scenarios }}
+        run: go run ./hack/behaviour-select -record "$RUNNER_TEMP/recorded" -planned "$(jq length <<<"$SCENARIOS")" -o "$RUNNER_TEMP/recording.json" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the recording
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: behaviour-recording
+          path: ${{ runner.temp }}/recording.json
+          retention-days: 30

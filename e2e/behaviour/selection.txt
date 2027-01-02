@@ -1,0 +1,54 @@
+# Which behaviour scenarios a change needs: <path regexp> <effect>
+# Read by hack/behaviour-select. Paths are relative to the repository root. The
+# first rule that matches a changed file decides for that file. The effect is
+# "none", "all", or feature paths relative to this directory, which may use the
+# regexp's capture groups. For Go code that no rule matches, the recording of
+# which scenario runs which lines answers. Any other file selects every
+# scenario, or none if e2e.yml skips the live suite for it. Add a rule only when
+# its answer is certain.
+#
+# Report only: every scenario still runs.
+
+# Unit tests outside this suite are compiled into neither the suite nor the
+# fullsend binary it drives.
+^(cmd|internal|pkg)/.*_test\.go$          none
+
+^(cmd|internal|pkg)/.*/testdata/          none
+^\.github/scripts/[^/]+-test\.sh$         none
+
+# The documentation site, and tools no workflow or binary under test uses.
+^docs/                                    none
+# The selection itself, which cannot judge a change to its own code.
+^hack/behaviour-select/                   all
+^hack/                                    none
+
+# A feature file affects its own scenarios.
+^e2e/behaviour/(features/.+\.feature)$    $1
+
+# How the emulator run is set up. The emulator run always runs everything.
+# The live run uses only the shard lists: shards_test.go checks them there.
+^e2e/behaviour/github-emulator/[^/]+\.txt$  all
+^e2e/behaviour/github-emulator/           none
+^\.github/workflows/behaviour-(github-emulator|recording)\.yml$  none
+
+# What every scenario of the suite uses. The recording covers its Go code in
+# pkg/behaviourtest.
+^e2e/behaviour/                           all
+^\.github/workflows/e2e\.yml$             all
+^(.+/)?go\.(mod|sum)$                      all
+
+# With these the live suite deploys its mint and sets up its model access before
+# any scenario. The emulator run does neither, so they have no recording.
+^internal/(dispatch/(cf|gcf)|gcp|wranglerprep)/          all
+^internal/cli/(mint(_[a-z]+)?|inference|deploy_identity)\.go$  all
+
+# Copied into the test repositories, though a change to them alone does not
+# start the live suite.
+^\.github/actions/                        all
+
+# Run whenever the recording answers for a file: the agent pipeline from issue
+# to approved fix, a manual triage, and a label dispatch.
+# By name, so that a moved feature file changes nothing here.
+basic Playback pipeline
+basic Triage queues Code and sandbox blocks disallowed URL
+basic Issue label dispatches issue-only harness
