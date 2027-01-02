@@ -608,6 +608,25 @@ func TestPiTrustedSpecs_IncludesEffectiveParent(t *testing.T) {
 	require.Error(t, err)
 }
 
+// Gemini Helium is not in the pinned pi's bundled catalog, but pi serves it
+// through its custom-model fallback, so a persona pinned to it is accepted
+// through piGoogleVertexUnbundledModels. An invented id next to it is still
+// refused (#10855).
+func TestResolvePersonaModels_GoogleVertexUnbundledModel(t *testing.T) {
+	t.Setenv(piProviderEnv, "")
+	trusted := piTrustedSpecs(testModels, nil, piAgentProviderModels(nil), "", nil)
+
+	result, _, _, err := resolvePersonaModels([]piPersona{{Name: "correctness"}}, nil,
+		map[string]*string{"correctness": strp("google-vertex/gemini-helium")}, testModels, nil, trusted)
+	require.NoError(t, err)
+	assert.Equal(t, "google-vertex/gemini-helium", result["correctness"].Model)
+
+	_, _, _, err = resolvePersonaModels([]piPersona{{Name: "correctness"}}, nil,
+		map[string]*string{"correctness": strp("google-vertex/gemini-helium-9")}, testModels, nil, trusted)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "not available")
+}
+
 // piConfiguredOpenAIIDs feeds piAgentManifestFor's conditional openai
 // allowlist (#7981): only a pre-configured child — a subagents.<persona>
 // override, subagents.default, or a persona's own frontmatter model: — may

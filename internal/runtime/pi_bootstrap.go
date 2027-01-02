@@ -794,7 +794,8 @@ func piAgentModels(defModel string, configAliases map[string]string) map[string]
 
 // piGoogleVertexModels are the model ids pi's built-in google-vertex
 // provider registers, verbatim from the catalog the pinned pi bundles
-// (@earendil-works/pi-ai 1.6.0, dist/providers/data/google-vertex.json).
+// (dist/providers/data/google-vertex.json; re-checked against
+// @earendil-works/pi-ai 1.12.0, which dropped the gemini-2.5-* ids).
 // Re-check it on a pi bump, the way the Anthropic ids in pi_run.go are:
 // diff that data file, not the generated wrapper (0.85.0 changed only the
 // data file); a missed entry means this table rejects an id the running pi
@@ -808,9 +809,6 @@ func piAgentModels(defModel string, configAliases map[string]string) map[string]
 // reaches Vertex as an unknown model and loses the dispatch to a confusing
 // error instead of the accepted-forms rejection every other bad spec gets.
 var piGoogleVertexModels = []string{
-	"gemini-2.5-flash",
-	"gemini-2.5-flash-lite",
-	"gemini-2.5-pro",
 	"gemini-3-flash-preview",
 	"gemini-3.1-flash-lite",
 	"gemini-3.1-pro-preview",
@@ -825,6 +823,17 @@ var piGoogleVertexModels = []string{
 	"gemini-4-hydrogen",
 	"gemini-4-neon",
 	"gemini-robotics-er-2-preview",
+}
+
+// piGoogleVertexUnbundledModels are google-vertex model ids the pinned pi
+// does not bundle yet but serves through its custom-model fallback: pi logs
+// `Model "<id>" not found for provider "google-vertex". Using custom model
+// id.` and sends the id to Vertex as is. Keep this list separate from
+// piGoogleVertexModels, which stays an exact copy of pi's bundled catalog;
+// an id moves to piGoogleVertexModels once pi bundles it, and
+// internal/runtime/testdata/pi/check-vertex-catalog.sh fails until it does.
+var piGoogleVertexUnbundledModels = []string{
+	"gemini-helium",
 }
 
 // piXaiVertexModels are the model ids the vendored xai-vertex extension
@@ -843,9 +852,10 @@ var piXaiVertexModels = []string{"xai/grok-4.6"}
 
 // piAgentProviderModels is the manifest's per-provider id allowlist for the
 // providers a run can serve without an entry in the agent's model table:
-// pi's built-in google-vertex and the vendored xai-vertex extension. The
-// remaining credential-free provider a run can be on (openai) needs no list
-// because the extension always accepts the parent's own model spec.
+// pi's built-in google-vertex (its bundled catalog plus the ids it serves
+// through the custom-model fallback) and the vendored xai-vertex extension.
+// The remaining credential-free provider a run can be on (openai) needs no
+// list because the extension always accepts the parent's own model spec.
 //
 // gatewayIDs are the model ids of the rendered inference-gateway.json
 // (RenderPiGatewayConfig); they are listed under "gateway" only when an
@@ -853,7 +863,7 @@ var piXaiVertexModels = []string{"xai/grok-4.6"}
 // admitted.
 func piAgentProviderModels(gatewayIDs []string) map[string][]string {
 	models := map[string][]string{
-		piGoogleVertexProvider: append([]string(nil), piGoogleVertexModels...),
+		piGoogleVertexProvider: slices.Concat(piGoogleVertexModels, piGoogleVertexUnbundledModels),
 		piXaiVertexProvider:    append([]string(nil), piXaiVertexModels...),
 	}
 	if len(gatewayIDs) > 0 {
