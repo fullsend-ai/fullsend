@@ -113,6 +113,15 @@ type ComposeOpts struct {
 	// CEL when expressions as the config variable (ADR 0088).
 	Config map[string]any
 
+	// SkipUnmatchedOverlays leaves the files of overlays that do not match
+	// Event, ForgePlatform and Config unfetched. ResolveOverlays discards
+	// those overlays with the same inputs, so the composed harness is the
+	// same, and a run on one forge does not fail on another forge's files.
+	// Set it to load a harness for one known event, or to read only fields no
+	// overlay sets. Lock, an online lint and the Jira poller leave it false:
+	// they need every overlay's files, whatever the event.
+	SkipUnmatchedOverlays bool
+
 	// RunnerSecretNames are the names the run's FULLSEND_GITHUB_RUNNER_SECRETS
 	// object carries (ADR 0136). An overlay that references one of them is
 	// refused unless its when: reads only runtime.forge and config. Nil or
@@ -179,6 +188,27 @@ func (opts ComposeOpts) parseRawURL(rawURL string) (*forge.ForgeURLInfo, error) 
 		return opts.ParseRawURL(rawURL)
 	}
 	return forge.ParseRawContentURLOnHost(rawURL, opts.GitHubURL)
+}
+
+// overlaysToFetch returns the indexes of h's overlays whose files must be
+// fetched: all of them, or with SkipUnmatchedOverlays those ResolveOverlays
+// will merge. An overlay whose when: fails to evaluate does not match there
+// either.
+func (opts ComposeOpts) overlaysToFetch(h *Harness) []int {
+	event := opts.Event
+	if event == nil {
+		event = map[string]any{}
+	}
+	var idx []int
+	for i, o := range h.Overlays {
+		if opts.SkipUnmatchedOverlays {
+			if ok, err := EvaluateOverlay(o.When, event, opts.ForgePlatform, opts.Config); err != nil || !ok {
+				continue
+			}
+		}
+		idx = append(idx, i)
+	}
+	return idx
 }
 
 func resolveTreeFetcher(opts ComposeOpts) gitfetch.TreeFetchFunc {
@@ -1452,7 +1482,7 @@ func resolveBaseScripts(ctx context.Context, base *Harness, baseURL string, allo
 	// Overlay-level scripts: same fetch treatment as forge-level scripts.
 	// Each overlay entry embeds a ForgeConfig whose script, policy, and
 	// validation_loop fields may contain relative paths from the base URL.
-	for i := range base.Overlays {
+	for _, i := range opts.overlaysToFetch(base) {
 		oc := &base.Overlays[i].ForgeConfig
 		overlayScripts := []struct {
 			name string
@@ -1637,7 +1667,7 @@ func resolveBaseResources(ctx context.Context, base *Harness, baseURL string, al
 	}
 
 	// Overlay-specific skills: same fetch treatment as forge-specific skills.
-	for i := range base.Overlays {
+	for _, i := range opts.overlaysToFetch(base) {
 		oc := &base.Overlays[i].ForgeConfig
 		for j, skill := range oc.Skills {
 			if skill.Source != "" && !IsURL(skill.Source) && !isFullsendCachePath(skill.Source, opts.WorkspaceRoot) {
@@ -1735,7 +1765,7 @@ func resolveBaseHostFiles(ctx context.Context, base *Harness, baseURL string, al
 
 	// Overlay-specific host_files: same fetch treatment as forge-specific
 	// host_files. Entries with ${VAR} expansion are left unchanged.
-	for i := range base.Overlays {
+	for _, i := range opts.overlaysToFetch(base) {
 		oc := &base.Overlays[i].ForgeConfig
 		for j := range oc.HostFiles {
 			src := oc.HostFiles[j].Src
@@ -1826,7 +1856,7 @@ func resolveBaseProfiles(ctx context.Context, base *Harness, baseURL string, all
 	}
 
 	// Overlay-specific profiles: same fetch treatment as forge-specific profiles.
-	for i := range base.Overlays {
+	for _, i := range opts.overlaysToFetch(base) {
 		oc := &base.Overlays[i].ForgeConfig
 		if oc.OpenShell == nil {
 			continue
@@ -1923,7 +1953,7 @@ func resolveBaseProviders(ctx context.Context, base *Harness, baseURL string, al
 	}
 
 	// Overlay-specific providers: same fetch treatment as forge-specific providers.
-	for i := range base.Overlays {
+	for _, i := range opts.overlaysToFetch(base) {
 		oc := &base.Overlays[i].ForgeConfig
 		for j, p := range oc.Providers {
 			if p == "" || IsURL(p) || isFullsendCachePath(p, opts.WorkspaceRoot) {

@@ -11477,3 +11477,70 @@ func TestFetchBaseSkillDir_ConfiguredGitHubHost(t *testing.T) {
 	assert.Equal(t, "skills/triage", gotPath)
 	assert.Equal(t, "abc123", gotRef)
 }
+
+// A run on one forge must not depend on another forge's overlay files: every
+// file of the overlay that does not match is missing upstream here.
+func TestLoadWithBase_URLBase_SkipUnmatchedOverlays(t *testing.T) {
+	baseContent := []byte(`
+agent: agents/triage.md
+role: test
+overlays:
+- when: 'runtime.forge == "github"'
+  host_files:
+    - src: env/github.env
+      dest: /tmp/triage.env
+- when: 'event.source.system == "gitlab"' # fails to evaluate without an event: no match
+  pre_script: scripts/missing.sh
+  policy: missing/policy.yaml
+  validation_loop:
+    script: scripts/missing-validate.sh
+    schema: schemas/missing.json
+  skills:
+    - missing/skill
+  providers:
+    - providers/missing.yaml
+  openshell:
+    profiles:
+      - profiles/missing.yaml
+  host_files:
+    - src: env/missing.env
+      dest: /tmp/triage.env
+`)
+	server, policy := setupScriptTestServer(t, baseContent, map[string][]byte{
+		"/env/github.env": []byte("FORGE=github"),
+	})
+	load := func(skip bool, event map[string]any) (*Harness, []Dependency, error) {
+		dir := t.TempDir()
+		path := writeTestHarness(t, dir, "child.yaml", `
+agent: agents/child.md
+role: test
+base: `+server.URL+"/harness/triage.yaml#sha256="+computeHash(baseContent)+`
+`)
+		return LoadWithBase(context.Background(), path, ComposeOpts{
+			WorkspaceRoot:         filepath.Join(dir, "cache"),
+			FetchPolicy:           policy,
+			OrgAllowlist:          []string{server.URL + "/"},
+			ForgePlatform:         "github",
+			Event:                 event,
+			SkipUnmatchedOverlays: skip,
+		})
+	}
+
+	h, deps, err := load(true, nil)
+	require.NoError(t, err)
+	require.Len(t, h.HostFiles, 1)
+	got, err := os.ReadFile(h.HostFiles[0].Src)
+	require.NoError(t, err)
+	assert.Equal(t, "FORGE=github", string(got))
+	for _, d := range deps {
+		assert.NotContains(t, d.Field, "overlays[1]")
+	}
+
+	// An overlay that matches still needs its files.
+	_, _, err = load(true, map[string]any{"source": map[string]any{"system": "gitlab"}})
+	require.ErrorContains(t, err, "overlays[1]")
+
+	// lock and lint do not set the option and still need every overlay's files.
+	_, _, err = load(false, nil)
+	require.ErrorContains(t, err, "overlays[1]")
+}

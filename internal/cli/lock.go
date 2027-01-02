@@ -1074,7 +1074,12 @@ func unpinnedDeps(deps []harness.Dependency, pins map[string]harness.LockedPin) 
 // resolveFromLock resolves harness dependencies using a lock file entry instead
 // of fetching from the network. For each pinned dependency, it verifies the
 // content exists in the local cache and replaces the harness URL field with the
-// cache path. Returns an error if any pinned dependency is missing from cache.
+// cache path. Returns an error if any pinned dependency is missing from cache,
+// except a base's overlay file. The lock pins the files of every overlay, but
+// a run fetches only those of the overlays that match
+// (harness.ComposeOpts.SkipUnmatchedOverlays), and it has done so before it
+// calls resolveFromLock. An overlay file that is still missing is one this run
+// does not use, so its entry is left out of the result.
 //
 // Its cache-miss, allowlist and missing-lock-entry errors advise
 // lockUpdateCommand (the caller's `fullsend lock <name> --update`), so the
@@ -1132,6 +1137,7 @@ func resolveFromLock(target *harness.Harness, entry *lock.HarnessLock, lockUpdat
 
 		var localPath string
 		var cachedContent []byte
+		isOverlayFile := strings.HasPrefix(lockDep.Field, "overlays[")
 
 		if lockDep.Type == "directory" {
 			treePath, _, err := fetch.CacheGetDir(workspaceRoot, lockDep.SHA256)
@@ -1139,6 +1145,9 @@ func resolveFromLock(target *harness.Harness, entry *lock.HarnessLock, lockUpdat
 				return resolve.ResolveResult{}, fmt.Errorf("dir cache integrity check failed for %s: %w", lockDep.Field, err)
 			}
 			if treePath == "" {
+				if isOverlayFile {
+					continue
+				}
 				return resolve.ResolveResult{}, fmt.Errorf("dependency %s (%s) is pinned in lock file with sha256=%s but not in cache — %s, or run %s to re-pin to its source", lockDep.Field, lockDep.URL, lockDep.SHA256, cacheMissAdvice, lockUpdateCommand)
 			}
 			localPath = treePath
@@ -1170,6 +1179,9 @@ func resolveFromLock(target *harness.Harness, entry *lock.HarnessLock, lockUpdat
 				return resolve.ResolveResult{}, fmt.Errorf("cache integrity check failed for %s: %w", lockDep.Field, err)
 			}
 			if content == nil {
+				if isOverlayFile {
+					continue
+				}
 				return resolve.ResolveResult{}, fmt.Errorf("dependency %s (%s) is pinned in lock file with sha256=%s but not in cache — %s, or run %s to re-pin to its source", lockDep.Field, lockDep.URL, lockDep.SHA256, cacheMissAdvice, lockUpdateCommand)
 			}
 			cachedContent = content
@@ -1761,6 +1773,12 @@ func resolveFromLock(target *harness.Harness, entry *lock.HarnessLock, lockUpdat
 			}
 		}
 		h.OpenShell.Profiles = remaining
+	}
+
+	// The lock records a URL once. When an overlay's file is that entry, nothing
+	// above replaces the same URL in the harness's own agent or policy.
+	if h.HasURLReferences() {
+		return resolve.ResolveResult{}, fmt.Errorf("a URL the harness itself uses has no entry of its own in the lock file; resolving without the lock")
 	}
 
 	*target = *h

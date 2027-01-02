@@ -39,16 +39,17 @@ func readRunEventFile(path string) (*normevent.Event, map[string]any, error) {
 // RunnerSecretNames, themselves.
 func newRunComposeOpts(absFullsendDir string, policy fetch.FetchPolicy, forgePlatform string, orgAllowlist []string, treeFetcher gitfetch.TreeFetchFunc, gitToken string, eventMap map[string]any, orgCfg config.ConfigReader) harness.ComposeOpts {
 	return harness.ComposeOpts{
-		WorkspaceRoot: absFullsendDir,
-		FetchPolicy:   policy,
-		AuditLogPath:  filepath.Join(absFullsendDir, ".fullsend-cache", "fetch-audit.jsonl"),
-		ForgePlatform: forgePlatform,
-		OrgAllowlist:  orgAllowlist,
-		TreeFetcher:   treeFetcher,
-		GitToken:      gitToken,
-		GitHubURL:     forge.ConfiguredGitHubURL(),
-		Event:         eventMap,
-		Config:        harness.BuildConfigMap(orgCfg),
+		WorkspaceRoot:         absFullsendDir,
+		FetchPolicy:           policy,
+		AuditLogPath:          filepath.Join(absFullsendDir, ".fullsend-cache", "fetch-audit.jsonl"),
+		ForgePlatform:         forgePlatform,
+		OrgAllowlist:          orgAllowlist,
+		TreeFetcher:           treeFetcher,
+		GitToken:              gitToken,
+		GitHubURL:             forge.ConfiguredGitHubURL(),
+		Event:                 eventMap,
+		Config:                harness.BuildConfigMap(orgCfg),
+		SkipUnmatchedOverlays: true,
 	}
 }
 

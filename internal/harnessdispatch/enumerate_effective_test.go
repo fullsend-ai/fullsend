@@ -367,3 +367,35 @@ agents:
 		assert.Equal(t, []string{"triage"}, stub.requested)
 	})
 }
+
+// GitHub dispatch only reads the trigger, so a missing overlay file does not
+// stop it. The Jira poller moves past the events it dispatched, so the same
+// file must fail the poll, which is then retried.
+func TestListTriggeredHarnesses_MissingOverlayFile(t *testing.T) {
+	captureAnnotations(t)
+	srv, policy, rawURL := urlHarnessServer(t, "custom", `agent: agents/custom.md
+role: triage
+slug: custom
+model: opus
+image: ghcr.io/fullsend-ai/fullsend-sandbox:latest
+trigger: `+effectiveTestTrigger+`
+overlays:
+- when: 'event.source.system == "jira"'
+  pre_script: scripts/missing.sh
+`, false)
+	configYAML := "version: \"1\"\nallowed_remote_resources:\n  - " + srv.URL + "/\nagents:\n  - name: custom\n    source: " + rawURL + "\n"
+	load := func() (string, config.ConfigReader) {
+		dir := filepath.Join(t.TempDir(), ".fullsend")
+		require.NoError(t, os.MkdirAll(dir, 0o755))
+		return dir, loadYAMLConfig(t, dir, configYAML)
+	}
+
+	dir, cfg := load()
+	out, err := ListTriggeredHarnesses(context.Background(), dir, cfg, &policy)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"custom"}, candidateNames(out))
+
+	dir, cfg = load()
+	_, err = ListEffectiveTriggeredHarnesses(context.Background(), dir, cfg, &policy, newBuiltinStub(t, nil).resolve)
+	require.ErrorContains(t, err, "overlays[0].pre_script")
+}

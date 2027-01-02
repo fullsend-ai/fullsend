@@ -249,6 +249,9 @@ func runLint(cmd *cobra.Command, fullsendDir, forgeFlag, only string, strict, of
 		Config:        harness.BuildConfigMap(cfg),
 		GitToken:      composeGitToken,
 		GitHubURL:     forge.ConfiguredGitHubURL(),
+		// A run caches only the files of the overlays it uses. Offline, lint
+		// must work with that cache; online, it checks every overlay's files.
+		SkipUnmatchedOverlays: offline,
 	}
 
 	// Always create a GitHub client for the agents-repo fallback —

@@ -49,7 +49,8 @@ Each enabled `agents:` entry is resolved and composed through the same machinery
   use the agents revision most recently cached by an online run in the same `.fullsend`
   directory. Run that online run with the same forge (`--forge` or CI auto-detection)
   as the offline run; otherwise the forge-specific files are not cached and the
-  offline run fails.
+  offline run fails. An offline lint does not check the files of overlays that do not
+  match; an online lint does.
 - Harnesses are composed with `base:` chains, CEL-guarded overlays, the forge
   section for the effective platform, and the `harness:` block of the agent's
   `agents:` entry, so diagnostics see the harness as it would execute. Without a

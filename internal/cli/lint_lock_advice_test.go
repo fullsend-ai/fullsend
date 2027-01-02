@@ -1,13 +1,16 @@
 package cli
 
 import (
+	"context"
 	"fmt"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/fullsend-ai/fullsend/internal/fetch"
+	"github.com/fullsend-ai/fullsend/internal/harness"
 )
 
 // TestLintCommand_OfflineMissAdviceNamesHarness pins lint's wiring of the
@@ -46,4 +49,36 @@ func TestLintCommand_OfflineMissAdviceNamesHarness(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "not in cache and offline mode is enabled")
 	assert.Contains(t, err.Error(), fmt.Sprintf("run fullsend lock code --update --fullsend-dir '%s' first", s.dir))
+}
+
+// A run caches only the files of overlays that match, and docs/cli/lint.md
+// promises that an offline lint works after it. An online lint still checks
+// every overlay's files.
+func TestLintCommand_OfflineAfterRunSkipsUnmatchedOverlay(t *testing.T) {
+	stubLintGitHubToken(t, "test-token")
+	base := []byte(`agent: agents/a.md
+policy: policies/p.yaml
+role: test
+overlays:
+- when: 'runtime.forge == "gitlab"'
+  pre_script: scripts/missing.sh
+`)
+	srv, policy := newLockTestServer(t, map[string][]byte{"/harness/base.yaml": base, "/agents/a.md": []byte("# a"), "/policies/p.yaml": []byte("version: 1\n")})
+	prevPolicy := fetch.DefaultPolicy
+	fetch.DefaultPolicy = policy
+	t.Cleanup(func() { fetch.DefaultPolicy = prevPolicy })
+	dir := t.TempDir()
+	writeTestFiles(t, dir, map[string]string{
+		"harness/code.yaml": fmt.Sprintf("base: %q\n", srv.URL+"/harness/base.yaml#sha256="+fetch.ComputeSHA256(base)),
+		"config.yaml":       fmt.Sprintf("version: \"1\"\nallowed_remote_resources:\n  - %q\nagents:\n  - name: code\n    source: harness/code.yaml\n", srv.URL+"/"),
+	})
+	_, _, err := harness.LoadWithBase(context.Background(), filepath.Join(dir, "harness", "code.yaml"), harness.ComposeOpts{
+		WorkspaceRoot: dir, FetchPolicy: policy, ForgePlatform: "github", OrgAllowlist: []string{srv.URL + "/"}, SkipUnmatchedOverlays: true,
+	})
+	require.NoError(t, err)
+
+	_, err = executeCmd(newLintCmd(), []string{"--fullsend-dir", dir, "--forge", "github", "--offline"})
+	require.NoError(t, err)
+	_, err = executeCmd(newLintCmd(), []string{"--fullsend-dir", dir, "--forge", "github"})
+	require.ErrorContains(t, err, "overlays[0].pre_script")
 }
