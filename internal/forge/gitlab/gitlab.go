@@ -32,6 +32,7 @@ type LiveClient struct {
 // Compile-time interface checks.
 var _ forge.Client = (*LiveClient)(nil)
 var _ forge.GitLabExtensions = (*LiveClient)(nil)
+var _ forge.CommentFolder = (*LiveClient)(nil)
 var _ forge.ProjectLeaser = (*LiveClient)(nil)
 
 // Option configures the GitLab client.
