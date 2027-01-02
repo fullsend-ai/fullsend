@@ -67,9 +67,12 @@ node -e '
 sed -n '/^var piGoogleVertexModels/,/^}/p' "${BOOTSTRAP}" \
 	| grep -oE '"[^"]+"' | tr -d '"' | sort >"${TMP}/table.txt"
 
-# The unbundled ids, sorted.
+# The unbundled ids, sorted. The list is empty once pi bundles every id in it,
+# so zero matches is valid here (grep exits 1); a missing declaration is not.
+grep -q '^var piGoogleVertexUnbundledModels' "${BOOTSTRAP}" \
+	|| { echo "check-vertex-catalog.sh: no piGoogleVertexUnbundledModels declaration in ${BOOTSTRAP}" >&2; exit 1; }
 sed -n '/^var piGoogleVertexUnbundledModels/,/^}/p' "${BOOTSTRAP}" \
-	| grep -oE '"[^"]+"' | tr -d '"' | sort >"${TMP}/unbundled.txt"
+	| { grep -oE '"[^"]+"' || true; } | tr -d '"' | sort >"${TMP}/unbundled.txt"
 
 STATUS=0
 
