@@ -3,20 +3,24 @@
 # requires-python = ">=3.12"
 # dependencies = ["pyyaml>=6.0"]
 # ///
-"""Ensure images/code/pre-commit-seed.yaml covers every external repo+rev
-from the root .pre-commit-config.yaml.
+"""Ensure the code-image pre-commit seed matches the root hook config.
 
 The seed is used at image-build time to pre-populate PRE_COMMIT_HOME so
-code/fix agents can run `pre-commit` without outbound git clones
-(#7298). If the root config gains or bumps an external repo without a
-matching seed update, runtime pre-commit re-clones (HTTP 403) and the
-smoke test still passes because it only checks that the cache is
-non-empty. This script fails the build/lint when the two drift.
+code/fix agents can run `pre-commit` without outbound git clones or PyPI
+(#7298). pre-commit keys a hook environment by repo, rev, language,
+language_version, and additional_dependencies. Comparing only repo and
+rev lets a dependency or language_version change pass, and the runtime
+then rebuilds the env with egress blocked.
+
+Also checks that every `uvx ty@<version>` pin matches ARG TY_VERSION.
+The image installs that exact ty; a drifted hook pin asks uvx for a
+version that was never installed.
 """
 
 from __future__ import annotations
 
 import os
+import re
 import sys
 
 import yaml
@@ -24,17 +28,29 @@ import yaml
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ROOT_CFG = os.path.join(REPO_ROOT, ".pre-commit-config.yaml")
 SEED_CFG = os.path.join(REPO_ROOT, "images", "code", "pre-commit-seed.yaml")
+CONTAINERFILE = os.path.join(REPO_ROOT, "images", "code", "Containerfile")
+
+# Files that must carry the ty pin when they mention one. Makefile and
+# hack/run-ty are required; the others are checked only if they still
+# embed `uvx ty@…` (a leftover hardcoded smoke pin, for example).
+TY_PIN_REQUIRED = ("Makefile", "hack/run-ty")
+TY_PIN_OPTIONAL = (
+    ".pre-commit-config.yaml",
+    ".github/workflows/sandbox-images.yml",
+)
+TY_PIN_RE = re.compile(r"uvx\s+ty@(\d+\.\d+\.\d+)")
+TY_ARG_RE = re.compile(r"(?m)^ARG TY_VERSION=(\d+\.\d+\.\d+)\s*$")
 
 
 class ConfigError(Exception):
     """Invalid or unreadable pre-commit config."""
 
 
-def external_repo_revs(path: str) -> dict[str, str]:
-    """Map repo URL -> rev for every non-local entry.
+def load_config(path: str) -> dict:
+    """Load a pre-commit YAML file.
 
-    Raises ConfigError on missing files, malformed YAML, or invalid entries.
-    Does not call sys.exit — callers own process exit decisions.
+    Raises ConfigError on missing files, malformed YAML, or a non-mapping
+    document. Does not call sys.exit — callers own process exit decisions.
     """
     try:
         with open(path, encoding="utf-8") as f:
@@ -48,8 +64,30 @@ def external_repo_revs(path: str) -> dict[str, str]:
 
     if not isinstance(data, dict):
         raise ConfigError(f"DESYNC: {path}: expected a mapping at the top level")
+    return data
 
-    out: dict[str, str] = {}
+
+def declared_env(hook: dict, path: str) -> tuple[str, str, tuple[str, ...]]:
+    """Environment identity pre-commit derives from fields this repo declares."""
+    deps = hook.get("additional_dependencies") or []
+    if not isinstance(deps, list):
+        raise ConfigError(
+            f"DESYNC: {path}: additional_dependencies for hook {hook.get('id')!r} is not a list"
+        )
+    return (
+        str(hook.get("language") or ""),
+        str(hook.get("language_version") or ""),
+        tuple(sorted(str(dep) for dep in deps)),
+    )
+
+
+def repo_entries(data: dict, path: str) -> dict[str, tuple[str, frozenset]]:
+    """Map external repo URL -> (rev, declared hook environments).
+
+    `repo: local` is omitted. Raises ConfigError on a missing rev or on
+    two entries for the same repo with different revs.
+    """
+    out: dict[str, tuple[str, frozenset]] = {}
     for entry in data.get("repos") or []:
         if not isinstance(entry, dict):
             continue
@@ -59,52 +97,159 @@ def external_repo_revs(path: str) -> dict[str, str]:
             continue
         if not rev:
             raise ConfigError(f"DESYNC: {path}: repo {repo!r} has no rev")
-        if repo in out and out[repo] != rev:
-            raise ConfigError(
-                f"DESYNC: {path}: duplicate repo {repo!r} with conflicting revs "
-                f"{out[repo]!r} vs {rev!r}"
-            )
-        out[repo] = str(rev)
+        hooks = entry.get("hooks") or []
+        if not isinstance(hooks, list):
+            raise ConfigError(f"DESYNC: {path}: repo {repo!r} hooks is not a list")
+        envs = frozenset(declared_env(hook, path) for hook in hooks if isinstance(hook, dict))
+        rev = str(rev)
+        if repo in out:
+            prev_rev, prev_envs = out[repo]
+            if prev_rev != rev:
+                raise ConfigError(
+                    f"DESYNC: {path}: duplicate repo {repo!r} with conflicting revs "
+                    f"{prev_rev!r} vs {rev!r}"
+                )
+            envs = prev_envs | envs
+        out[repo] = (rev, envs)
     return out
+
+
+def local_python_envs(data: dict, path: str) -> frozenset:
+    """Declared environments of every local language:python hook."""
+    envs = []
+    for entry in data.get("repos") or []:
+        if not isinstance(entry, dict) or entry.get("repo") != "local":
+            continue
+        for hook in entry.get("hooks") or []:
+            if isinstance(hook, dict) and (hook.get("language") or "") == "python":
+                envs.append(declared_env(hook, path))
+    return frozenset(envs)
+
+
+def format_env(env: tuple[str, str, tuple[str, ...]]) -> str:
+    lang, version, deps = env
+    parts = [
+        f"language={lang or 'unset'}",
+        f"language_version={version or 'unset'}",
+        f"additional_dependencies=[{', '.join(deps)}]",
+    ]
+    return "(" + ", ".join(parts) + ")"
+
+
+def compare_repos(root: dict, seed: dict) -> int:
+    rc = 0
+    for repo, (rev, envs) in sorted(root.items()):
+        if repo not in seed:
+            print(
+                f"DESYNC: {repo}@{rev} is in .pre-commit-config.yaml but "
+                "missing from images/code/pre-commit-seed.yaml",
+                file=sys.stderr,
+            )
+            rc = 1
+            continue
+        seed_rev, seed_envs = seed[repo]
+        if seed_rev != rev:
+            print(
+                f"DESYNC: {repo} rev mismatch: "
+                f".pre-commit-config.yaml={rev!r} "
+                f"pre-commit-seed.yaml={seed_rev!r}",
+                file=sys.stderr,
+            )
+            rc = 1
+        if seed_envs != envs:
+            print(
+                f"DESYNC: {repo} hook environment mismatch "
+                "(language / language_version / additional_dependencies):\n"
+                f"  .pre-commit-config.yaml: {sorted(map(format_env, envs))}\n"
+                f"  pre-commit-seed.yaml: {sorted(map(format_env, seed_envs))}",
+                file=sys.stderr,
+            )
+            rc = 1
+
+    for repo, (rev, _) in sorted(seed.items()):
+        if repo not in root:
+            print(
+                f"DESYNC: {repo}@{rev} is in images/code/pre-commit-seed.yaml "
+                "but not in .pre-commit-config.yaml — remove the stale entry",
+                file=sys.stderr,
+            )
+            rc = 1
+    return rc
+
+
+def compare_local_python(root_data: dict, seed_data: dict) -> int:
+    root_envs = local_python_envs(root_data, ROOT_CFG)
+    seed_envs = local_python_envs(seed_data, SEED_CFG)
+    if root_envs == seed_envs:
+        return 0
+    print(
+        "DESYNC: local language:python environments differ. The seed's "
+        "python hook must declare the same language_version and "
+        "additional_dependencies as the root hooks (pre-commit hashes "
+        "those into the env key):\n"
+        f"  .pre-commit-config.yaml: {sorted(map(format_env, root_envs))}\n"
+        f"  pre-commit-seed.yaml: {sorted(map(format_env, seed_envs))}",
+        file=sys.stderr,
+    )
+    return 1
+
+
+def read_text(path: str) -> str:
+    try:
+        with open(path, encoding="utf-8") as handle:
+            return handle.read()
+    except OSError as exc:
+        raise ConfigError(f"DESYNC: cannot read {path}: {exc}") from exc
+
+
+def ty_pins() -> dict[str, str]:
+    """Map file -> ty version pin. Raises ConfigError when a required pin is absent."""
+    match = TY_ARG_RE.search(read_text(CONTAINERFILE))
+    if not match:
+        raise ConfigError("DESYNC: images/code/Containerfile has no ARG TY_VERSION=<semver>")
+    pins = {"images/code/Containerfile": match.group(1)}
+
+    for rel in TY_PIN_REQUIRED + TY_PIN_OPTIONAL:
+        path = os.path.join(REPO_ROOT, rel)
+        text = read_text(path)
+        found = set(TY_PIN_RE.findall(text))
+        if not found:
+            if rel in TY_PIN_REQUIRED:
+                raise ConfigError(f"DESYNC: {rel} has no uvx ty@<version> pin")
+            continue
+        if len(found) != 1:
+            raise ConfigError(f"DESYNC: {rel} has conflicting ty pins: {sorted(found)}")
+        pins[rel] = found.pop()
+    return pins
+
+
+def compare_ty_pins() -> int:
+    pins = ty_pins()
+    expected = pins["images/code/Containerfile"]
+    rc = 0
+    for rel, version in sorted(pins.items()):
+        if version != expected:
+            print(
+                f"DESYNC: ty pin mismatch: images/code/Containerfile={expected!r} "
+                f"{rel}={version!r}",
+                file=sys.stderr,
+            )
+            rc = 1
+    return rc
 
 
 def main() -> int:
     try:
-        root = external_repo_revs(ROOT_CFG)
-        seed = external_repo_revs(SEED_CFG)
+        root_data = load_config(ROOT_CFG)
+        seed_data = load_config(SEED_CFG)
+        root = repo_entries(root_data, ROOT_CFG)
+        seed = repo_entries(seed_data, SEED_CFG)
+        rc = compare_repos(root, seed)
+        rc |= compare_local_python(root_data, seed_data)
+        rc |= compare_ty_pins()
     except ConfigError as exc:
         print(str(exc), file=sys.stderr)
         return 1
-
-    rc = 0
-
-    for repo, rev in sorted(root.items()):
-        if repo not in seed:
-            print(
-                f"DESYNC: {repo}@{rev} is in .pre-commit-config.yaml but "
-                f"missing from images/code/pre-commit-seed.yaml",
-                file=sys.stderr,
-            )
-            rc = 1
-        elif seed[repo] != rev:
-            print(
-                f"DESYNC: {repo} rev mismatch: "
-                f".pre-commit-config.yaml={rev!r} "
-                f"pre-commit-seed.yaml={seed[repo]!r}",
-                file=sys.stderr,
-            )
-            rc = 1
-
-    # Extra seed entries are allowed only if they match a root rev; warn
-    # about seed-only repos so stale entries get cleaned up.
-    for repo, rev in sorted(seed.items()):
-        if repo not in root:
-            print(
-                f"DESYNC: {repo}@{rev} is in images/code/pre-commit-seed.yaml "
-                f"but not in .pre-commit-config.yaml — remove the stale entry",
-                file=sys.stderr,
-            )
-            rc = 1
 
     if rc == 0:
         print(

@@ -1,0 +1,15 @@
+#!/bin/sh
+# ty entrypoint for the local pre-commit hook.
+#
+# The code image installs ty with `uv tool install` and sets FULLSEND_TY.
+# That binary does not revalidate PyPI. A warmed `uvx` cache does: the
+# simple index is max-age=600, so `uvx ty@…` fails offline about ten
+# minutes after the image is built (#7344).
+#
+# Local checkouts leave FULLSEND_TY unset and fall back to the pinned uvx
+# fetch. hack/lint-precommit-seed-sync requires this pin to equal
+# ARG TY_VERSION in images/code/Containerfile.
+if [ -n "${FULLSEND_TY:-}" ] && [ -x "${FULLSEND_TY}" ]; then
+  exec "${FULLSEND_TY}" "$@"
+fi
+exec uvx ty@0.0.115 "$@"

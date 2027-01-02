@@ -6,9 +6,9 @@
 #     pyyaml>=6.0 env used by lint-adr-frontmatter / check-gateway-doc-configs /
 #     lint-precommit-seed-sync (same additional_dependencies hash)
 #
-# Other local hooks (gofmt, go vet, lychee, custom scripts, uvx ty, pinact)
-# need the checked-out workspace or system binaries; ty's PyPI package is
-# warmed separately via `uvx ty@…` in the Containerfile.
+# Other local hooks (gofmt, go vet, lychee, custom scripts, ty, pinact)
+# need the checked-out workspace or system binaries. ty is installed with
+# `uv tool install` in the Containerfile (not a uvx cache).
 #
 # At image build time pre-commit install-hooks clones each repo and builds its
 # virtualenv/Go binary here. At runtime the sandbox egress policy blocks raw

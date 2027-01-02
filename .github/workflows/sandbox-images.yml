@@ -436,6 +436,8 @@ jobs:
             [ "$(command -v uv)" = "/usr/local/bin/uv" ] || { echo "FAIL: uv not at expected path ($(command -v uv))"; exit 1; }
             [ "$(command -v uvx)" = "/usr/local/bin/uvx" ] || { echo "FAIL: uvx not at expected path ($(command -v uvx))"; exit 1; }
             [ "$(command -v pinact)" = "/usr/local/bin/pinact" ] || { echo "FAIL: pinact not at expected path ($(command -v pinact))"; exit 1; }
+            [ "$(command -v ty)" = "/usr/local/bin/ty" ] || { echo "FAIL: ty not at expected path ($(command -v ty))"; exit 1; }
+            [ "$FULLSEND_TY" = "/usr/local/bin/ty" ] || { echo "FAIL: FULLSEND_TY is not the image ty ($FULLSEND_TY)"; exit 1; }
             [ -d "$PRE_COMMIT_HOME" ] || { echo "FAIL: PRE_COMMIT_HOME ($PRE_COMMIT_HOME) not a directory"; exit 1; }
             [ -n "$(ls -A "$PRE_COMMIT_HOME" 2>/dev/null)" ] || { echo "FAIL: PRE_COMMIT_HOME ($PRE_COMMIT_HOME) is empty — hook pre-population failed"; exit 1; }
             # OpenShell seed-workspace copies /sandbox as uid 10001; 0700 dirs
@@ -444,19 +446,21 @@ jobs:
             [ -z "$BAD" ] || { echo "FAIL: baked /sandbox dirs not other-readable/executable:"; echo "$BAD"; exit 1; }
           '
 
-      # Prove the baked PRE_COMMIT_HOME is actually usable offline: replaying
-      # install-hooks with --network none fails if any seeded repo/rev is
-      # missing or invalid (the HTTP 403 path this image change removes).
-      # Also assert the warmed uv ty cache works without PyPI.
+      # Prove the baked PRE_COMMIT_HOME is actually usable offline against the
+      # config agents run (.pre-commit-config.yaml), not only the seed. This
+      # fails if a repo, rev, or hook env (language_version /
+      # additional_dependencies) is missing, which is the HTTP 403 / PyPI
+      # path this image change removes. `ty --version` must work with no
+      # network: the binary is installed at build time, not via a uvx cache.
       - name: Validate pre-commit cache offline
         run: |
           docker run --rm --network none \
-            -v "${PWD}/images/code/pre-commit-seed.yaml:/tmp/seed.yaml:ro" \
+            -v "${PWD}/.pre-commit-config.yaml:/tmp/pre-commit-config.yaml:ro" \
             --entrypoint '' fullsend-code:ci-smoke \
             sh -c '
               git init -q /tmp/r && cd /tmp/r \
-                && pre-commit install-hooks -c /tmp/seed.yaml \
-                && uvx ty@0.0.109 --version
+                && pre-commit install-hooks -c /tmp/pre-commit-config.yaml \
+                && ty --version
             '
 
       # OpenShell seed-workspace copies /sandbox as uid 10001. Confirm that
@@ -472,6 +476,7 @@ jobs:
               first=$(find "$PRE_COMMIT_HOME" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | head -1)
               [ -n "$first" ] || { echo "FAIL: no repo dirs under PRE_COMMIT_HOME"; exit 1; }
               ls "$first" >/dev/null || { echo "FAIL: uid 10001 cannot list $first"; exit 1; }
+              ty --version >/dev/null || { echo "FAIL: uid 10001 cannot run ty"; exit 1; }
             '
 
       - name: Export digest

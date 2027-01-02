@@ -11,6 +11,7 @@
 #   - golangci-lint (checksummed v2 release binary)
 #   - uv / uvx + pinact (system tools for local pre-commit hooks)
 #   - PRE_COMMIT_HOME hook cache (external repos + PyPI-backed envs)
+#   - ty (uv tool install; not a uvx HTTP cache)
 #
 # The base image already provides Claude Code, pi (pinned; stub runtime,
 # #6464), jq, gitleaks, tirith, pre-commit, and gitlint.
@@ -18,10 +19,10 @@
 # Keep this list in sync with docs/contributing/sandbox-topology.md.
 #
 # Layer order: steps run from least to most frequently bumped (CA bundle and
-# git config, Go, lychee, gitsign, scan-secrets, then gopls), so a pin bump
-# rebuilds only its own layer and the ones after it. Keep new steps in that
-# order; see "Layer order" in images/README.md. A rebuild of the base image
-# still rebuilds every layer here.
+# git config, Go, lychee, gitsign, scan-secrets, gopls, pre-commit cache,
+# then ty), so a pin bump rebuilds only its own layer and the ones after it.
+# Keep new steps in that order; see "Layer order" in images/README.md.
+# A rebuild of the base image still rebuilds every layer here.
 #
 # This image is built AUTOMATICALLY by .github/workflows/sandbox-image.yml
 # (build-code job) on every push to main that touches images/code/.
@@ -213,7 +214,8 @@ RUN case "$TARGETARCH" in \
     && golangci-lint --version
 
 # ---------------------------------------------------------------------------
-# uv / uvx — needed by the local `ty` pre-commit hook (entry: `uvx ty check`).
+# uv / uvx — installs the pinned ty binary below, and is the local fallback
+# when hack/run-ty does not see FULLSEND_TY.
 # Pinned + checksummed; versions match
 # internal/scaffold/fullsend-repo/scripts/.pre-commit-tools.yaml.
 # To update: bump UV_VERSION and UV_SHA256_{AMD64,ARM64} from:
@@ -311,18 +313,42 @@ RUN go install "golang.org/x/tools/gopls@v${GOPLS_VERSION}" && gopls version \
 # seed-workspace copies /sandbox as uid 10001 and cannot read 0700 dirs (same
 # failure mode as the gopls cache above), so chmod go+rX after install-hooks.
 #
-# Also warm the uv package cache for the pinned `ty` tool used by the local
-# system hook (uvx ty@…), so agents do not need PyPI at runtime for that hook.
-#
 # Build/mod/pip caches from language:golang hooks and pip installs are dropped
-# so they are not baked into the image layer.
-ARG TY_VERSION=0.0.109
+# so they are not baked into the image layer. go clean -modcache drops
+# GOMODCACHE (/sandbox/go/pkg/mod) as well as GOCACHE; the hook binaries
+# stay in PRE_COMMIT_HOME.
 RUN git init /tmp/pre-commit-seed-repo \
     && cd /tmp/pre-commit-seed-repo \
     && pre-commit install-hooks -c /tmp/pre-commit-seed.yaml \
     && cd / \
-    && uvx "ty@${TY_VERSION}" --version \
     && go clean -cache -modcache \
     && rm -rf /tmp/pre-commit-seed-repo /tmp/pre-commit-seed.yaml \
         /sandbox/.cache/pip \
     && chmod -R go+rX "${PRE_COMMIT_HOME}" /sandbox/.cache
+
+# ---------------------------------------------------------------------------
+# ty — pinned type checker for the local pre-commit hook. Installed with
+# `uv tool install` into /opt (not via `uvx`) because PyPI's simple index
+# is cache-control max-age=600: a warmed `uvx ty@…` cache revalidates
+# against pypi.org after ten minutes and then fails offline (#7344).
+# The shim in /usr/local/bin does not consult that cache.
+#
+# hack/run-ty execs FULLSEND_TY inside this image and falls back to
+# `uvx ty@<TY_VERSION>` for local checkouts. hack/lint-precommit-seed-sync
+# keeps that pin equal to TY_VERSION.
+#
+# Runtime uv state is pinned under /sandbox/.cache so it stays inside the
+# tree the seed-workspace chmod/uid checks cover. The baked tool itself
+# lives in /opt, which is not part of the /sandbox seed copy.
+USER root
+ARG TY_VERSION=0.0.115
+RUN UV_TOOL_DIR=/opt/uv-tools UV_TOOL_BIN_DIR=/usr/local/bin UV_CACHE_DIR=/tmp/uv-cache \
+      uv tool install "ty==${TY_VERSION}" \
+    && ty --version | grep -q "${TY_VERSION}" \
+    && chmod -R a+rX /opt/uv-tools /usr/local/bin/ty \
+    && rm -rf /tmp/uv-cache
+ENV UV_CACHE_DIR=/sandbox/.cache/uv \
+    UV_TOOL_DIR=/sandbox/.cache/uv-tools \
+    UV_TOOL_BIN_DIR=/sandbox/.cache/uv-tools/bin \
+    FULLSEND_TY=/usr/local/bin/ty
+USER sandbox
