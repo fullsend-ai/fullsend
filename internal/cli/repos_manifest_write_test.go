@@ -135,27 +135,26 @@ func TestRunReposInstall_ManifestFromPipeIsReadOnly(t *testing.T) {
 	}
 }
 
-// An install that would rewrite repos.yaml past the size limit that loading
+// An install that would write repos.yaml past the size limit that loading
 // a manifest enforces is refused before it writes the file or anything to the
-// forge, in a dry run as well. This hand-written file loads, but install
-// renders it with deeper indentation, and the edits are the first-install
-// tracker default and the trace_context of acme/api.
+// forge, in a dry run as well. This hand-written file loads, but it is so
+// close to the limit that the edits install splices into it, the
+// first-install tracker default and the trace_context of acme/api, push it
+// past the limit.
 func TestRunReposInstall_ManifestOverSizeLimitIsRefused(t *testing.T) {
 	const limit = 1 << 20 // LoadManifest's limit
 	var b strings.Builder
 	b.WriteString(githubUnmanagedManifestYAML)
-	for i := 0; b.Len() < limit-50000; i++ {
+	for i := 0; b.Len() < limit-100; i++ {
 		fmt.Fprintf(&b, "    - name: acme/%s-%05d\n", strings.Repeat("r", 20), i)
 	}
 	manifest := b.String()
+	require.LessOrEqual(t, len(manifest), limit)
 	for _, dryRun := range []bool{true, false} {
 		t.Run(fmt.Sprintf("dry run %t", dryRun), func(t *testing.T) {
 			manifestPath := writeTestManifest(t, manifest)
-			loaded, err := repos.LoadManifest(context.Background(), manifestPath)
+			_, err := repos.LoadManifest(context.Background(), manifestPath)
 			require.NoError(t, err, "the file loads")
-			rendered, err := repos.MarshalWithHeader(loaded)
-			require.NoError(t, err)
-			require.Greater(t, len(rendered), limit, "install renders the file past the limit")
 
 			fc := newInstallFakeClient("acme/api")
 			opts := githubManagedInstallOpts(manifestPath, fc)
