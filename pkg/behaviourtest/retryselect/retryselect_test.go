@@ -119,6 +119,18 @@ func TestSelectOutlineExampleSelectsTheOutline(t *testing.T) {
 	assert.Equal(t, []string{"features/triage/labels.feature:17"}, sel.Paths)
 }
 
+// A merge queue run can start with only the scenarios its change needs.
+func TestSelectRetriesARunOfSingleScenarios(t *testing.T) {
+	report := writeReport(t, infraReport(scenarioFailure("features/platform/mint.feature", "mints a token")))
+
+	sel, err := Select(testFS(), []string{"features/triage/labels.feature:7", "features/platform/mint.feature:3"}, report)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"features/platform/mint.feature:3"}, sel.Paths)
+
+	_, err = Select(testFS(), []string{"features/triage/labels.feature:7"}, report)
+	assert.ErrorContains(t, err, "outside the suite's paths")
+}
+
 func TestSelectUnknownNameRerunsTheFile(t *testing.T) {
 	report := writeReport(t, infraReport(
 		scenarioFailure("features/triage/labels.feature", "adds a label"),

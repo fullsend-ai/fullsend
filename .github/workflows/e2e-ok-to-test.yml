@@ -127,6 +127,7 @@ jobs:
     # the union of job perms in e2e.yml (gate / behaviour / playback /
     # forgejo-behaviour), even for the gate job that skips on issue_comment.
     permissions:
+      actions: read
       contents: read
       pull-requests: write
       id-token: write
