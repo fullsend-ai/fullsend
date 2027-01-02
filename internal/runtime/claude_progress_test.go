@@ -127,6 +127,56 @@ func TestExtractSafeContext(t *testing.T) {
 			input:    map[string]interface{}{},
 			want:     "",
 		},
+		// A tool whose argument is absent or not a string yields no
+		// context rather than a rendering of the raw JSON.
+		{
+			name:     "bash command of the wrong type",
+			toolName: "Bash",
+			input:    map[string]interface{}{"command": 42},
+			want:     "",
+		},
+		{
+			name:     "bash command that is null",
+			toolName: "Bash",
+			input:    map[string]interface{}{"command": nil},
+			want:     "",
+		},
+		{
+			name:     "read without a file_path",
+			toolName: "Read",
+			input:    map[string]interface{}{"offset": 1},
+			want:     "",
+		},
+		{
+			name:     "read file_path of the wrong type",
+			toolName: "Read",
+			input:    map[string]interface{}{"file_path": []string{"/tmp/a"}},
+			want:     "",
+		},
+		{
+			name:     "agent without a prompt",
+			toolName: "Agent",
+			input:    map[string]interface{}{"subagent_type": "Explore"},
+			want:     "",
+		},
+		{
+			name:     "agent prompt of the wrong type",
+			toolName: "Agent",
+			input:    map[string]interface{}{"prompt": map[string]string{"text": "hi"}},
+			want:     "",
+		},
+		{
+			name:     "grep without a pattern",
+			toolName: "Grep",
+			input:    map[string]interface{}{"path": "/tmp"},
+			want:     "",
+		},
+		{
+			name:     "glob pattern of the wrong type",
+			toolName: "Glob",
+			input:    map[string]interface{}{"pattern": true},
+			want:     "",
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -134,6 +184,79 @@ func TestExtractSafeContext(t *testing.T) {
 			got := extractSafeContext(tt.toolName, raw)
 			if got != tt.want {
 				t.Errorf("extractSafeContext(%q) = %q, want %q", tt.toolName, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestExtractSafeContextRejectsMalformedInput(t *testing.T) {
+	// A tool_use block whose input is absent or not a JSON object must not
+	// reach the display path at all.
+	for _, tt := range []struct {
+		name  string
+		input json.RawMessage
+	}{
+		{"no input", nil},
+		{"input that is JSON null", json.RawMessage("null")},
+		{"input that is not JSON", json.RawMessage("not json")},
+		{"input that is not an object", json.RawMessage(`["command"]`)},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := extractSafeContext("Bash", tt.input); got != "" {
+				t.Errorf("extractSafeContext(Bash, %q) = %q, want %q", tt.input, got, "")
+			}
+		})
+	}
+}
+
+func TestExtractSafeContextRedactsBeforeCutting(t *testing.T) {
+	// The redaction-before-truncation invariant applies to the tool summary
+	// exactly as to every other cut: a credential straddling the display
+	// limit must be redacted before the tail is discarded. Cutting first
+	// leaves a prefix too short for ghp_[A-Za-z0-9_]{36,} to match, and the
+	// fragment reaches the terminal and the CI annotation.
+	secret := "ghp_" + strings.Repeat("g", 36)
+
+	tests := []struct {
+		name     string
+		toolName string
+		input    map[string]interface{}
+	}{
+		{
+			name:     "bash command straddling the command limit",
+			toolName: "Bash",
+			input:    map[string]interface{}{"command": strings.Repeat("a", maxCommandDisplay-20) + " " + secret},
+		},
+		{
+			name:     "agent prompt straddling the command limit",
+			toolName: "Agent",
+			input:    map[string]interface{}{"prompt": strings.Repeat("a", maxCommandDisplay-20) + " " + secret},
+		},
+		{
+			name:     "grep pattern straddling the pattern limit",
+			toolName: "Grep",
+			input:    map[string]interface{}{"pattern": strings.Repeat("a", maxPatternDisplay-20) + " " + secret},
+		},
+		{
+			name:     "read path straddling the path limit",
+			toolName: "Read",
+			input:    map[string]interface{}{"file_path": "/tmp/" + strings.Repeat("a", maxPathDisplay-25) + "/" + secret},
+		},
+		{
+			// Stripping ANSI rejoins the token, so the raw pass cannot see
+			// it and only the post-normalization pass can.
+			name:     "a command whose secret is interrupted by an ANSI escape",
+			toolName: "Bash",
+			input:    map[string]interface{}{"command": "echo " + secret[:22] + "\x1b[0m" + secret[22:]},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			raw, _ := json.Marshal(tt.input)
+			got := extractSafeContext(tt.toolName, raw)
+			if strings.Contains(got, strings.Repeat("g", 10)) {
+				t.Errorf("no fragment of a limit-straddling secret may survive: extractSafeContext(%q) = %q",
+					tt.toolName, got)
 			}
 		})
 	}
