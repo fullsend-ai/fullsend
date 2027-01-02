@@ -737,6 +737,14 @@ var newJiraBuiltinResolverFn = func() harnessdispatch.BuiltinResolver {
 	// agree, as for fullsend run, so the token never follows GITHUB_API_URL
 	// alone.
 	printer := ui.New(os.Stderr)
+	// A configured Forgejo agent-definition source reads built-ins from
+	// that instance and never from GitHub, so no GitHub token or client is
+	// needed and the anonymous-access warning below would mislead. An
+	// invalid source is not a reason to look for a token either: the
+	// resolver returns its error on first use, which fails the poll.
+	if src, srcErr := forgejoAgentsSourceFn(); src != nil || srcErr != nil {
+		return agentsRepoBuiltinResolver(nil, printer)
+	}
 	token, err := resolveToken()
 	if err != nil {
 		printer.StepWarn("Git token not available; resolving built-in agents anonymously, which the API rate limit may refuse")
@@ -745,42 +753,77 @@ var newJiraBuiltinResolverFn = func() harnessdispatch.BuiltinResolver {
 }
 
 // agentsRepoBuiltinResolver resolves built-in agents from the agents
-// repository with the version-aware fallback fullsend run uses
-// (tryAgentsRepoFallback): a release build reads its own release tag and
-// other builds main, pinned to the commit the ref resolves to. The ref is
-// resolved once, on first use, and every built-in is read from that commit,
-// so a poll cycle makes one ref lookup however many built-ins it loads.
-// The resolver is not safe for concurrent use.
+// repository as fullsend run does (agentsRepoFallback). When a Forgejo
+// agent-definition source is configured (forgejoAgentsSourceFn), every
+// built-in is read from it at its pinned commit, and its companion files
+// through it, so the poll matches the definitions the dispatched run loads.
+// A configured source never falls back to GitHub: an invalid configuration
+// or a failed read is returned as an error, which fails the poll. Otherwise
+// the version-aware GitHub fallback applies (tryAgentsRepoFallback): a
+// release build reads its own release tag and other builds main, pinned to
+// the commit the ref resolves to. The source and the ref are resolved once,
+// on first use, and every built-in is read from that commit, so a poll cycle
+// makes one ref lookup however many built-ins it loads. The resolver is not
+// safe for concurrent use.
 func agentsRepoBuiltinResolver(forgeClient forge.Client, printer *ui.Printer) harnessdispatch.BuiltinResolver {
 	var (
-		pin      agentsRepoPin
-		pinned   bool
-		resolved bool
+		src         *forgejoAgentsSource
+		srcErr      error
+		srcResolved bool
+		pin         agentsRepoPin
+		pinned      bool
+		resolved    bool
 	)
-	return func(ctx context.Context, name string, opts harness.ComposeOpts) (string, harness.ComposeOpts, bool) {
+	return func(ctx context.Context, name string, opts harness.ComposeOpts) (string, harness.ComposeOpts, bool, error) {
 		normalized := strings.ToLower(name)
-		if !defaultAgentsRepoKnownAgents[normalized] || forgeClient == nil {
-			return "", opts, false
+		if !defaultAgentsRepoKnownAgents[normalized] {
+			return "", opts, false, nil
+		}
+		if !srcResolved {
+			srcResolved = true
+			src, srcErr = forgejoAgentsSourceFn()
+		}
+		if srcErr != nil {
+			return "", opts, false, fmt.Errorf("Forgejo agent definitions: %w", srcErr)
+		}
+		if src != nil {
+			path, dep, err := fetchForgejoAgentsRepoFile(ctx, src, "harness/"+normalized+".yaml", opts, printer, "agent "+name)
+			if err != nil {
+				return "", opts, false, err
+			}
+			// Relative resources resolve against the harness URL, through
+			// the Forgejo source at its pinned commit. The fetch policy is
+			// deliberately left as is, not extended with
+			// withAgentsRepoHostAllowed (which names a GitHub host): as in
+			// fullsend run, a base or other URL outside the source's pinned
+			// prefix is refused by the default policy, so a Forgejo-sourced
+			// harness fails closed instead of reaching other repositories.
+			opts.SourceURL = dep.URL
+			useForgejoAgentsRepoFetch(&opts, src)
+			return path, opts, true, nil
+		}
+		if forgeClient == nil {
+			return "", opts, false, nil
 		}
 		if !resolved {
 			resolved = true
 			pin, pinned = resolveAgentsRepoPin(ctx, forgeClient, printer)
 		}
 		if !pinned {
-			return "", opts, false
+			return "", opts, false, nil
 		}
 		// The configured host serves raw content from itself, so allow it
 		// in the fetch policy, as fullsend run does.
 		opts.FetchPolicy = withAgentsRepoHostAllowed(opts.FetchPolicy, forgeClient)
 		path, dep, ok := fetchAgentsRepoFileAtPin(ctx, "harness/"+normalized+".yaml", pin, forgeClient, opts, printer, "agent "+name)
 		if !ok {
-			return "", opts, false
+			return "", opts, false, nil
 		}
 		// Relative resources resolve against the harness URL, through the
 		// configured host's API when the harness came from there.
 		opts.SourceURL = dep.URL
 		useAgentsRepoHostFetch(&opts, forgeClient)
-		return path, opts, true
+		return path, opts, true, nil
 	}
 }
 
