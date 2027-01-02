@@ -272,7 +272,7 @@ func (d *Driver) WaitForWorkflow(ctx context.Context, owner, repo, workflowFile 
 		}
 		if candidate := selectWorkflowRun(runs, after, event); candidate != nil {
 			if candidate.Status == "completed" && candidate.Conclusion != "success" {
-				return nil, fmt.Errorf("workflow %s run %d concluded with %q during dispatch", workflowFile, candidate.ID, candidate.Conclusion)
+				return nil, &ci.RunFailure{RunID: candidate.ID, Err: fmt.Errorf("workflow %s run %d concluded with %q during dispatch", workflowFile, candidate.ID, candidate.Conclusion)}
 			}
 			triageRun = candidate
 			break
@@ -322,7 +322,7 @@ func (d *Driver) WaitForWorkflow(ctx context.Context, owner, repo, workflowFile 
 				triageRun = replacement
 				continue
 			}
-			return run, fmt.Errorf("workflow %s run %d concluded with %q", workflowFile, run.ID, run.Conclusion)
+			return run, &ci.RunFailure{RunID: run.ID, Err: fmt.Errorf("workflow %s run %d concluded with %q", workflowFile, run.ID, run.Conclusion)}
 		}
 	}
 	return nil, wd.timeout(fmt.Errorf("workflow %s run %d did not complete within deadline", workflowFile, triageRun.ID))
@@ -1879,8 +1879,8 @@ func (d *Driver) harnessPollOnce(ctx context.Context, remaining time.Duration, o
 				if d.hasSupersedingAgentRun(ctx, owner, repo, agent, *candidate, recentRuns, lookupErrs) {
 					return nil, false, nil
 				}
-				return candidate, true, fmt.Errorf("harness run for %q concluded with %q (run %d: %s)",
-					agent, candidate.Conclusion, candidate.ID, candidate.HTMLURL)
+				return candidate, true, &ci.RunFailure{RunID: candidate.ID, Err: fmt.Errorf("harness run for %q concluded with %q (run %d: %s)",
+					agent, candidate.Conclusion, candidate.ID, candidate.HTMLURL)}
 			}
 		}
 	}
@@ -1911,8 +1911,8 @@ func (d *Driver) harnessPollOnce(ctx context.Context, remaining time.Duration, o
 			continue
 		}
 		failed := r
-		return &failed, true, fmt.Errorf("harness agent %q: workflow run %d concluded with %q before producing artifact (url=%s)",
-			agent, r.ID, r.Conclusion, r.HTMLURL)
+		return &failed, true, &ci.RunFailure{RunID: r.ID, JobID: job.ID, Err: fmt.Errorf("harness agent %q: workflow run %d concluded with %q before producing artifact (url=%s)",
+			agent, r.ID, r.Conclusion, r.HTMLURL)}
 	}
 	if watch != nil && runsErr == nil {
 		if settled, err := d.settledEmptyMatrix(ctx, owner, repo, agent, after, recentRuns, watch, lookupErrs); err != nil {
@@ -2063,8 +2063,8 @@ func (d *Driver) harnessRoundPollOnce(ctx context.Context, remaining time.Durati
 			continue
 		}
 		failed := r
-		return &failed, true, fmt.Errorf("harness agent %q: workflow run %d's job concluded with %q (url=%s)",
-			agent, r.ID, job.Conclusion, r.HTMLURL)
+		return &failed, true, &ci.RunFailure{RunID: r.ID, JobID: job.ID, Err: fmt.Errorf("harness agent %q: workflow run %d's job concluded with %q (url=%s)",
+			agent, r.ID, job.Conclusion, r.HTMLURL)}
 	}
 	return nil, false, nil
 }

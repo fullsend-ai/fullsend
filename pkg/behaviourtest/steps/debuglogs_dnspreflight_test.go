@@ -14,6 +14,7 @@ import (
 
 	"github.com/fullsend-ai/fullsend/internal/behaviourfail"
 	"github.com/fullsend-ai/fullsend/internal/forge"
+	"github.com/fullsend-ai/fullsend/pkg/behaviourtest/drivers/ci"
 	"github.com/fullsend-ai/fullsend/pkg/behaviourtest/failclass"
 	"github.com/fullsend-ai/fullsend/pkg/behaviourtest/world"
 )
@@ -29,16 +30,33 @@ func preflightLog(variant string) string {
 		"2026-12-11T05:00:18.0000000Z error connecting to api.github.com\n"
 }
 
+const (
+	dnsRunID = 48709856941
+	dnsJobID = 31
+)
+
+// dnsRunFailure is the error a driver returns for the run dnsPreflightWorld
+// lists. A zero job means the driver only saw the run fail.
+func dnsRunFailure(job int) error {
+	return &ci.RunFailure{RunID: dnsRunID, JobID: job, Err: errors.New(`workflow run 48709856941 concluded with "failure"`)}
+}
+
+// failedJobLog is one failed job's part of a run's logs, as the GitHub client
+// writes it.
+func failedJobLog(job int, log string) string {
+	return fmt.Sprintf("=== dispatch / Code (job %d) [completed/failure] ===\n%s", job, log)
+}
+
 // dnsPreflightWorld returns a World whose CI driver lists one completed,
-// failed agent run in the scenario window, with logs.
+// failed agent run in the scenario window, with logs as its failed job's log.
 func dnsPreflightWorld(logs string) (*world.World, *fakeListerCI) {
 	begin := time.Date(2026, 12, 11, 4, 59, 0, 0, time.UTC)
 	fake := &fakeListerCI{
 		runs: []forge.WorkflowRun{{
-			ID: 48709856941, Name: "code", Event: "workflow_dispatch", Status: "completed", Conclusion: "failure",
+			ID: dnsRunID, Name: "code", Event: "workflow_dispatch", Status: "completed", Conclusion: "failure",
 			CreatedAt: "2026-12-11T05:00:00Z",
 		}},
-		logs: map[int]string{48709856941: logs},
+		logs: map[int]string{dnsRunID: failedJobLog(dnsJobID, logs)},
 	}
 	return &world.World{
 		Org: "halfsend-18", RepoName: "test-repo-04",
@@ -58,11 +76,11 @@ func TestCollectFailureLogs_SandboxDNSPreflightIsInfrastructure(t *testing.T) {
 	t.Setenv("BEHAVIOUR_ARTIFACT_DIR", artifactDir)
 
 	w, _ := dnsPreflightWorld(preflightLog("DNS resolution failed"))
-	scenarioErr := errors.New(`workflow run 48709856941 concluded with "failure"`)
+	scenarioErr := dnsRunFailure(0)
 
 	got := CollectFailureLogs(context.Background(), w, scenarioErr)
 
-	assert.True(t, w.SandboxDNSPreflightFailed)
+	assert.Equal(t, map[int]map[int]bool{dnsRunID: {dnsJobID: true}}, w.SandboxDNSJobs)
 	assert.Equal(t, behaviourfail.Infrastructure, failclass.Classify(got))
 	var infra *behaviourfail.InfraError
 	require.ErrorAs(t, got, &infra)
@@ -76,8 +94,8 @@ func TestCollectFailureLogs_SandboxDNSPreflightIsInfrastructure(t *testing.T) {
 
 // TestCollectFailureLogs_SandboxDNSPreflightMarkIsNarrow covers the
 // cases that must stay scenario: the policy variants of the pre-flight
-// failure, logs without it, and a DNS failure joined with an independent
-// scenario cause.
+// failure, logs without it, and a DNS failure that is not what failed the
+// scenario: an assertion, another run or job, or a joined scenario cause.
 func TestCollectFailureLogs_SandboxDNSPreflightMarkIsNarrow(t *testing.T) {
 	tests := map[string]struct {
 		logs     string
@@ -95,7 +113,26 @@ func TestCollectFailureLogs_SandboxDNSPreflightMarkIsNarrow(t *testing.T) {
 		},
 		"DNS failure joined with a scenario cause": {
 			logs:     preflightLog("DNS resolution failed"),
-			err:      errors.Join(errors.New("workflow run failed"), errors.New("expected label ready-to-code, got none")),
+			err:      errors.Join(dnsRunFailure(0), errors.New("expected label ready-to-code, got none")),
+			wantFlag: true,
+		},
+		"assertion next to a DNS failure": {
+			logs:     preflightLog("DNS resolution failed"),
+			err:      errors.New("expected label ready-to-code, got none"),
+			wantFlag: true,
+		},
+		"another run failed the scenario": {
+			logs:     preflightLog("DNS resolution failed"),
+			err:      &ci.RunFailure{RunID: dnsRunID + 1, Err: errors.New("run failed")},
+			wantFlag: true,
+		},
+		"another job failed the scenario": {
+			logs:     preflightLog("DNS resolution failed") + failedJobLog(dnsJobID+1, "agent exited with code 1\n"),
+			err:      dnsRunFailure(dnsJobID + 1),
+			wantFlag: true,
+		},
+		"run with a second failed job": {
+			logs:     preflightLog("DNS resolution failed") + failedJobLog(dnsJobID+1, "agent exited with code 1\n"),
 			wantFlag: true,
 		},
 	}
@@ -106,12 +143,12 @@ func TestCollectFailureLogs_SandboxDNSPreflightMarkIsNarrow(t *testing.T) {
 			w, _ := dnsPreflightWorld(tc.logs)
 			scenarioErr := tc.err
 			if scenarioErr == nil {
-				scenarioErr = errors.New(`workflow run 48709856941 concluded with "failure"`)
+				scenarioErr = dnsRunFailure(0)
 			}
 
 			got := CollectFailureLogs(context.Background(), w, scenarioErr)
 
-			assert.Equal(t, tc.wantFlag, w.SandboxDNSPreflightFailed)
+			assert.Equal(t, tc.wantFlag, len(w.SandboxDNSJobs) > 0)
 			assert.Same(t, scenarioErr, got, "the error is returned unchanged")
 			assert.Equal(t, behaviourfail.Scenario, failclass.Classify(got))
 		})
@@ -130,7 +167,7 @@ func TestCollectFailureLogs_SandboxDNSPreflightInSuccessfulRunStaysScenario(t *t
 
 	got := CollectFailureLogs(context.Background(), w, scenarioErr)
 
-	assert.False(t, w.SandboxDNSPreflightFailed)
+	assert.Empty(t, w.SandboxDNSJobs)
 	assert.Same(t, scenarioErr, got, "the error is returned unchanged")
 	assert.Equal(t, behaviourfail.Scenario, failclass.Classify(got))
 }
@@ -148,12 +185,10 @@ func TestCollectFailureLogs_SandboxDNSPreflightInRunStillInProgress(t *testing.T
 	fake.runs[0].Status, fake.runs[0].Conclusion = "in_progress", ""
 	run := fake.runs[0]
 	saveWorkflowRunLogs(context.Background(), w, "review", &run)
-	require.True(t, w.SandboxDNSPreflightFailed, "the in-scenario save records the evidence")
+	require.NotEmpty(t, w.SandboxDNSJobs, "the in-scenario save records the evidence")
 
-	got := CollectFailureLogs(context.Background(), w,
-		fmt.Errorf("harness agent %q: workflow run %d's job concluded with %q", "review", run.ID, "failure"))
+	got := CollectFailureLogs(context.Background(), w, fmt.Errorf("waiting for review: %w", dnsRunFailure(dnsJobID)))
 
-	assert.True(t, w.SandboxDNSPreflightFailed)
 	assert.Equal(t, behaviourfail.Infrastructure, failclass.Classify(got))
 }
 
@@ -169,10 +204,46 @@ func TestCollectFailureLogs_SandboxDNSPreflightSavedDuringScenario(t *testing.T)
 	require.True(t, w.SavedLogRunIDs[run.ID])
 	fake.fetched = nil
 
-	got := CollectFailureLogs(context.Background(), w, fmt.Errorf("harness agent %q did not complete successfully", "code"))
+	got := CollectFailureLogs(context.Background(), w, dnsRunFailure(dnsJobID))
 
 	assert.Empty(t, fake.fetched, "the saved run is not fetched again")
 	assert.Equal(t, behaviourfail.Infrastructure, failclass.Classify(got))
+}
+
+// TestSandboxDNSJobs reads each forge client's job headings, and checks that
+// the clients still write them: a reworded heading would silently turn the
+// DNS case back into a scenario failure.
+func TestSandboxDNSJobs(t *testing.T) {
+	dns := preflightLog("DNS resolution failed")
+	for name, tc := range map[string]struct {
+		logs, src, format string
+		want              map[int]bool
+	}{
+		"github": {
+			logs: "=== Route (job 1) [completed/success] ===\nok\n=== dispatch / Harness run (fix) (job 2) [completed/failure] ===\n" + dns +
+				"=== Review (job 3) [completed/timed_out] ===\nslow\n",
+			src: "github/github.go", format: `"=== %s (job %d) [%s/%s] ===\n"`,
+			want: map[int]bool{2: true, 3: false},
+		},
+		"forgejo": {
+			logs: "=== job 1: Route (success) ===\nok\n=== job 3: Harness run (triage) (failure) ===\n" + dns + "=== job 4: Review (failure) ===\nboom\n",
+			src:  "forgejo/actions.go", format: `"=== job %d: %s (%s) ===\n"`,
+			want: map[int]bool{3: true, 4: false},
+		},
+		"gitlab": {
+			logs: "=== Job 1 (route) [skipped] ===\n=== Job 2 (triage) ===\n" + dns + "=== Job 2 (triage): " + forge.LogNoteTraceTruncated + " 10 bytes ===\n",
+			src:  "gitlab/ci.go", format: `"=== Job %d (%s) ===\n%s\n"`,
+			want: map[int]bool{2: true},
+		},
+		"no heading": {logs: dns, src: "github/github.go", want: map[int]bool{}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, tc.want, sandboxDNSJobs(tc.logs))
+			src, err := os.ReadFile(filepath.Join("..", "..", "..", "internal", "forge", filepath.FromSlash(tc.src)))
+			require.NoError(t, err)
+			assert.Contains(t, string(src), tc.format)
+		})
+	}
 }
 
 func TestMarkSandboxDNSPreflight_KeepsExistingMark(t *testing.T) {
@@ -219,7 +290,7 @@ func TestCollectFailureLogs_RecoveredSandboxDNSStaysScenario(t *testing.T) {
 
 	got := CollectFailureLogs(context.Background(), w, scenarioErr)
 
-	assert.False(t, w.SandboxDNSPreflightFailed)
+	assert.Empty(t, w.SandboxDNSJobs)
 	assert.Same(t, scenarioErr, got, "the error is returned unchanged")
 	assert.Equal(t, behaviourfail.Scenario, failclass.Classify(got))
 }

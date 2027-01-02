@@ -51,6 +51,20 @@ func (e *NotDispatchedError) Error() string {
 // Unwrap lets errors.Is(err, ErrWorkflowNotDispatched) match.
 func (e *NotDispatchedError) Unwrap() error { return ErrWorkflowNotDispatched }
 
+// RunFailure is a driver's error for a workflow run or pipeline that ended
+// unsuccessfully. It names the run, and the job when the driver decided on
+// one, so failure classification can match a run's logs to the failure
+// without reading IDs out of the message.
+type RunFailure struct {
+	RunID int
+	JobID int // zero when the driver only looked at the run
+	Err   error
+}
+
+func (e *RunFailure) Error() string { return e.Err.Error() }
+
+func (e *RunFailure) Unwrap() error { return e.Err }
+
 // Driver abstracts CI workflow operations for behaviour tests.
 //
 // Concurrency: the githubactions.Driver and gitlabci.Driver
