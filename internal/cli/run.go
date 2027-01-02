@@ -9716,14 +9716,22 @@ func agentsRepoHostURLParser(hostPrefix, githubURL string) func(string) (*forge.
 // the configured host, matching the limit git sparse checkout applies.
 const maxAgentsRepoHostTreeBytes = 50 << 20
 
+// agentsRepoHostTreeReadWorkers bounds how many files of a directory
+// agentsRepoHostTreeFetcher reads from the configured host at once. A
+// directory such as scripts/ holds hundreds of files, and reading them one
+// after another made harness loading take minutes (#10852).
+const agentsRepoHostTreeReadWorkers = 8
+
 // agentsRepoHostTreeFetcher returns the harness.ComposeOpts.TreeFetcher hook
 // for a harness fetched from fullsend-ai/agents on a GitHub host other than
 // github.com. A directory of the agents repo (a skill, plugin, or script
 // directory) is listed and read through forgeClient at the commit it is
 // pinned to, so it is fetched from the configured host with its token rather
-// than by git sparse checkout from github.com. Entries are bounded in count,
-// per-file size (policy.MaxSizeBytes), and total size. Any other repository
-// goes to next, or to git sparse checkout when next is nil.
+// than by git sparse checkout from github.com. Files are read concurrently,
+// at most agentsRepoHostTreeReadWorkers at a time, and the first failure
+// cancels the reads still pending. Entries are bounded in count, per-file
+// size (policy.MaxSizeBytes), and total size. Any other repository goes to
+// next, or to git sparse checkout when next is nil.
 func agentsRepoHostTreeFetcher(forgeClient forge.Client, hostPrefix string, policy fetch.FetchPolicy, next gitfetch.TreeFetchFunc) gitfetch.TreeFetchFunc {
 	if next == nil {
 		next = gitfetch.FetchTree
@@ -9748,8 +9756,7 @@ func agentsRepoHostTreeFetcher(forgeClient forge.Client, hostPrefix string, poli
 		if len(entries) > gitfetch.MaxFiles {
 			return nil, fmt.Errorf("directory %q exceeds the %d-file limit", dirPath, gitfetch.MaxFiles)
 		}
-		files := make(map[string][]byte, len(entries))
-		total := 0
+		var paths []string
 		for _, e := range entries {
 			if e.Type != "file" {
 				continue
@@ -9759,18 +9766,86 @@ func agentsRepoHostTreeFetcher(forgeClient forge.Client, hostPrefix string, poli
 					return nil, fmt.Errorf("unsupported path %q in agents repo directory %q", e.Path, dirPath)
 				}
 			}
-			content, err := readAgentsRepoFileAtRef(ctx, forgeClient, dirPath+"/"+e.Path, ref, policy)
-			if err != nil {
-				return nil, fmt.Errorf("reading %q/%q: %w", dirPath, e.Path, err)
-			}
-			total += len(content)
-			if total > maxAgentsRepoHostTreeBytes {
-				return nil, fmt.Errorf("directory %q exceeds the %d MiB total size limit", dirPath, maxAgentsRepoHostTreeBytes>>20)
-			}
-			files[e.Path] = content
+			paths = append(paths, e.Path)
+		}
+		contents, err := readAgentsRepoHostTreeFiles(ctx, forgeClient, dirPath, ref, paths, policy)
+		if err != nil {
+			return nil, err
+		}
+		files := make(map[string][]byte, len(paths))
+		for i, p := range paths {
+			files[p] = contents[i]
 		}
 		return files, nil
 	}
+}
+
+// readAgentsRepoHostTreeFiles reads the files at paths, relative to dirPath
+// of the agents repo at ref, with at most agentsRepoHostTreeReadWorkers reads
+// in flight, and returns their contents in the order of paths. The reads make
+// up one directory fetch, so the first failure, including the total size
+// exceeding maxAgentsRepoHostTreeBytes, cancels the rest and is the error
+// returned.
+func readAgentsRepoHostTreeFiles(ctx context.Context, forgeClient forge.Client, dirPath, ref string, paths []string, policy fetch.FetchPolicy) ([][]byte, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	var (
+		mu       sync.Mutex
+		firstErr error
+		total    atomic.Int64
+		wg       sync.WaitGroup
+	)
+	// fail records the first failure before cancelling, so the context
+	// errors it causes in other reads are never the one reported.
+	fail := func(err error) {
+		mu.Lock()
+		if firstErr == nil {
+			firstErr = err
+		}
+		mu.Unlock()
+		cancel()
+	}
+	contents := make([][]byte, len(paths))
+	jobs := make(chan int)
+	for range min(len(paths), agentsRepoHostTreeReadWorkers) {
+		wg.Go(func() {
+			for i := range jobs {
+				if ctx.Err() != nil {
+					continue
+				}
+				content, err := readAgentsRepoFileAtRef(ctx, forgeClient, dirPath+"/"+paths[i], ref, policy)
+				if err != nil {
+					fail(fmt.Errorf("reading %q/%q: %w", dirPath, paths[i], err))
+					continue
+				}
+				if total.Add(int64(len(content))) > maxAgentsRepoHostTreeBytes {
+					fail(fmt.Errorf("directory %q exceeds the %d MiB total size limit", dirPath, maxAgentsRepoHostTreeBytes>>20))
+					continue
+				}
+				contents[i] = content
+			}
+		})
+	}
+feed:
+	for i := range paths {
+		select {
+		case jobs <- i:
+		case <-ctx.Done():
+			break feed
+		}
+	}
+	close(jobs)
+	wg.Wait()
+
+	if firstErr != nil {
+		return nil, firstErr
+	}
+	// The caller's context ended before every read was handed out.
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return contents, nil
 }
 
 // cachedPinnedAgentsRepoFile is the offline counterpart of
