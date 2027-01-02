@@ -518,14 +518,13 @@ authorization checks. The workflow that `fullsend` installs starts dispatch
 for issues opened, edited and labeled, and comments that start with `/fs-`
 from both people and bots. The current dispatcher skips bot-authored issue
 comments before evaluating CEL triggers. So a prioritize trigger only decides
-`/fs-prioritize`, and on a pull request only `/fs-triage` asks the triage
-trigger.
+`/fs-prioritize`. `/fs-triage` is issue-only: it asks the triage trigger on an
+issue and starts no agent on a pull request.
 
 By default the dispatch workflow starts:
 
 - **Triage** when an issue is opened or edited, when the `fs:triage:ready`
-  label is added to an issue, and on a `/fs-triage` comment on an issue or a
-  pull request.
+  label is added to an issue, and on a `/fs-triage` comment on an issue.
 - **Prioritize** on a `/fs-prioritize` comment on an issue or a pull request.
   The scheduled scoring run (a scheduler workflow that dispatches
   `prioritize.yml`) does not go through this routing, so a trigger does not
@@ -573,7 +572,9 @@ The `Route` job asks one agent's trigger per event:
 | A pull request closed, merged or not | `retro` |
 | A pull request opened, pushed to, marked ready or labeled | `review` |
 | A `/fs-` comment that the built-in rules route to `review`, `retro`, `triage` or `prioritize` | That agent |
-| Any other `/fs-retro`, `/fs-triage` or `/fs-prioritize` comment | `retro`, `triage` or `prioritize` |
+| Any other `/fs-retro` or `/fs-prioritize` comment | `retro` or `prioritize` |
+| Any other `/fs-triage` comment on an issue | `triage` |
+| A `/fs-triage` comment on a pull request | No agent |
 | Any other `/fs-` comment on a pull request | `review` |
 | Any other `/fs-` comment on an issue | `triage` |
 
@@ -599,7 +600,8 @@ agents:
         && event.transition.kind == "label_changed"
         && event.transition.label.name in ["ready-for-triage", "fs:triage:ready"]
         && event.transition.label.action == "added")
-      || (event.entity.kind in ["work_item", "change_proposal"]
+      || (event.entity.kind == "work_item"
+        && !has(event.entity.linked_change_proposal)
         && event.transition.kind == "comment_added"
         && has(event.transition.comment.command)
         && event.transition.comment.command == "/fs-triage"

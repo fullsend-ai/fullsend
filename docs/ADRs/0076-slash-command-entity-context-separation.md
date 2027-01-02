@@ -73,7 +73,7 @@ inputs exist:
 | `/fs-code` | Issue without an associated PR | Consumes issue title/body/triage output |
 | `/fs-fix` | PR (issue with associated PR) | Consumes review feedback and PR diff |
 | `/fs-review` | PR (issue with associated PR) | Evaluates the current PR head |
-| `/fs-triage` | Either | Operates on issue metadata (available on both) |
+| `/fs-triage` | Issue (GitHub dispatch; superseded for GitHub by [#8402](https://github.com/fullsend-ai/fullsend/issues/8402)) — otherwise either | The GitHub dispatcher keeps the issue-only trigger input scoped to issues; other forges keep the historical routing |
 | `/fs-retro` | Either | Read-only analysis of completed workflows |
 | `/fs-prioritize` | Either | Read-only scoring of issue metadata |
 

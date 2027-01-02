@@ -94,13 +94,17 @@ func reviewRouteAccepts(e *normevent.Event) bool {
 	return e.Transition.Kind == normevent.TransitionCommentAdded && e.Entity.LinkedChangeProposal != nil
 }
 
-// triageRouteAccepts covers issue events and comments on an issue or a pull
-// request: bash routes triage from issues opened, edited and labeled, and
-// /fs-triage on either. Pull request events (a label on a pull request
-// included) are not triage's.
+// triageRouteAccepts covers issue events and issue comments: bash routes
+// triage from issues opened, edited and labeled, and /fs-triage only when the
+// issue has no linked pull request. Pull request events and comments on a
+// pull request are not triage's.
 func triageRouteAccepts(e *normevent.Event) bool {
 	if e.Entity.Kind != normevent.EntityWorkItem {
 		return false
+	}
+	// Other forges keep the historical issue-or-PR comment routing.
+	if e.Source.System == normevent.SystemGitHub && e.Transition.Kind == normevent.TransitionCommentAdded {
+		return e.Entity.LinkedChangeProposal == nil
 	}
 	switch e.Transition.Kind {
 	case normevent.TransitionCommentAdded:
@@ -110,6 +114,17 @@ func triageRouteAccepts(e *normevent.Event) bool {
 	default:
 		return false
 	}
+}
+
+// isGitHubTriagePRComment reports a GitHub /fs-triage comment on a pull
+// request. The workflow skips this event before evaluating a triage trigger.
+func isGitHubTriagePRComment(e *normevent.Event) bool {
+	return e.Source.System == normevent.SystemGitHub &&
+		e.Entity.Kind == normevent.EntityWorkItem &&
+		e.Entity.LinkedChangeProposal != nil &&
+		e.Transition.Kind == normevent.TransitionCommentAdded &&
+		e.Transition.Comment != nil &&
+		e.Transition.Comment.Command == "/fs-triage"
 }
 
 // prioritizeRouteAccepts covers comments on an issue or a pull request: bash
@@ -260,6 +275,9 @@ func routeBuiltinAgent(ctx context.Context, o routeOpts) (routeDecision, error) 
 		return d, fmt.Errorf("invalid %s agents[].trigger: %w", o.agent, err)
 	}
 	if !agent.accepts(o.event) {
+		if o.agent == "triage" && isGitHubTriagePRComment(o.event) {
+			return withDecision(d, routeSkip, "triage comments are issue-only"), nil
+		}
 		return withDecision(d, routeBash, "event is not routable for "+o.agent), nil
 	}
 	// Bash never starts a stage from a bot's slash command; keep that for

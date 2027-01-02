@@ -546,7 +546,7 @@ func TestTriageRouteAccepts(t *testing.T) {
 		"issue opened":                 {routeIssueOpened, true},
 		"label added to an issue":      {routeIssueTriageLabel, true},
 		"comment on an issue":          {routeIssueTriageComment, true},
-		"comment on a PR":              {routePRPrioritizeComment, true},
+		"comment on a PR":              {routePRPrioritizeComment, false},
 		"label added to a PR":          {routePRTriageLabel, false},
 		"PR opened":                    {routePROpened, false},
 		"comment on a change_proposal": {routeReviewComment, false},
@@ -609,6 +609,12 @@ func TestRouteBuiltinAgent_TriageAndPrioritize(t *testing.T) {
 			name: "/fs-triage on an issue runs", agent: "triage",
 			entries: []config.AgentEntry{{Name: "triage", Trigger: triageTrigger}},
 			event:   routeIssueTriageComment, wantDecision: routeRun,
+		},
+		{
+			name: "/fs-triage on a PR is skipped", agent: "triage",
+			entries:      []config.AgentEntry{{Name: "triage", Trigger: "true"}},
+			event:        strings.Replace(routePRPrioritizeComment, "/fs-prioritize", "/fs-triage", 2),
+			wantDecision: routeSkip, wantReason: "triage comments are issue-only",
 		},
 		{
 			name: "an on-demand triage trigger skips an issue opened", agent: "triage",
