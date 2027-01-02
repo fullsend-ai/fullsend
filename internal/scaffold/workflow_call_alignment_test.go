@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -470,9 +471,11 @@ func TestProjectNumberInputsAreOptional(t *testing.T) {
 		"prioritize job should thread project_number to PRIORITIZE_PROJECT_NUMBER env var")
 }
 
-// TestReusableDispatchFixInstructionNormalizesCRLF validates that CRLF line endings
-// in a comment body are stripped before the fix instruction is written to GITHUB_OUTPUT.
-func TestReusableDispatchFixInstructionNormalizesCRLF(t *testing.T) {
+// TestReusableDispatchFixInstructionReadsOriginalComment validates that the fix job
+// reads the full comment body from the original event file instead of the
+// 4,096-character event-payload copy, and strips CRLF line endings before writing
+// the instruction to GITHUB_OUTPUT.
+func TestReusableDispatchFixInstructionReadsOriginalComment(t *testing.T) {
 	content, err := os.ReadFile(filepath.Join("..", "..", ".github", "workflows", "reusable-dispatch.yml"))
 	require.NoError(t, err)
 
@@ -496,14 +499,24 @@ func TestReusableDispatchFixInstructionNormalizesCRLF(t *testing.T) {
 	require.NotEmpty(t, script)
 
 	dir := t.TempDir()
+	fullBody := "/fs-fix\r\n" + strings.Repeat("A", 5000) + "\r\nEND"
+	rawEventPath := filepath.Join(dir, "github-event.json")
+	require.NoError(t, os.WriteFile(rawEventPath, []byte(
+		`{"comment":{"id":123,"body":`+strconv.Quote(fullBody)+`}}`,
+	), 0o600))
+	ghStub := "#!/bin/sh\n" +
+		"case \"$*\" in\n" +
+		"  *issues/comments/123*) echo 'comment API must not be used' >&2; exit 1 ;;\n" +
+		"  *) printf '[]\\n' ;;\n" +
+		"esac\n"
 	for name, body := range map[string]string{
-		"gh":      "#!/bin/sh\nprintf '[]\\n'\n",
+		"gh":      ghStub,
 		"openssl": "#!/bin/sh\nprintf 'fixed-delimiter\\n'\n",
 	} {
 		require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte(body), 0o755))
 	}
 	outputPath := filepath.Join(dir, "github-output")
-	payload := `{"pull_request":{"number":42,"head":{"ref":"fix-branch"},"base":{"ref":"main"}},"comment":{"body":"/fs-fix\r\nChange A\r\nChange B"}}`
+	payload := `{"pull_request":{"number":42,"head":{"ref":"fix-branch"},"base":{"ref":"main"}},"comment":{"id":123,"body":"/fs-fix\r\nTRUNCATED"}}`
 
 	cmd := exec.Command("bash", "-c", script)
 	cmd.Env = append(os.Environ(),
@@ -514,13 +527,15 @@ func TestReusableDispatchFixInstructionNormalizesCRLF(t *testing.T) {
 		"TRIGGER_SOURCE=contributor",
 		"SOURCE_REPO=fullsend-ai/fullsend",
 		"GITHUB_OUTPUT="+outputPath,
+		"GITHUB_EVENT_PATH="+rawEventPath,
 	)
 	result, err := cmd.CombinedOutput()
 	require.NoError(t, err, "%s", result)
 
 	output, err := os.ReadFile(outputPath)
 	require.NoError(t, err)
-	assert.Contains(t, string(output), "instruction<<INSTRUCTION_fixed-delimiter\nChange A\nChange B\nINSTRUCTION_fixed-delimiter\n")
+	assert.Contains(t, string(output), "instruction<<INSTRUCTION_fixed-delimiter\n"+strings.Repeat("A", 5000)+"\nEND\nINSTRUCTION_fixed-delimiter\n")
+	assert.NotContains(t, string(output), "TRUNCATED")
 	assert.NotContains(t, string(output), "\r")
 }
 
