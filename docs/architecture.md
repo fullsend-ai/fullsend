@@ -669,6 +669,17 @@ The existing design principle is that [the repo is the coordinator](problems/age
   entry's default Edit Issues rule, which authorizes labels that people add
   later, does not cover it
   ([ADR 0182](ADRs/0182-let-labels-set-at-issue-creation-start-agents-on-jira.md)).
+- Shared Jira projects (target state): when repositories share a project and
+  opt in with `shared_jira`, their pollers coordinate through labels on the
+  issue. One lead repository at a time runs triage and `repo-finder`, one
+  step at a time per issue in changelog order, and the code agent runs only in
+  target repositories once target selection is complete. The `lead:` label is
+  a lock between repositories, and each run carries the identity of the lead
+  turn it was dispatched for; each repository still has one poller and no lock
+  of its own. Sharing repositories poll at least every 10 minutes, with the same
+  Jira account, request labels and repository field, and with queries that do
+  not require the request label
+  ([ADR 0186](ADRs/0186-assign-shared-jira-work-through-labels.md)).
 - The Jira site URL is kept for links and cloud-ID discovery, and API calls
   go through the Atlassian API gateway for the site, whose host can be
   overridden. A token with the account's email is sent with Basic auth (bot
@@ -948,6 +959,10 @@ The existing design principle is that [the repo is the coordinator](problems/age
   recoverable effects, while adapter implementation and external-system
   guarantees remain open.)
 - How does work assignment interact with the backlog/priority agent described in [agent-architecture.md](problems/agent-architecture.md)?
+- How should a public repository's triage run in a shared Jira project keep
+  the private candidates' names it reads from the issue's labels out of its
+  logs and artifacts
+  ([ADR 0186](ADRs/0186-assign-shared-jira-work-through-labels.md))?
 - How should explicit cancellation, retry, and reassignment interact with the
   automatic event-coalescing policy in
   [ADR 0106](ADRs/0106-serialize-agent-runs-and-coalesce-subsequent-events.md)?
