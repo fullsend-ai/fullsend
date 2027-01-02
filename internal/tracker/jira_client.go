@@ -13,26 +13,35 @@ import (
 	"github.com/fullsend-ai/fullsend/internal/forge/jira"
 )
 
-// jiraTimestampFormats are the layouts Jira Cloud has been observed to
-// use for created/updated timestamps. Duplicated from
-// jirapoll/discover.go's unexported jiraTimestampFormats/
-// parseJiraTimestamp rather than shared, for the same reason
-// adf.go/jirapoll's ADF walkers stay duplicated for now: consolidating
-// onto one shared helper is a reasonable follow-up once the Jira tracker
-// integration stabilizes.
-var jiraTimestampFormats = []string{
+// forgeTimestampFormats are the created/updated timestamp layouts the
+// forges return: Jira Cloud's millisecond-offset form, and the RFC 3339
+// GitHub and GitLab use. This is the one shared copy of the two-layout
+// parser — the status comment timeline reads comment CreatedAt through
+// ParseForgeTimestamp too (statuscomment.parseCommentTime) — so a future
+// format change is one edit here, not one per copy (#9335).
+// jirapoll/discover.go keeps its own unexported layouts: that copy
+// predates this change and its integration is not stabilized yet.
+var forgeTimestampFormats = []string{
 	"2006-01-02T15:04:05.000-0700",
 	time.RFC3339,
 }
 
-// parseJiraTimestamp parses a Jira timestamp string.
-func parseJiraTimestamp(s string) (time.Time, error) {
-	for _, format := range jiraTimestampFormats {
+// ParseForgeTimestamp parses a created/updated timestamp a forge returns,
+// covering both layouts in forgeTimestampFormats. Callers that treat an
+// unparseable timestamp as "no time" compare the returned error and fall
+// back to the zero time.
+func ParseForgeTimestamp(s string) (time.Time, error) {
+	for _, format := range forgeTimestampFormats {
 		if t, err := time.Parse(format, s); err == nil {
 			return t, nil
 		}
 	}
-	return time.Time{}, fmt.Errorf("unparseable Jira timestamp: %q", s)
+	return time.Time{}, fmt.Errorf("unparseable timestamp: %q", s)
+}
+
+// parseJiraTimestamp parses a Jira timestamp string.
+func parseJiraTimestamp(s string) (time.Time, error) {
+	return ParseForgeTimestamp(s)
 }
 
 // stickyPropertyKey is the Jira comment entity property key under which
@@ -111,6 +120,16 @@ func (c *JiraClient) AuthenticatedUser(ctx context.Context) (string, error) {
 		return "", err
 	}
 	return me.AccountID, nil
+}
+
+// AuthenticatedAccountID implements tracker.CommentAuthorIdentity: the
+// stable account ID behind Comment.AuthorID/EditorID, for callers that
+// must decide whether a Jira comment is this account's before rewriting
+// it. It is a separate method from AuthenticatedUser so a type assertion
+// on the interface cannot accidentally match ForgeClient, whose
+// AuthenticatedUser returns a login in a different identity namespace.
+func (c *JiraClient) AuthenticatedAccountID(ctx context.Context) (string, error) {
+	return c.AuthenticatedUser(ctx)
 }
 
 // issueKey builds a Jira issue key from a project key and issue number,
@@ -420,27 +439,219 @@ func (c *JiraClient) CreateStatusComment(ctx context.Context, project string, nu
 	return &result, nil
 }
 
-// UpdateStatusComment implements StatusCommentClient. Writing the property
-// first preserves discoverability if the subsequent body update fails.
+// UpdateStatusComment implements StatusCommentClient. The visible body is
+// written first and the status property only after that write succeeded:
+// writing the property first would tag the comment as the run's status
+// comment even when the body update (or its Markdown→ADF conversion)
+// fails or is rejected for size, leaving the agent's unchanged result
+// classified as a status comment (#10275). A body-update failure means
+// no property write happens at all, so the comment keeps whatever
+// classification it had before.
 func (c *JiraClient) UpdateStatusComment(ctx context.Context, project string, number int, commentID string, body Body, marker string, terminal bool) error {
 	key := issueKey(project, number)
+	if err := wrapNotFound(c.jira.UpdateComment(ctx, key, commentID, fitStatusBodyForJira(string(body)))); err != nil {
+		return err
+	}
 	property := statusCommentProperty{Marker: marker, Terminal: terminal}
 	if err := c.jira.SetCommentProperty(ctx, key, commentID, statusPropertyKey, property); err != nil {
 		return fmt.Errorf("setting status property on comment %s of %s: %w", commentID, key, err)
 	}
-	return wrapNotFound(c.jira.UpdateComment(ctx, key, commentID, string(body)))
+	return nil
 }
 
-// FindStatusComment implements StatusCommentClient. Property lookup is the
+// trimmedResultNotice ends the result content of a merged status body
+// that was cut to fit Jira's comment size limit.
+const trimmedResultNotice = "...(result trimmed to fit Jira's comment size limit)"
+
+// fitStatusBodyForJira trims a merged status body so it fits under
+// jira.MaxMarkdownBytes, the size at which jira.MarkdownToADF rejects
+// input rather than storing a truncated comment — which is how a merged
+// body near the cap would otherwise fail the whole merge (#10275).
+//
+// A merged body is the terminal status header, the agent's original
+// result content, and the run-details <details> section, in that order.
+// The trim always preserves the header (everything up to the first
+// newline) and the runner-owned tail (from the last <details> block to
+// the end — the run-details summary the merge builder appends last; a
+// result that itself unfolds <details> blocks only makes that tail start
+// earlier, preserving more) — but only while the frame around the tail
+// (header, separators, trim notice, tail) itself fits the cap: a tail
+// the frame cannot carry is trimmed away with the content, because a
+// merge that still exceeds the cap fails the whole update, the very
+// failure this trim exists to avoid. What gets cut is the original
+// result content, from the bottom, at a line boundary; the cut content
+// ends with trimmedResultNotice so a reader knows the merge posted a
+// partial result. When the cut lands inside a fenced code block the
+// fence is closed, and the closer's bytes are counted against the cap
+// like any other kept byte: the assembled body never grows past the
+// limit — overruns drop one more line of content and reassemble. Only
+// bodies already over the limit take this path, so shorter updates
+// round-trip byte-for-byte as before.
+//
+// A body with no newline has no header to preserve (and cannot be a
+// merged body); it is returned unchanged so the conversion fails
+// visibly rather than corrupting it.
+func fitStatusBodyForJira(body string) string {
+	if len(body) <= jira.MaxMarkdownBytes {
+		return body
+	}
+	headEnd := strings.IndexByte(body, '\n')
+	if headEnd < 0 {
+		return body
+	}
+	// head: the status header plus the blank line separating it from
+	// the result content.
+	head := body[:headEnd+1]
+	if strings.HasPrefix(body[headEnd+1:], "\n") {
+		head = body[:headEnd+2]
+	}
+	// tail: from the last <details> block to the end, without its
+	// leading blank line (that separator is re-added on assembly). A
+	// tail is preserved only when the fixed frame around it fits the
+	// cap even with no result content at all; otherwise it is ordinary
+	// content and is trimmed with the rest.
+	tail := ""
+	if tailStart := strings.LastIndex(body, "\n\n<details>"); tailStart >= len(head) {
+		if candidate := body[tailStart+2:]; len(head)+len(candidate)+2*len("\n\n")+len(trimmedResultNotice) <= jira.MaxMarkdownBytes {
+			tail = candidate
+		}
+	}
+	middle := body[len(head) : len(body)-len(tail)]
+	// The result content keeps what fits between the separator lines
+	// around it and the trim notice. The assembly is bounded by the cap:
+	// a fence closer the kept block needs is part of the kept bytes, and
+	// an assembly that still overshoots drops one more line of content
+	// and reassembles.
+	budget := jira.MaxMarkdownBytes - len(head) - len(tail) - 2*len("\n\n") - len(trimmedResultNotice)
+	if budget < 0 {
+		budget = 0
+	}
+	if budget > len(middle) {
+		budget = len(middle)
+	}
+	for {
+		for budget > 0 && middle[budget-1] != '\n' {
+			budget-- // never cut a line in half (also keeps UTF-8 valid)
+		}
+		kept := strings.TrimRight(middle[:budget], "\n")
+		if closer, open := unclosedFenceCloser(kept); open {
+			// The cut can land inside a fenced code block; close the
+			// fence so the trim notice and the run-details tail below
+			// render outside it instead of being swallowed as code
+			// content — and the closer's bytes count against the cap,
+			// so the loop below drops another line when they push the
+			// assembly back over.
+			kept += "\n" + closer
+		}
+		out := head + kept + "\n\n" + trimmedResultNotice
+		if tail != "" {
+			out += "\n\n" + tail
+		}
+		if len(out) <= jira.MaxMarkdownBytes || budget == 0 {
+			return out
+		}
+		// Still over the cap (the fence closer's bytes, or a frame that
+		// crowds the content out): drop one more line of result content
+		// and reassemble.
+		budget = strings.LastIndexByte(middle[:budget-1], '\n') + 1
+	}
+}
+
+// unclosedFenceCloser reports the closing delimiter line needed when
+// body ends inside an unclosed fenced code block, and whether one is
+// open at all. It recognizes the CommonMark subset that matters here:
+// fences opened by a run of three or more backticks or tildes with up
+// to three leading spaces of indentation (a backtick fence's info
+// string cannot contain a backtick), closed only by a run of the
+// opening character at least as long with no trailing content. Unlike
+// statuscomment's container-aware openCodeFence it does not track list
+// items; the trim is best effort for a body this large, and a mis-guessed
+// cut only changes how the trimmed tail renders, never what the trim
+// preserves.
+func unclosedFenceCloser(body string) (closer string, open bool) {
+	var (
+		ch    byte
+		width int
+	)
+	for body != "" {
+		line := body
+		if i := strings.IndexByte(body, '\n'); i >= 0 {
+			line, body = body[:i], body[i+1:]
+		} else {
+			body = ""
+		}
+		trimmed := strings.TrimLeft(line, " ")
+		if len(line)-len(trimmed) > 3 {
+			continue // deeper indentation never opens or closes a fence
+		}
+		if ch != 0 {
+			// Inside a fence: only a run of the opening character, at
+			// least as long and alone on the line (besides indentation),
+			// closes it.
+			if t := strings.TrimRight(trimmed, " "); len(t) >= width && strings.TrimLeft(t, string(ch)) == "" {
+				ch, width = 0, 0
+			}
+			continue
+		}
+		c, run, ok := fenceOpener(trimmed)
+		if ok {
+			ch, width = c, run
+		}
+	}
+	if ch == 0 {
+		return "", false
+	}
+	return strings.Repeat(string(ch), width), true
+}
+
+// fenceOpener reports whether line opens a fenced code block, returning
+// the fence character and the delimiter run's length.
+func fenceOpener(line string) (ch byte, run int, ok bool) {
+	if len(line) < 3 || (line[0] != '`' && line[0] != '~') {
+		return 0, 0, false
+	}
+	c := line[0]
+	n := 0
+	for n < len(line) && line[n] == c {
+		n++
+	}
+	if n < 3 {
+		return 0, 0, false
+	}
+	if c == '`' && strings.ContainsAny(line[n:], "`") {
+		return 0, 0, false // a backtick fence's info string cannot contain a backtick
+	}
+	return c, n, true
+}
+
+// FindStatusComment returns the first comment FindStatusComments matches
+// by marker, with its terminal state — the one-comment form of the group
+// scan, for callers that need only the first match. The reconciler uses
+// the group form so a run's state is resolved within all of its comments
+// (#9335).
+func (c *JiraClient) FindStatusComment(ctx context.Context, project string, number int, marker string) (*Comment, bool, error) {
+	matches, err := c.FindStatusComments(ctx, project, number, marker)
+	if err != nil || len(matches) == 0 {
+		return nil, false, err
+	}
+	return &matches[0].Comment, matches[0].Terminal, nil
+}
+
+// FindStatusComments implements StatusCommentClient. Property lookup is the
 // primary path; visible-body scanning keeps pre-property comments compatible.
 // The body scan only considers comments with no fullsend property whose
-// body opens with marker (see legacyMarkdown and hasLegacyMarker).
-func (c *JiraClient) FindStatusComment(ctx context.Context, project string, number int, marker string) (*Comment, bool, error) {
+// body opens with marker (see legacyMarkdown and hasLegacyMarker). Every
+// comment whose bookkeeping carries marker is returned, oldest first
+// within each phase, so the caller resolves the run's state within the
+// whole group (#9335): a merged result made terminal and a start comment
+// a hard kill left non-terminal can both carry the marker.
+func (c *JiraClient) FindStatusComments(ctx context.Context, project string, number int, marker string) ([]StatusCommentMatch, error) {
 	key := issueKey(project, number)
 	comments, err := c.jira.ListComments(ctx, key)
 	if err != nil {
-		return nil, false, wrapNotFound(err)
+		return nil, wrapNotFound(err)
 	}
+	var matches []StatusCommentMatch
 	for i := range comments {
 		for _, prop := range comments[i].Properties {
 			if prop.Key != statusPropertyKey {
@@ -448,24 +659,34 @@ func (c *JiraClient) FindStatusComment(ctx context.Context, project string, numb
 			}
 			var stored statusCommentProperty
 			if json.Unmarshal(prop.Value, &stored) == nil && stored.Marker == marker {
-				result := fromJiraComment(comments[i])
-				return &result, stored.Terminal, nil
+				matches = append(matches, StatusCommentMatch{
+					Comment:  fromJiraComment(comments[i]),
+					Terminal: stored.Terminal,
+				})
 			}
 		}
 	}
 	for i := range comments {
 		if body, ok := legacyMarkdown(comments[i]); ok && hasLegacyMarker(body, marker) {
-			result := fromJiraComment(comments[i])
-			return &result, strings.Contains(body, "fullsend:status:terminal"), nil
+			matches = append(matches, StatusCommentMatch{
+				Comment:  fromJiraComment(comments[i]),
+				Terminal: strings.Contains(body, "fullsend:status:terminal"),
+			})
 		}
 	}
-	return nil, false, nil
+	return matches, nil
 }
 
-// IsStatusComment implements StatusCommentClient. The legacy body check keeps
-// timeline analysis correct while older marker-bearing comments are present.
-// It only matches a comment with no fullsend property whose body opens with
-// a status marker, so agent text that quotes one is not counted.
+// IsStatusComment reports whether the comment is a run-status comment by
+// Jira's own bookkeeping: a fullsend agent-status comment entity property,
+// or the legacy body layout for pre-property comments (isStatusComment,
+// the same reduction fromJiraComment fills into Comment.StatusProp, so
+// the one-comment lookup and the listed form cannot drift). Timeline
+// analysis reads the listed form and never calls this, so a completion
+// costs one comment listing for the whole scan, not one per candidate
+// (#9335). The legacy body check only matches a comment with no fullsend
+// property whose body opens with a status marker, so agent text that
+// quotes one is not counted.
 func (c *JiraClient) IsStatusComment(ctx context.Context, project string, number int, commentID string) (bool, error) {
 	key := issueKey(project, number)
 	comments, err := c.jira.ListComments(ctx, key)
@@ -476,15 +697,26 @@ func (c *JiraClient) IsStatusComment(ctx context.Context, project string, number
 		if comments[i].ID != commentID {
 			continue
 		}
-		for _, prop := range comments[i].Properties {
-			if prop.Key == statusPropertyKey {
-				return true, nil
-			}
-		}
-		body, ok := legacyMarkdown(comments[i])
-		return ok && hasLegacyMarker(body, StatusMarkerOpener), nil
+		return isStatusComment(comments[i]), nil
 	}
 	return false, nil
+}
+
+// isStatusComment is the single reduction that decides whether a Jira
+// comment is a run-status comment: a fullsend agent-status comment entity
+// property, or — only for a comment carrying no fullsend property at all —
+// the legacy body layout, a body that opens with the status marker.
+// fromJiraComment fills the result into Comment.StatusProp for every
+// listed comment and IsStatusComment reads it for one comment, so the
+// scan and the lookup answer identically (#9335).
+func isStatusComment(c jira.Comment) bool {
+	for _, prop := range c.Properties {
+		if prop.Key == statusPropertyKey {
+			return true
+		}
+	}
+	body, ok := legacyMarkdown(c)
+	return ok && hasLegacyMarker(body, StatusMarkerOpener)
 }
 
 // CreateCommentWithMarker creates a comment with the sticky marker
@@ -507,6 +739,29 @@ func (c *JiraClient) CreateCommentWithMarker(ctx context.Context, project string
 	}
 	result := fromJiraComment(*comment)
 	return &result, nil
+}
+
+// stickyMarkerOf returns the sticky marker the posting door stored on c
+// as a comment entity property, exactly as the door chose it — run scope
+// included — or "" when the comment carries no sticky property.
+// fromJiraComment fills the result into Comment.StoredMarker for every
+// listed comment, so timeline analysis reads the run-affine claim text on
+// Jira — where the other trackers read the body — from the listing it
+// already made, with no per-comment call (#9335). A comment with no
+// property keeps the legacy body-embedded marker, which the caller still
+// reads from the body, so "" never hides a legacy claim.
+func stickyMarkerOf(c jira.Comment) string {
+	for _, prop := range c.Properties {
+		if prop.Key != stickyPropertyKey {
+			continue
+		}
+		var stored stickyMarkerProperty
+		if json.Unmarshal(prop.Value, &stored) == nil {
+			return stored.Marker
+		}
+		return ""
+	}
+	return ""
 }
 
 // FindCommentByMarkerProperty returns the first comment that carries
@@ -536,16 +791,28 @@ func (c *JiraClient) FindCommentByMarkerProperty(comments []jira.Comment, marker
 }
 
 // hasStickyMarkerProperty reports whether c carries a sticky marker
-// property whose value decodes and exactly matches marker. Mere presence
-// of the property key, a malformed value, or a different marker is not a
-// match.
+// property whose value decodes and matches marker. Mere presence of the
+// property key, a malformed value, or a different marker is not a match.
+// The stored value is the marker exactly as the posting door chose it,
+// run scope included, so a lookup accepts the whole marker family — the
+// exact form, the plain base older CLIs stored, and any run's scoped
+// form of it (#10277, #9335); the stored value is never rewritten, so no
+// speculative scope is ever recorded.
 func hasStickyMarkerProperty(c jira.Comment, marker string) bool {
+	markerBase, _ := UnscopeMarker(marker)
 	for _, prop := range c.Properties {
 		if prop.Key != stickyPropertyKey {
 			continue
 		}
 		var stored stickyMarkerProperty
-		if json.Unmarshal(prop.Value, &stored) == nil && stored.Marker == marker {
+		if json.Unmarshal(prop.Value, &stored) != nil || stored.Marker == "" {
+			continue
+		}
+		if stored.Marker == marker {
+			return true
+		}
+		storedBase, _ := UnscopeMarker(stored.Marker)
+		if storedBase == markerBase && markerBase != "" {
 			return true
 		}
 	}
@@ -610,19 +877,47 @@ func (c *JiraClient) LinkIssues(ctx context.Context, fromProject string, fromNum
 // this is adapted from jirapoll/discover.go's attribute-to-the-editor
 // logic (ADR 0054) so edited content isn't misattributed to the original
 // author. Note that tracker.Comment.Author is a display name only —
-// unlike jirapoll, which authorizes on the stable AccountID, nothing here
-// makes Author a trustworthy identifier for authorization decisions; a
-// future consumer needing that would have to add one.
+// unlike jirapoll, which authorizes on the stable AccountID — so
+// AuthorID and EditorID carry the stable account identifiers (original
+// author, and last editor) for callers that must make authorization
+// decisions; a caller comparing display names instead is trusting a
+// value any account can pick.
+//
+// EditorID is filled more broadly than the Author attribution, because
+// authorization must fail closed where attribution may stay with the
+// heuristic: a different account named as UpdateAuthor is proof of a
+// foreign edit even when commentEdited's timestamp gate cannot confirm
+// it, and an edit the timestamps do confirm whose UpdateAuthor resolved
+// to no account ID (an anonymized or deleted editor) is "edited, editor
+// unknown" — EditorIdentityMissing — not "unedited" (#9335).
 func fromJiraComment(c jira.Comment) Comment {
 	author := c.Author.DisplayName
 	if commentEdited(c) {
 		author = c.UpdateAuthor.DisplayName
 	}
+	editorID := ""
+	switch {
+	case c.UpdateAuthor.AccountID != "":
+		if c.UpdateAuthor.AccountID != c.Author.AccountID || commentEdited(c) {
+			editorID = c.UpdateAuthor.AccountID
+		}
+	case timestampsConfirmEdit(c):
+		editorID = EditorIdentityMissing
+	}
 	return Comment{
 		ID:        c.ID,
 		Body:      Body(jira.ADFToMarkdown(c.Body)),
 		Author:    author,
+		AuthorID:  c.Author.AccountID,
+		EditorID:  editorID,
 		CreatedAt: c.Created,
+		// The two fullsend markers live in comment entity properties,
+		// which the listing already carried here: filling them keeps a
+		// timeline scan that listed the comments from re-listing them
+		// once per candidate (#9335), the same reason AuthorID and
+		// EditorID are populated above.
+		StatusProp:   isStatusComment(c),
+		StoredMarker: stickyMarkerOf(c),
 	}
 }
 
@@ -637,6 +932,14 @@ func commentEdited(c jira.Comment) bool {
 	if c.UpdateAuthor.AccountID == "" {
 		return false
 	}
+	return timestampsConfirmEdit(c)
+}
+
+// timestampsConfirmEdit reports whether c's timestamps alone prove an
+// edit: Updated parses and is strictly after Created. It is the
+// editor-identity half of the edit evidence, usable even when
+// UpdateAuthor resolved to no account ID.
+func timestampsConfirmEdit(c jira.Comment) bool {
 	created, err := parseJiraTimestamp(c.Created)
 	if err != nil {
 		return false

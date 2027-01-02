@@ -184,8 +184,8 @@ func TestBuildMarker_UsesStatusMarkerPrefix(t *testing.T) {
 }
 
 // An agent comment carrying escaped status marker text must still count
-// as agent output, so the start comment is edited in place rather than a
-// new terminal comment reporting that the agent did not post.
+// as the agent's result, so the completion merges into that comment rather
+// than posting a new terminal comment reporting that the agent did not post.
 func TestPostCompletion_EscapedStatusMarkerInAgentOutput_CountsAsAgentPost(t *testing.T) {
 	fc := forge.NewFakeClient()
 	cfg := config.StatusNotificationConfig{
@@ -204,12 +204,17 @@ func TestPostCompletion_EscapedStatusMarkerInAgentOutput_CountsAsAgentPost(t *te
 	require.NoError(t, n.PostCompletion(context.Background(), "Triaging issue", "success"))
 
 	require.Len(t, fc.UpdatedComments, 1)
-	assert.Equal(t, 1, fc.UpdatedComments[0].CommentID)
-	assert.Len(t, fc.IssueComments["org/repo/7"], 2)
+	assert.Equal(t, 2, fc.UpdatedComments[0].CommentID, "the agent's comment is the one merged")
+	assert.Contains(t, fc.UpdatedComments[0].Body, "quoted: &lt;!-- fullsend:agent-status:999 -->")
+	assert.Len(t, fc.IssueComments["org/repo/7"], 1, "one comment per run: the start comment is deleted")
 }
 
 // A live status marker from the same bot is still treated as a status
-// comment, so the completion is posted as a new comment.
+// comment, and it bounds this run's result: a bot result posted after it
+// (the other run's result) must not be selected as this run's result. The
+// completion finalizes the start comment in place instead — no
+// non-terminal marker of this run survives for reconcile-status — and the
+// other run's comments are left alone.
 func TestPostCompletion_LiveStatusMarkerAfterStart_IsStatusComment(t *testing.T) {
 	fc := forge.NewFakeClient()
 	cfg := config.StatusNotificationConfig{
@@ -219,13 +224,79 @@ func TestPostCompletion_LiveStatusMarkerAfterStart_IsStatusComment(t *testing.T)
 
 	require.NoError(t, n.PostStart(context.Background(), "Triaging issue"))
 
+	// Another run of the same bot: its in-flight start comment, then its
+	// agent's result — a bot comment after a status comment, exactly the
+	// case the scan bound must not cross.
 	_, err := fc.CreateIssueComment(context.Background(), "org", "repo", 7,
 		"<!-- fullsend:agent-status:run-other -->\n🤖 Other · Started 2:35 PM UTC")
+	require.NoError(t, err)
+	otherResult, err := fc.CreateIssueComment(context.Background(), "org", "repo", 7,
+		"<!-- fullsend:triage-agent -->\n**Other run's result**")
 	require.NoError(t, err)
 
 	n.now = func() time.Time { return fixedTime().Add(5 * time.Minute) }
 	require.NoError(t, n.PostCompletion(context.Background(), "Triaging issue", "success"))
 
-	assert.Empty(t, fc.UpdatedComments)
-	assert.Len(t, fc.IssueComments["org/repo/7"], 3)
+	// This run's start comment is finalized in place: the cut-short scan
+	// routes to the update-start branch, so no non-terminal marker of this
+	// run is left for reconcile-status to resurrect as interrupted.
+	require.Len(t, fc.UpdatedComments, 1)
+	assert.Equal(t, 1, fc.UpdatedComments[0].CommentID)
+	assert.Contains(t, fc.UpdatedComments[0].Body, "Finished Triaging issue")
+	assert.Contains(t, fc.UpdatedComments[0].Body, "<!-- fullsend:status:terminal -->")
+
+	// The other run's result is neither rewritten nor deleted.
+	assert.Empty(t, fc.DeletedComments)
+	comments := fc.IssueComments["org/repo/7"]
+	require.Len(t, comments, 3)
+	for _, c := range comments {
+		if c.ID == otherResult.ID {
+			assert.Equal(t, "<!-- fullsend:triage-agent -->\n**Other run's result**", c.Body,
+				"the other run's result must stay exactly as posted")
+			assert.NotContains(t, c.Body, n.marker, "this run's marker must not be stamped onto the other run's result")
+		}
+	}
+}
+
+// A live status marker quoted in a bot comment's agent text does not
+// bound the timeline scan (#9335): only a comment carrying its run
+// marker as the body's complete first line is a status comment (see
+// bodyIsStatusComment), so this run's result posted behind a
+// raw-posted comment that quotes another run's live marker is still
+// found and merged, where the unanchored scan stopped at the quote and
+// left the result unwritten.
+func TestPostCompletion_QuotedLiveStatusMarkerInBotComment_DoesNotBoundScan(t *testing.T) {
+	fc := forge.NewFakeClient()
+	cfg := config.StatusNotificationConfig{
+		Comment: config.CommentNotificationConfig{Start: "enabled", Completion: "enabled"},
+	}
+	n, fc := newTestNotifier(fc, cfg)
+
+	require.NoError(t, n.PostStart(context.Background(), "Triaging issue"))
+
+	// Another run's result posted raw (no door): its agent text quotes a
+	// live status marker mid-body, the exact text the unanchored scan
+	// read as a status comment.
+	_, err := fc.CreateIssueComment(context.Background(), "org", "repo", 7,
+		"**Other run's result**\n\nits status comment was <!-- fullsend:agent-status:run-other --> all along")
+	require.NoError(t, err)
+	result, err := fc.CreateIssueComment(context.Background(), "org", "repo", 7,
+		"<!-- fullsend:triage-agent -->\n**This run's result**")
+	require.NoError(t, err)
+
+	n.now = func() time.Time { return fixedTime().Add(5 * time.Minute) }
+	require.NoError(t, n.PostCompletion(context.Background(), "Triaging issue", "success"))
+
+	// This run's result behind the quote is found and merged, not left
+	// unwritten by a scan that stopped at the quoted marker.
+	require.Len(t, fc.UpdatedComments, 1)
+	assert.Equal(t, result.ID, fc.UpdatedComments[0].CommentID,
+		"this run's own result is the merge target")
+	assert.Contains(t, fc.UpdatedComments[0].Body, "Finished Triaging issue")
+	assert.Contains(t, fc.UpdatedComments[0].Body, "<!-- fullsend:status:terminal -->")
+	assert.Equal(t, []int{1}, fc.DeletedComments, "the merge removes the start comment")
+	comments := fc.IssueComments["org/repo/7"]
+	require.Len(t, comments, 2)
+	assert.Equal(t, "**Other run's result**\n\nits status comment was <!-- fullsend:agent-status:run-other --> all along",
+		comments[0].Body, "the quoting comment is neither rewritten nor deleted")
 }

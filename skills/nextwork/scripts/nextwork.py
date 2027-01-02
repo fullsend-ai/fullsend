@@ -199,6 +199,10 @@ def parse_open_blockers(blocked_by: dict[str, Any] | None) -> list[dict[str, Any
 # HTML markers from internal/statuscomment — durable signal that an agent run is live.
 AGENT_STATUS_MARKER = "fullsend:agent-status:"
 AGENT_TERMINAL_MARKER = "fullsend:status:terminal"
+# The live, unescaped terminal tag exactly as the runner emits it
+# (internal/statuscomment terminalTag). The escaped form quoted inside an
+# agent result body must not read as a completion.
+AGENT_TERMINAL_MARKER_LIVE = "<!-- fullsend:status:terminal -->"
 # Sticky result posts (post-triage / post-review / prioritize), not human discussion.
 AGENT_RESULT_MARKER_RE = re.compile(r"fullsend:[a-z0-9-]+-agent\b")
 # Sticky triage summary (older runs may lack a terminal agent-status comment).
@@ -366,17 +370,21 @@ def _is_trusted_fs_commenter(comment: dict[str, Any]) -> bool:
 def agent_terminal_succeeded(body: str) -> bool:
     """True when a terminal agent-status body reports success.
 
-    Failed/cancelled/terminated/skipped runs must not clear launch waits. Sticky
-    triage results without an explicit outcome are treated as success (legacy).
+    Failed/cancelled/terminated/skipped runs must not clear launch waits. The
+    outcome is read from the structured 🤖 status line only — a merged result
+    comment carries the agent's verbatim text below it, which may quote failure
+    vocabulary. Sticky triage results without an explicit outcome are treated
+    as success (legacy).
     """
-    lower = body.lower()
-    if "❌" in body or "⏭️" in body:
+    status_line = next((line for line in body.splitlines() if "🤖" in line), body)
+    lower = status_line.lower()
+    if "❌" in status_line or "⏭️" in status_line:
         return False
     if "terminated" in lower or "cancelled" in lower or "canceled" in lower:
         return False
     if re.search(r"\b(?:failure|failed|skipped)\b", lower):
         return False
-    if "✅" in body or re.search(r"\bsuccess\b", lower):
+    if "✅" in status_line or re.search(r"\bsuccess\b", lower):
         return True
     # Sticky triage / marker-only posts with no outcome line.
     return True
@@ -395,31 +403,149 @@ def parse_inflight_agent(comments: list[dict[str, Any]]) -> str | None:
 
 def _role_waiting_status(body: str) -> str:
     """Map an agent-status body to waiting_* using the structured 🤖 role prefix only."""
-    match = _ROLE_PREFIX_RE.search(body)
+    match = _ROLE_PREFIX_RE.search(next((line for line in body.splitlines() if "🤖" in line), body))
     if match:
         return _ROLE_TO_WAITING[match.group(1).lower()]
     return "waiting_agent"
 
 
-def latest_agent_status(comments: list[dict[str, Any]]) -> dict[str, Any] | None:
-    """Chronologically latest bot-authored agent-status comment."""
-    agent_comments = [
-        c
-        for c in comments
-        if _is_agent_bot_comment(c) and AGENT_STATUS_MARKER in (c.get("body") or "")
-    ]
-    if not agent_comments:
+# Only the live, unescaped marker form identifies a run's own status
+# comment, and only as the body's literal first line: every comment
+# shape fullsend posts (start, completion, merged result) carries the
+# marker at the very top of the body. The fullsend CLI posting doors
+# escape markers copied into agent-written text (internal/statuscomment
+# NeutralizeMarkers turns the marker's "<" into "&lt;"), but not every
+# posting door does: the fullsend-ai/agents post-scripts post with gh
+# issue comment directly, and a prompt-injected result can place a live
+# marker line anywhere below the body's first line. Reading the marker
+# only on line 1 closes every position agent text can reach, so no
+# marker there forms a phantom run group whose non-terminal comment
+# outranks newer genuine terminal comments. The residual — a live
+# marker as the whole first line of a raw gh-posted comment — is
+# inherent to that door and tracked as the cross-repo ordering item.
+# The run-ID capture is the shared marker grammar's charset
+# ([a-zA-Z0-9_-], internal/marker's ValidRunID), the only scope a
+# fullsend posting door emits, so a marker carrying anything else — a
+# dotted scope, say — is not a run and forms no group.
+_AGENT_RUN_RE = re.compile(r"<!-- fullsend:agent-status:([A-Za-z0-9_-]+) -->")
+
+
+def _runner_opening(body: str) -> str:
+    """The runner-controlled opening of a comment body: everything before
+    the first blank line. Fullsend writes the terminal tag and the
+    structured status header there for every comment shape it posts
+    (start, completion, merged result), with the run marker as the
+    body's literal first line (see _AGENT_RUN_RE); anything beyond the
+    opening is agent-written text, where even a live marker line must
+    not be trusted to identify a run.
+    """
+    return body.split("\n\n", 1)[0]
+
+
+def latest_agent_status(
+    comments: list[dict[str, Any]],
+    stale_hours: float | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any] | None:
+    """Latest bot-authored agent-status comment, resolved per run.
+
+    Status comments are grouped by run marker, and only the live, unescaped
+    marker form as the body's literal first line counts (see _AGENT_RUN_RE):
+    a marker quoted in an agent result body was escaped by the runner at the
+    CLI doors, and a live copy smuggled into a comment posted around them
+    sits below the first line, where it identifies no run. The residual — a
+    live marker as the first line of a raw gh-posted comment — is inherent
+    to that door and tracked as the cross-repo ordering item. A run
+    is terminal when its latest comment carries the terminal tag in its
+    runner-written opening (the text before the first blank line, what
+    _runner_opening returns — a live tag quoted in agent text beyond it
+    does not end a run): the merged
+    result (#9335) moves the terminal tag onto the run's result comment,
+    whose creation time can postdate a later run's start, so picking the
+    chronologically latest status comment would let a merged completion
+    hide that later, still-active run, while a workflow re-run keeps the
+    same run id and posts a fresh start after the merged terminal comment,
+    so the group's latest comment decides. The latest still-active run is
+    therefore picked by its latest start comment's creation time — but it
+    outranks the terminal runs only while its start is later than the
+    latest terminal run's start, or (when *stale_hours* and *now* are
+    given) while its start is still inside the stale window: an orphaned
+    start from a hard-killed runner that reconciliation never finalized
+    must not mask a newer completed run forever, and a fresh start keeps
+    the in-flight verdict even when a later-started run already finished.
+    When every run is terminal, the chronologically latest terminal comment
+    is returned, as before.
+    """
+    runs: dict[str, list[tuple[int, dict[str, Any]]]] = {}
+    for idx, c in enumerate(comments):
+        if not _is_agent_bot_comment(c):
+            continue
+        body = c.get("body") or ""
+        m = _AGENT_RUN_RE.match(body.split("\n", 1)[0])
+        if not m:
+            continue
+        runs.setdefault(m.group(1), []).append((idx, c))
+    if not runs:
         return None
-    latest = max(
-        enumerate(agent_comments),
-        key=lambda ic: (created_at_key(ic[1].get("created_at")), ic[0]),
-    )[1]
+
+    def sort_key(entry: tuple[int, dict[str, Any]]) -> tuple[datetime, int]:
+        idx, c = entry
+        return (created_at_key(c.get("created_at")), idx)
+
+    active_starts: list[tuple[int, dict[str, Any]]] = []
+    latest_terminal: tuple[int, dict[str, Any]] | None = None
+    # Set together with latest_terminal below (an unreachable sentinel until then).
+    terminal_run_start: datetime = datetime.min.replace(tzinfo=UTC)
+    for entries in runs.values():
+        # The run's latest comment decides: the merged completion is a run's
+        # last comment, and a workflow re-run (same run id) posts a fresh
+        # start after it, making the run active again.
+        latest_entry = max(entries, key=sort_key)
+        if AGENT_TERMINAL_MARKER_LIVE in _runner_opening(latest_entry[1].get("body") or ""):
+            if latest_terminal is None or sort_key(latest_entry) > sort_key(latest_terminal):
+                latest_terminal = latest_entry
+                # The terminal run's start: its group's earliest comment (the
+                # start comment; a merged run whose start was deleted keeps
+                # the result comment's own creation time as the proxy).
+                terminal_run_start = min(created_at_key(e[1].get("created_at")) for e in entries)
+        else:
+            active_starts.append(latest_entry)
+
+    if active_starts:
+        # The latest still-active run, by its latest start comment's time.
+        chosen = max(active_starts, key=sort_key)
+        chosen_start = created_at_key(chosen[1].get("created_at"))
+        outranks = latest_terminal is None
+        if latest_terminal is not None:
+            if chosen_start > terminal_run_start:
+                # The active run started after the latest terminal run began,
+                # so the terminal comment cannot speak for it (qodo #8).
+                outranks = True
+            elif stale_hours is not None and now is not None:
+                # Inside the stale window a start stays in flight even when a
+                # later-started run already completed; outside it an orphaned
+                # start never masks a newer terminal run (thread 4863241521).
+                outranks = not is_stale(chosen[1].get("created_at"), stale_hours, now)
+        if outranks:
+            _, latest = chosen
+            body = latest.get("body") or ""
+            return {
+                "created_at": latest.get("created_at") or "",
+                "body": body,
+                "terminal": False,
+                "succeeded": False,
+                "waiting_status": _role_waiting_status(body),
+                "author": latest.get("author"),
+            }
+    assert latest_terminal is not None  # every run terminal implies one
+    # (or no active one outranks it: an orphaned start lost the comparison)
+    _, latest = latest_terminal
     body = latest.get("body") or ""
     return {
         "created_at": latest.get("created_at") or "",
         "body": body,
-        "terminal": AGENT_TERMINAL_MARKER in body,
-        "succeeded": agent_terminal_succeeded(body) if AGENT_TERMINAL_MARKER in body else False,
+        "terminal": True,
+        "succeeded": agent_terminal_succeeded(body),
         "waiting_status": _role_waiting_status(body),
         "author": latest.get("author"),
     }
@@ -538,7 +664,7 @@ def classify_inflight_agent(
     comments: list[dict[str, Any]], stale_hours: float, now: datetime
 ) -> Classification | None:
     """Non-terminal agent-status → waiting_* unless the start comment is past stale_hours."""
-    latest = latest_agent_status(comments)
+    latest = latest_agent_status(comments, stale_hours, now)
     if latest is None or latest["terminal"]:
         return None
     waiting = latest["waiting_status"]
@@ -579,7 +705,7 @@ def classify_launch_wait(
     if not at:
         return None
     # A matching non-terminal start is handled by classify_inflight_agent.
-    latest = latest_agent_status(comments)
+    latest = latest_agent_status(comments, stale_hours, now)
     if latest and not latest["terminal"] and latest["waiting_status"] == spec["waiting"]:
         return None
     # Slash/label launch already satisfied by a completed agent for this role.
@@ -659,7 +785,7 @@ def is_non_stale_code_wait(
     now: datetime,
 ) -> bool:
     """True when we are waiting on code and that wait is not yet stale."""
-    latest = latest_agent_status(comments)
+    latest = latest_agent_status(comments, stale_hours, now)
     if (
         latest
         and not latest["terminal"]

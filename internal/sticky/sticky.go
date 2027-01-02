@@ -23,6 +23,15 @@ type Config struct {
 	MaxSize int    // max comment body size (default 65000)
 	DryRun  bool
 
+	// RunIDMarker, when set, is a second hidden marker naming the CI run
+	// that posts this result — the review door's
+	// "<!-- fullsend:review-run:<runID> -->". It is inserted on its own
+	// line right after Marker, and like Marker it is never escaped or
+	// truncated away: the run's own status merge reads it back as the
+	// claim's run affinity (#9335). Empty outside CI, where the plain
+	// Marker alone carries the legacy positional rules.
+	RunIDMarker string
+
 	// TrustedLeadingLine, when set, matches a marker line that the trusted
 	// caller places at the start of the body. Matching leading lines are
 	// posted as-is and the rest of the body has its marker syntax escaped.
@@ -145,10 +154,24 @@ func UpdateComment(ctx context.Context, client forge.Client, owner, repo string,
 	return nil
 }
 
+// HeadPrefix is the runner-owned head every posted body carries: the
+// marker on the first line and, when the door sets one, the run marker
+// on the second, each closed with a newline. One construction serves
+// every assembly site (prepareBody, its trusted-line size guard and the
+// tracker sticky-comment door), so the head cannot drift between them.
+func (cfg Config) HeadPrefix() string {
+	head := cfg.Marker + "\n"
+	if cfg.RunIDMarker != "" {
+		head += cfg.RunIDMarker + "\n"
+	}
+	return head
+}
+
 // prepareBody assembles the comment body the same way for create and
-// update: the runner's marker on the first line, the agent body with its
-// marker syntax escaped (a trusted leading line excepted), the whole
-// capped at the size limit.
+// update: the runner's marker on the first line, the run marker (when
+// the door sets one) on the second, the agent body with its marker
+// syntax escaped (a trusted leading line excepted), the whole capped at
+// the size limit.
 func prepareBody(body string, cfg Config) (string, error) {
 	if strings.TrimSpace(body) == "" {
 		return "", fmt.Errorf("comment body is empty")
@@ -158,9 +181,9 @@ func prepareBody(body string, cfg Config) (string, error) {
 	}
 
 	// Escape marker syntax in the agent-written body before the runner's
-	// own marker is prepended, so the runner's marker is the only live one
-	// (apart from a validated trusted leading line, see neutralizeBody).
-	markedBody := cfg.Marker + "\n" + neutralizeBody(body, cfg)
+	// own markers are prepended, so the runner's markers are the only live
+	// ones (apart from a validated trusted leading line, see neutralizeBody).
+	markedBody := cfg.HeadPrefix() + neutralizeBody(body, cfg)
 	// The create path has no history trimming (the update path that used
 	// to cap the assembled body is gone), so cap the body before
 	// creating: an oversized single result would otherwise fail the post.
@@ -168,16 +191,17 @@ func prepareBody(body string, cfg Config) (string, error) {
 
 	// Trusted leading lines carry the projection payload the next run's
 	// prior-review fetch reads back, so the size cap must never cut any
-	// of them (nor the runner marker before them): TruncateBody cuts at
+	// of them (nor the runner markers before them): TruncateBody cuts at
 	// a byte offset with no line awareness, and a projection line posted
 	// partial would break that fetch. The guard covers every trusted
 	// line the caller's limit keeps — not only the first; the review
 	// door keeps three (diff hash, head, then the findings projection) —
 	// reading the same split neutralizeBody kept, so what is kept
 	// unescaped is exactly what is refused cut. Refuse to post instead.
-	if prefix, _, trusted := splitTrusted(body, cfg); trusted > 0 &&
-		!strings.HasPrefix(markedBody, cfg.Marker+"\n"+prefix) {
-		return "", fmt.Errorf("comment body exceeds the %d-byte size cap without room for the trusted leading line(s) intact; refusing to post a partial marker line", cfg.EffectiveMaxSize())
+	if prefix, _, trusted := splitTrusted(body, cfg); trusted > 0 {
+		if !strings.HasPrefix(markedBody, cfg.HeadPrefix()+prefix) {
+			return "", fmt.Errorf("comment body exceeds the %d-byte size cap without room for the trusted leading line(s) intact; refusing to post a partial marker line", cfg.EffectiveMaxSize())
+		}
 	}
 	return markedBody, nil
 }

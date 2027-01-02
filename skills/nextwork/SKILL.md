@@ -218,11 +218,30 @@ like production dispatch: first whitespace token of the first comment line.
 
 - In-flight agent detection uses HTML markers from status comments
   (`<!-- fullsend:agent-status:<runID> -->` without
-  `<!-- fullsend:status:terminal -->`), not `gh run list` / GHA polling. The
-  chronologically latest agent-status comment wins. A non-terminal start
-  younger than `--stale-hours` stays `waiting_*` (no `/fs-*` suggestion); once
-  that start is older than `--stale-hours`, nextwork suggests the matching
-  re-trigger. This is checked **before** trusting `ready-for-merge`.
+  `<!-- fullsend:status:terminal -->`), not `gh run list` / GHA polling.
+  Only the live, unescaped marker forms count, and the run marker only
+  as the body's literal first line (every comment shape fullsend posts
+  carries it at the very top): a marker quoted inside an agent result
+  body was escaped by the runner and never identifies a run, and a live
+  copy in a comment posted around the CLI doors (the agents post-scripts
+  post with `gh` directly) sits below the first line in agent text, so
+  it identifies no run; the residual — a live marker as the first line
+  of a raw `gh`-posted comment — is inherent to that door.
+  Status comments are grouped by run marker; a run is terminal when its
+  latest comment carries the terminal tag in its runner-written opening
+  (the text before the first blank line) (a merged completion is a run's
+  last comment, and a workflow re-run keeps the run id and posts a fresh
+  start after it), and the latest still-active run (by its latest start
+  comment's creation time) wins — but only while its start is later than
+  the latest terminal run's start or still inside `--stale-hours`: an
+  orphaned start from a hard-killed runner never masks a newer completed
+  run. When every run is terminal (or the only active starts lost that
+  comparison),
+  the chronologically latest terminal comment is returned. A non-terminal
+  start younger than `--stale-hours` stays `waiting_*` (no `/fs-*`
+  suggestion); once that start is older than `--stale-hours`, nextwork
+  suggests the matching re-trigger. This is checked **before** trusting
+  `ready-for-merge`.
 - Merge readiness does **not** trust the `ready-for-merge` label alone. The
   script also requires `mergeable` / `mergeStateStatus` (requesting `mergeable`
   so GitHub computes conflict state) and zero unresolved `reviewThreads`.

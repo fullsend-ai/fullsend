@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"sort"
 	"strings"
 
@@ -10,12 +11,22 @@ import (
 
 	"github.com/fullsend-ai/fullsend/internal/appsetup"
 	"github.com/fullsend-ai/fullsend/internal/forge"
+	"github.com/fullsend-ai/fullsend/internal/marker"
 	"github.com/fullsend-ai/fullsend/internal/repos"
 	"github.com/fullsend-ai/fullsend/internal/sticky"
 	"github.com/fullsend-ai/fullsend/internal/ui"
 )
 
-const reviewSkipMarker = "<!-- fullsend:review-skip -->"
+// reviewSkipMarker marks the review run's unchanged-diff skip note,
+// taken from the marker package's registry of the built-in agents'
+// marked results so the door's skip note and the registry's row cannot
+// drift apart. It is deliberately distinct from reviewMarker: the
+// prior-review fetchers (pre-fetch-prior-review.sh and the GitLab
+// run-agent-job.sh) select the newest comment carrying reviewMarker as
+// the previous review, so a skip note posted with the review marker
+// would be read as the prior review and hide the real review content
+// the next re-review needs.
+const reviewSkipMarker = marker.ReviewSkip
 
 // supersededSkipPhrase appears in a skip note a full review already rewrote; a
 // later full review leaves such a note alone so it keeps the commit that
@@ -215,11 +226,21 @@ func decideReviewDedup(ctx context.Context, client forge.Client, owner, repo str
 	return result
 }
 
+// reviewMarkerFamilyRe matches both review-marker forms in a body: the
+// plain legacy marker and the run-scoped form post-review writes in CI
+// (#10277) — the scoped form does not contain the plain one. The match
+// is anchored at the marker's own closer and the shared grammar's
+// run-ID charset (marker.RunIDPattern), so a stem-extending marker
+// (review-agent-extras) never counts as a prior review — the same
+// boundary the supersede fold tests pin for this marker family.
+var reviewMarkerFamilyRe = regexp.MustCompile(
+	regexp.QuoteMeta(reviewMarkerStem) + `(:` + marker.RunIDPattern + `)?` + regexp.QuoteMeta(marker.Closer))
+
 func latestVerifiedReviewComment(comments []forge.IssueComment, owner, appSet, appClientID string) *forge.IssueComment {
 	logins := reviewBotLogins(owner, appSet)
 	var matches []forge.IssueComment
 	for _, comment := range comments {
-		if logins[comment.Author] && comment.AppClientID == appClientID && strings.Contains(comment.Body, reviewMarker) {
+		if logins[comment.Author] && comment.AppClientID == appClientID && reviewMarkerFamilyRe.MatchString(comment.Body) {
 			matches = append(matches, comment)
 		}
 	}

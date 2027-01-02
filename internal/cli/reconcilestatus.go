@@ -58,11 +58,15 @@ func newReconcileStatusCmd() *cobra.Command {
 state because the agent process was hard-killed (SIGKILL, OOM, etc.)
 before its deferred PostCompletion call could run.
 
-Searches for a comment matching the run's HTML marker
-(<!-- fullsend:agent-status:<runID> -->) that does not contain the
-terminal tag (<!-- fullsend:status:terminal -->). If found, updates it
-to an "Interrupted" state and adds the terminal tag. If already
-finalized, this is a no-op.`,
+Searches for comments matching the run's HTML marker
+(<!-- fullsend:agent-status:<runID> -->) that do not contain the
+terminal tag (<!-- fullsend:status:terminal -->). When no match is
+terminal, the first match is updated to an "Interrupted" state with the
+terminal tag. When a terminal record exists, a non-terminal match older
+than it is deleted as the killed completion's stale start, and one
+newer than it (a workflow re-run sharing the run ID) is finalized as
+"Interrupted" in place so that attempt keeps its record. Fails without
+rewriting anything when the authenticated account cannot be resolved.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			var tc tracker.Client
 			var statusForgeClient forge.Client

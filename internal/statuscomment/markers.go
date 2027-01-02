@@ -2,7 +2,9 @@ package statuscomment
 
 import (
 	"regexp"
+	"strings"
 
+	"github.com/fullsend-ai/fullsend/internal/marker"
 	"github.com/fullsend-ai/fullsend/internal/tracker"
 )
 
@@ -22,6 +24,64 @@ const statusMarkerOpener = "<!-- " + statusMarkerPrefix
 // markerOpenerRe matches the opener of any fullsend HTML comment marker,
 // in any case and with any whitespace around the "fullsend" name.
 var markerOpenerRe = regexp.MustCompile(`(?i)<(!--\s*fullsend\s*:)`)
+
+// bodyStatusMarkerLineRe matches a body line that is exactly a live
+// agent-status run marker — "<!-- fullsend:agent-status:<runID> -->"
+// with the shared grammar's run-ID charset (marker.RunIDPattern) and the
+// canonical " -->" closer. Together with lineOne it is the Go
+// counterpart of nextwork's first-line parser (_AGENT_RUN_RE,
+// skills/nextwork/scripts/nextwork.py): only such a line, as the body's
+// first line, identifies a run's own status comment (#9335).
+var bodyStatusMarkerLineRe = regexp.MustCompile(`^` + statusMarkerOpener + `(` + marker.RunIDPattern + `)` + marker.Closer + `$`)
+
+// lineOne returns the body's first line.
+func lineOne(body string) string {
+	first, _, _ := strings.Cut(body, "\n")
+	return first
+}
+
+// bodyIsStatusComment reports whether body is a run's own status comment
+// read from its body: a live agent-status run marker as the body's
+// complete first line (#9335). Every shape fullsend posts — start,
+// completion, merged result — carries the marker at the very top of the
+// body, and the CLI posting doors escape marker syntax copied into
+// agent-written text (NeutralizeMarkers); but a comment posted around
+// those doors — the agents repo's raw gh post scripts — can quote a live
+// marker line anywhere below the first line, and reading markers
+// anywhere in the body would let that quoted text bound a timeline scan
+// as a phantom status comment of another run. This matches nextwork's
+// first-line parser; the Jira leg reads the same identity from its
+// comment property (Comment.StatusProp) instead.
+func bodyIsStatusComment(body string) bool {
+	return bodyStatusMarkerLineRe.MatchString(lineOne(body))
+}
+
+// bodyCarriesRunMarker is bodyIsStatusComment for one known run: the
+// body's first line must be that run's exact marker, the position every
+// posting shape writes it in and the Jira legacy body check
+// (tracker's hasLegacyMarker) already required of pre-property
+// comments.
+func bodyCarriesRunMarker(body, marker string) bool {
+	return lineOne(body) == marker
+}
+
+// runnerOpening returns the runner-controlled opening of a comment body:
+// everything before the first blank line (nextwork's _runner_opening).
+// Fullsend writes the terminal tag and the structured status header
+// there for every comment shape it posts; anything beyond the opening
+// is agent-written text.
+func runnerOpening(body string) string {
+	return strings.SplitN(body, "\n\n", 2)[0]
+}
+
+// terminalInRunnerOpening reports whether the terminal tag sits inside
+// the runner-controlled opening of a status comment body, where every
+// fullsend shape writes it beside the marker and the status header. A
+// live tag quoted in agent text beyond the opening does not end a run,
+// so an injected quote can supply no terminal record (#9335).
+func terminalInRunnerOpening(body string) bool {
+	return strings.Contains(runnerOpening(body), terminalTag)
+}
 
 // NeutralizeMarkers escapes the "<" of every fullsend marker opener
 // ("<!--\s*fullsend\s*:", case-insensitive) in s as "&lt;". The text

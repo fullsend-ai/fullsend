@@ -12,6 +12,7 @@ import (
 
 	"github.com/fullsend-ai/fullsend/internal/config"
 	"github.com/fullsend-ai/fullsend/internal/forge"
+	"github.com/fullsend-ai/fullsend/internal/forge/jira"
 	"github.com/fullsend-ai/fullsend/internal/tracker"
 )
 
@@ -116,13 +117,16 @@ func TestPostCompletion_NewComment_WhenInterveningHumanActivity(t *testing.T) {
 	require.NoError(t, err)
 
 	assert.Empty(t, fc.UpdatedComments, "should post new comment when non-bot activity intervenes")
+	// The separate completion removes the start comment (#9335), so the
+	// thread keeps the human's comment and the terminal completion only.
+	require.Equal(t, []int{1}, fc.DeletedComments)
 
 	comments := fc.IssueComments["org/repo/7"]
-	require.Len(t, comments, 3)
-	assert.Contains(t, comments[2].Body, "Finished Triaging issue")
+	require.Len(t, comments, 2)
+	assert.Contains(t, comments[1].Body, "Finished Triaging issue")
 }
 
-func TestPostCompletion_EditStart_WhenAgentPostedOutput(t *testing.T) {
+func TestPostCompletion_MergesIntoResultComment_WhenAgentPostedOutput(t *testing.T) {
 	fc := forge.NewFakeClient()
 	cfg := config.StatusNotificationConfig{
 		Comment: config.CommentNotificationConfig{Start: "enabled", Completion: "enabled"},
@@ -139,17 +143,21 @@ func TestPostCompletion_EditStart_WhenAgentPostedOutput(t *testing.T) {
 	err = n.PostCompletion(context.Background(), "Triaging issue", "success")
 	require.NoError(t, err)
 
-	// Start comment should be updated in place — agent output is the visible signal.
+	// The result absorbs the status (#9335): the agent's comment is the one
+	// rewritten, carrying the terminal status and the folded run details.
 	require.Len(t, fc.UpdatedComments, 1)
-	assert.Equal(t, 1, fc.UpdatedComments[0].CommentID)
+	assert.Equal(t, 2, fc.UpdatedComments[0].CommentID)
 	assert.Contains(t, fc.UpdatedComments[0].Body, "Finished Triaging issue")
+	assert.Contains(t, fc.UpdatedComments[0].Body, "Triage result here")
+	assert.Contains(t, fc.UpdatedComments[0].Body, "<!-- fullsend:triage-agent -->")
 
-	// No new completion comment should be created (only start + agent output = 2).
+	// The start comment is deleted: one comment per run.
+	require.Equal(t, []int{1}, fc.DeletedComments)
 	comments := fc.IssueComments["org/repo/7"]
-	assert.Len(t, comments, 2)
+	assert.Len(t, comments, 1)
 }
 
-func TestPostCompletion_EditStart_WhenAgentAndHumanPosted(t *testing.T) {
+func TestPostCompletion_MergesIntoResultComment_WhenAgentAndHumanPosted(t *testing.T) {
 	fc := forge.NewFakeClient()
 	cfg := config.StatusNotificationConfig{
 		Comment: config.CommentNotificationConfig{Start: "enabled", Completion: "enabled"},
@@ -165,16 +173,25 @@ func TestPostCompletion_EditStart_WhenAgentAndHumanPosted(t *testing.T) {
 		Body:   "Human question here",
 		Author: "some-human",
 	})
-	fc.CreateIssueComment(context.Background(), "org", "repo", 7, "<!-- fullsend:review-agent -->\nReview findings")
+	agentComment, err := fc.CreateIssueComment(context.Background(), "org", "repo", 7, "<!-- fullsend:review-agent -->\nReview findings")
+	require.NoError(t, err)
 
 	n.now = func() time.Time { return fixedTime().Add(7 * time.Minute) }
 	err = n.PostCompletion(context.Background(), "Reviewing this PR", "success")
 	require.NoError(t, err)
 
-	// Agent posted output → edit start in place, even though human also commented.
+	// Agent posted output → merge into it, even though a human also commented;
+	// the human's comment stays untouched and the start comment is deleted.
 	require.Len(t, fc.UpdatedComments, 1)
-	assert.Equal(t, 1, fc.UpdatedComments[0].CommentID)
+	assert.Equal(t, agentComment.ID, fc.UpdatedComments[0].CommentID)
 	assert.Contains(t, fc.UpdatedComments[0].Body, "Finished Reviewing this PR")
+	assert.Contains(t, fc.UpdatedComments[0].Body, "Review findings")
+	require.Equal(t, []int{1}, fc.DeletedComments)
+
+	comments := fc.IssueComments["org/repo/7"]
+	require.Len(t, comments, 2)
+	assert.Equal(t, 9999, comments[0].ID, "the human's comment stays first and untouched")
+	assert.Equal(t, agentComment.ID, comments[1].ID)
 }
 
 func TestPostCompletion_Cancelled(t *testing.T) {
@@ -455,6 +472,7 @@ func setNow(t *testing.T, fixed time.Time) {
 
 func TestReconcileOrphaned_InvalidRunID(t *testing.T) {
 	fc := forge.NewFakeClient()
+	fc.AuthenticatedUser = "fullsend-bot[bot]"
 	tc := tracker.NewForgeClient(fc)
 	err := ReconcileOrphaned(context.Background(), tc, "org/repo", 7, "-->bad", "", "", ReasonTerminated, "", "", false, "", ReconcileOptions{})
 	require.Error(t, err)
@@ -556,7 +574,7 @@ func TestAnalyzeTimeline_EmptyBotUser_FallsBackToPositionOnly(t *testing.T) {
 	err = n.PostCompletion(context.Background(), "Reviewing this PR", "success")
 	require.NoError(t, err)
 
-	require.Len(t, fc.UpdatedComments, 1, "should edit start in place via startIsLast fallback")
+	require.Len(t, fc.UpdatedComments, 1, "should edit start in place via finalize-in-place fallback")
 	assert.Contains(t, fc.UpdatedComments[0].Body, "Finished Reviewing this PR")
 }
 
@@ -584,9 +602,11 @@ func TestAnalyzeTimeline_EmptyBotUser_NewCommentWhenNotLast(t *testing.T) {
 	require.NoError(t, err)
 
 	assert.Empty(t, fc.UpdatedComments, "should not edit start when bot identity unknown and not last")
+	require.Equal(t, []int{1}, fc.DeletedComments,
+		"the start comment is removed once the separate completion is posted")
 	comments := fc.IssueComments["org/repo/7"]
-	require.Len(t, comments, 3)
-	assert.Contains(t, comments[2].Body, "Finished Reviewing this PR")
+	require.Len(t, comments, 2)
+	assert.Contains(t, comments[1].Body, "Finished Reviewing this PR")
 }
 
 func TestAnalyzeTimeline_UsesStartCommentAuthor(t *testing.T) {
@@ -610,8 +630,9 @@ func TestAnalyzeTimeline_UsesStartCommentAuthor(t *testing.T) {
 	require.NoError(t, err)
 
 	require.Len(t, fc.UpdatedComments, 1)
-	assert.Equal(t, 1, fc.UpdatedComments[0].CommentID)
+	assert.Equal(t, 2, fc.UpdatedComments[0].CommentID, "the bot's own comment is the merged result")
 	assert.Contains(t, fc.UpdatedComments[0].Body, "Finished Reviewing this PR")
+	assert.Contains(t, fc.UpdatedComments[0].Body, "Review findings here")
 }
 
 func TestShortSHA_NonHexRejected(t *testing.T) {
@@ -625,6 +646,7 @@ func TestShortSHA_NonHexRejected(t *testing.T) {
 
 func TestReconcileOrphaned_UpdatesStartedComment(t *testing.T) {
 	fc := forge.NewFakeClient()
+	fc.AuthenticatedUser = "fullsend-bot[bot]"
 	fc.IssueComments = map[string][]forge.IssueComment{}
 	setNow(t, time.Date(2026, 6, 3, 7, 12, 0, 0, time.UTC))
 
@@ -655,6 +677,7 @@ func TestReconcileOrphaned_UpdatesStartedComment(t *testing.T) {
 
 func TestReconcileOrphaned_SkipsAlreadyFinished(t *testing.T) {
 	fc := forge.NewFakeClient()
+	fc.AuthenticatedUser = "fullsend-bot[bot]"
 	fc.IssueComments = map[string][]forge.IssueComment{}
 
 	fc.IssueComments["org/repo/7"] = []forge.IssueComment{
@@ -672,8 +695,92 @@ func TestReconcileOrphaned_SkipsAlreadyFinished(t *testing.T) {
 	assert.Empty(t, fc.UpdatedComments, "should not update already-finished comment")
 }
 
+// The merged result's kill window (#9335): a hard kill between the merged
+// terminal write and the start-comment cleanup leaves one terminal merged
+// result and one non-terminal start, both carrying the run's marker. The
+// reconciler resolves the run's state within the whole group — whichever
+// of the two appears first — so a run that succeeded is never rewritten
+// as interrupted; the stale start is deleted instead, the cleanup the
+// killed completion was about to do.
+func TestReconcileOrphaned_TerminalMergedResultWinsOverStaleStart(t *testing.T) {
+	startBody := "<!-- fullsend:agent-status:run-99 -->\n🤖 Code · Started 6:43 AM UTC"
+	mergedBody := "<!-- fullsend:agent-status:run-99 -->\n<!-- fullsend:status:terminal -->\n🤖 Finished Code · ✅ Success · Started 6:43 AM UTC · Ended 6:50 AM UTC\n\nAgent result"
+
+	t.Run("stale start listed first", func(t *testing.T) {
+		fc := forge.NewFakeClient()
+		fc.AuthenticatedUser = "fullsend-bot[bot]"
+		fc.IssueComments = map[string][]forge.IssueComment{}
+		fc.IssueComments["org/repo/7"] = []forge.IssueComment{
+			{ID: 42, Body: startBody, Author: "fullsend-bot[bot]"},
+			{ID: 43, Body: mergedBody, Author: "fullsend-bot[bot]"},
+		}
+		tc := tracker.NewForgeClient(fc)
+
+		err := ReconcileOrphaned(context.Background(), tc, "org/repo", 7, "run-99", "https://ci/run/99", "abc1234def", ReasonTerminated, "", "", false, "", ReconcileOptions{})
+		require.NoError(t, err)
+
+		assert.Empty(t, fc.UpdatedComments,
+			"a run whose merged result is terminal is never rewritten as interrupted")
+		assert.Equal(t, []int{42}, fc.DeletedComments,
+			"the stale start is deleted, the cleanup the killed completion was about to do")
+		comments := fc.IssueComments["org/repo/7"]
+		require.Len(t, comments, 1)
+		assert.Equal(t, 43, comments[0].ID)
+		assert.Equal(t, mergedBody, comments[0].Body, "the terminal merged result stays as written")
+	})
+
+	t.Run("terminal merged result listed first", func(t *testing.T) {
+		fc := forge.NewFakeClient()
+		fc.AuthenticatedUser = "fullsend-bot[bot]"
+		fc.IssueComments = map[string][]forge.IssueComment{}
+		fc.IssueComments["org/repo/7"] = []forge.IssueComment{
+			{ID: 44, Body: mergedBody, Author: "fullsend-bot[bot]"},
+			{ID: 45, Body: startBody, Author: "fullsend-bot[bot]"},
+		}
+		tc := tracker.NewForgeClient(fc)
+
+		err := ReconcileOrphaned(context.Background(), tc, "org/repo", 7, "run-99", "https://ci/run/99", "abc1234def", ReasonTerminated, "", "", false, "", ReconcileOptions{})
+		require.NoError(t, err)
+
+		assert.Empty(t, fc.UpdatedComments)
+		assert.Equal(t, []int{45}, fc.DeletedComments,
+			"the orphaned start behind the terminal merged result is cleaned up too")
+		comments := fc.IssueComments["org/repo/7"]
+		require.Len(t, comments, 1)
+		assert.Equal(t, 44, comments[0].ID)
+		assert.Equal(t, mergedBody, comments[0].Body)
+	})
+
+	t.Run("jira", func(t *testing.T) {
+		jiraFake, err := tracker.NewFakeJiraClient("https://jira.example.com")
+		require.NoError(t, err)
+		ctx := context.Background()
+		marker, err := buildMarker("run-99")
+		require.NoError(t, err)
+
+		// The start comment, then the merged terminal result the killed
+		// completion wrote onto the agent's result comment: both carry
+		// the run's status property, the start non-terminal.
+		_, err = jiraFake.CreateStatusComment(ctx, "PROJ", 42, tracker.Body("🤖 Code · Started 6:43 AM UTC"), marker, false)
+		require.NoError(t, err)
+		_, err = jiraFake.CreateStatusComment(ctx, "PROJ", 42, tracker.Body("🤖 Finished Code · ✅ Success · Started 6:43 AM UTC · Ended 6:50 AM UTC\n\nAgent result"), marker, true)
+		require.NoError(t, err)
+
+		err = ReconcileOrphaned(ctx, jiraFake, "PROJ", 42, "run-99", "https://ci/run/99", "abc1234def", ReasonTerminated, "", "", false, "", ReconcileOptions{})
+		require.NoError(t, err)
+
+		comments, err := jiraFake.ListComments(ctx, "PROJ", 42)
+		require.NoError(t, err)
+		require.Len(t, comments, 1, "the stale start is deleted; only the terminal merged result remains")
+		assert.Contains(t, string(comments[0].Body), "Finished Code",
+			"the terminal merged result stays as written, never rewritten as interrupted")
+		assert.True(t, comments[0].StatusProp, "the survivor is the comment whose status property is terminal")
+	})
+}
+
 func TestReconcileOrphaned_NoMatchingComment(t *testing.T) {
 	fc := forge.NewFakeClient()
+	fc.AuthenticatedUser = "fullsend-bot[bot]"
 	tc := tracker.NewForgeClient(fc)
 
 	err := ReconcileOrphaned(context.Background(), tc, "org/repo", 7, "run-99", "https://ci/run/99", "abc1234def", ReasonTerminated, "", "", false, "", ReconcileOptions{})
@@ -683,6 +790,7 @@ func TestReconcileOrphaned_NoMatchingComment(t *testing.T) {
 
 func TestReconcileOrphaned_OnFailure_SynthesizesWhenNoMarker(t *testing.T) {
 	fc := forge.NewFakeClient()
+	fc.AuthenticatedUser = "fullsend-bot[bot]"
 	tc := tracker.NewForgeClient(fc)
 	setNow(t, time.Date(2026, 6, 3, 14, 0, 0, 0, time.UTC))
 
@@ -702,6 +810,7 @@ func TestReconcileOrphaned_OnFailure_SynthesizesWhenNoMarker(t *testing.T) {
 
 func TestReconcileOrphaned_OnFailure_NoSynthesisWhenMarkerExists(t *testing.T) {
 	fc := forge.NewFakeClient()
+	fc.AuthenticatedUser = "fullsend-bot[bot]"
 	fc.IssueComments = map[string][]forge.IssueComment{}
 	setNow(t, time.Date(2026, 6, 3, 14, 0, 0, 0, time.UTC))
 
@@ -724,6 +833,7 @@ func TestReconcileOrphaned_OnFailure_NoSynthesisWhenMarkerExists(t *testing.T) {
 
 func TestReconcileOrphaned_EnabledMode_NoSynthesisWhenNoMarker(t *testing.T) {
 	fc := forge.NewFakeClient()
+	fc.AuthenticatedUser = "fullsend-bot[bot]"
 	tc := tracker.NewForgeClient(fc)
 
 	err := ReconcileOrphaned(context.Background(), tc, "org/repo", 7, "run-99", "https://ci/run/99", "abc1234def", ReasonTerminated, "", "", false, "", ReconcileOptions{})
@@ -734,6 +844,7 @@ func TestReconcileOrphaned_EnabledMode_NoSynthesisWhenNoMarker(t *testing.T) {
 
 func TestReconcileOrphaned_EnabledMode_NoSynthesisWhenJobSucceeded(t *testing.T) {
 	fc := forge.NewFakeClient()
+	fc.AuthenticatedUser = "fullsend-bot[bot]"
 	tc := tracker.NewForgeClient(fc)
 
 	err := ReconcileOrphaned(context.Background(), tc, "org/repo", 7, "run-99", "https://ci/run/99", "abc1234def", ReasonTerminated, "enabled", "success", false, "", ReconcileOptions{})
@@ -744,6 +855,7 @@ func TestReconcileOrphaned_EnabledMode_NoSynthesisWhenJobSucceeded(t *testing.T)
 
 func TestReconcileOrphaned_EnabledMode_SynthesizesOnFailureWithNoMarker(t *testing.T) {
 	fc := forge.NewFakeClient()
+	fc.AuthenticatedUser = "fullsend-bot[bot]"
 	tc := tracker.NewForgeClient(fc)
 	setNow(t, time.Date(2026, 6, 3, 14, 0, 0, 0, time.UTC))
 
@@ -763,6 +875,7 @@ func TestReconcileOrphaned_EnabledMode_SynthesizesOnFailureWithNoMarker(t *testi
 
 func TestReconcileOrphaned_EnabledMode_SynthesizesOnCancelledWithNoMarker(t *testing.T) {
 	fc := forge.NewFakeClient()
+	fc.AuthenticatedUser = "fullsend-bot[bot]"
 	tc := tracker.NewForgeClient(fc)
 	setNow(t, time.Date(2026, 6, 3, 14, 0, 0, 0, time.UTC))
 
@@ -776,6 +889,7 @@ func TestReconcileOrphaned_EnabledMode_SynthesizesOnCancelledWithNoMarker(t *tes
 
 func TestReconcileOrphaned_DisabledMode_NoSynthesisEvenOnFailure(t *testing.T) {
 	fc := forge.NewFakeClient()
+	fc.AuthenticatedUser = "fullsend-bot[bot]"
 	tc := tracker.NewForgeClient(fc)
 
 	err := ReconcileOrphaned(context.Background(), tc, "org/repo", 7, "run-99", "https://ci/run/99", "abc1234def", ReasonTerminated, "disabled", "failure", false, "", ReconcileOptions{})
@@ -786,6 +900,7 @@ func TestReconcileOrphaned_DisabledMode_NoSynthesisEvenOnFailure(t *testing.T) {
 
 func TestReconcileOrphaned_OnFailure_NoSynthesisWhenJobSucceeded(t *testing.T) {
 	fc := forge.NewFakeClient()
+	fc.AuthenticatedUser = "fullsend-bot[bot]"
 	tc := tracker.NewForgeClient(fc)
 
 	err := ReconcileOrphaned(context.Background(), tc, "org/repo", 7, "run-99", "https://ci/run/99", "abc1234def", ReasonTerminated, "on_failure", "success", false, "", ReconcileOptions{})
@@ -796,6 +911,7 @@ func TestReconcileOrphaned_OnFailure_NoSynthesisWhenJobSucceeded(t *testing.T) {
 
 func TestReconcileOrphaned_OnFailure_NoSynthesisWhenJobStatusEmpty(t *testing.T) {
 	fc := forge.NewFakeClient()
+	fc.AuthenticatedUser = "fullsend-bot[bot]"
 	tc := tracker.NewForgeClient(fc)
 
 	err := ReconcileOrphaned(context.Background(), tc, "org/repo", 7, "run-99", "https://ci/run/99", "abc1234def", ReasonTerminated, "on_failure", "", false, "", ReconcileOptions{})
@@ -806,6 +922,7 @@ func TestReconcileOrphaned_OnFailure_NoSynthesisWhenJobStatusEmpty(t *testing.T)
 
 func TestReconcileOrphaned_OnFailure_SynthesizesWhenSkippedEvenIfJobSucceeded(t *testing.T) {
 	fc := forge.NewFakeClient()
+	fc.AuthenticatedUser = "fullsend-bot[bot]"
 	tc := tracker.NewForgeClient(fc)
 	setNow(t, time.Date(2026, 6, 3, 14, 0, 0, 0, time.UTC))
 
@@ -826,6 +943,7 @@ func TestReconcileOrphaned_OnFailure_SynthesizesWhenSkippedEvenIfJobSucceeded(t 
 
 func TestReconcileOrphaned_OnFailure_SkippedWithRealCancellationKeepsReason(t *testing.T) {
 	fc := forge.NewFakeClient()
+	fc.AuthenticatedUser = "fullsend-bot[bot]"
 	tc := tracker.NewForgeClient(fc)
 	setNow(t, time.Date(2026, 6, 3, 14, 0, 0, 0, time.UTC))
 
@@ -840,6 +958,7 @@ func TestReconcileOrphaned_OnFailure_SkippedWithRealCancellationKeepsReason(t *t
 
 func TestReconcileOrphaned_EnabledMode_NoSynthesisWhenSkippedButNotOnFailure(t *testing.T) {
 	fc := forge.NewFakeClient()
+	fc.AuthenticatedUser = "fullsend-bot[bot]"
 	tc := tracker.NewForgeClient(fc)
 
 	err := ReconcileOrphaned(context.Background(), tc, "org/repo", 7, "run-99", "https://ci/run/99", "abc1234def", ReasonTerminated, "", "success", true, "", ReconcileOptions{})
@@ -849,6 +968,7 @@ func TestReconcileOrphaned_EnabledMode_NoSynthesisWhenSkippedButNotOnFailure(t *
 
 func TestReconcileOrphaned_SynthesizedComment_UsesAgentDescription(t *testing.T) {
 	fc := forge.NewFakeClient()
+	fc.AuthenticatedUser = "fullsend-bot[bot]"
 	tc := tracker.NewForgeClient(fc)
 	setNow(t, time.Date(2026, 6, 3, 14, 0, 0, 0, time.UTC))
 
@@ -862,6 +982,7 @@ func TestReconcileOrphaned_SynthesizedComment_UsesAgentDescription(t *testing.T)
 
 func TestReconcileOrphaned_DifferentRunID(t *testing.T) {
 	fc := forge.NewFakeClient()
+	fc.AuthenticatedUser = "fullsend-bot[bot]"
 	fc.IssueComments = map[string][]forge.IssueComment{}
 
 	fc.IssueComments["org/repo/7"] = []forge.IssueComment{
@@ -881,6 +1002,7 @@ func TestReconcileOrphaned_DifferentRunID(t *testing.T) {
 
 func TestReconcileOrphaned_ListError(t *testing.T) {
 	fc := forge.NewFakeClient()
+	fc.AuthenticatedUser = "fullsend-bot[bot]"
 	fc.Errors = map[string]error{"ListIssueComments": fmt.Errorf("api error")}
 
 	tc := tracker.NewForgeClient(fc)
@@ -891,6 +1013,7 @@ func TestReconcileOrphaned_ListError(t *testing.T) {
 
 func TestReconcileOrphaned_NoURLOrSHA(t *testing.T) {
 	fc := forge.NewFakeClient()
+	fc.AuthenticatedUser = "fullsend-bot[bot]"
 	fc.IssueComments = map[string][]forge.IssueComment{}
 	setNow(t, time.Date(2026, 6, 3, 7, 12, 0, 0, time.UTC))
 
@@ -918,6 +1041,7 @@ func TestReconcileOrphaned_NoURLOrSHA(t *testing.T) {
 
 func TestReconcileOrphaned_SkipsAlreadyInterrupted(t *testing.T) {
 	fc := forge.NewFakeClient()
+	fc.AuthenticatedUser = "fullsend-bot[bot]"
 	fc.IssueComments = map[string][]forge.IssueComment{}
 
 	fc.IssueComments["org/repo/7"] = []forge.IssueComment{
@@ -937,6 +1061,7 @@ func TestReconcileOrphaned_SkipsAlreadyInterrupted(t *testing.T) {
 
 func TestReconcileOrphaned_UpdateError(t *testing.T) {
 	fc := forge.NewFakeClient()
+	fc.AuthenticatedUser = "fullsend-bot[bot]"
 	fc.IssueComments = map[string][]forge.IssueComment{}
 
 	fc.IssueComments["org/repo/7"] = []forge.IssueComment{
@@ -1021,6 +1146,7 @@ func TestPostCompletion_AnalyzeTimelineError_UpdatesStartInPlace(t *testing.T) {
 
 func TestReconcileOrphaned_CancelledReason(t *testing.T) {
 	fc := forge.NewFakeClient()
+	fc.AuthenticatedUser = "fullsend-bot[bot]"
 	fc.IssueComments = map[string][]forge.IssueComment{}
 	setNow(t, time.Date(2026, 6, 3, 14, 47, 0, 0, time.UTC))
 
@@ -1047,6 +1173,7 @@ func TestReconcileOrphaned_CancelledReason(t *testing.T) {
 
 func TestReconcileOrphaned_CancelledReviewIdentifiesCancelledCommit(t *testing.T) {
 	fc := forge.NewFakeClient()
+	fc.AuthenticatedUser = "fullsend-bot[bot]"
 	fc.IssueComments = map[string][]forge.IssueComment{
 		"org/repo/7": {{
 			ID:     42,
@@ -1069,6 +1196,7 @@ func TestReconcileOrphaned_CancelledReviewIdentifiesCancelledCommit(t *testing.T
 
 func TestReconcileOrphaned_CancelledNonReviewDoesNotUseDescriptionAsRole(t *testing.T) {
 	fc := forge.NewFakeClient()
+	fc.AuthenticatedUser = "fullsend-bot[bot]"
 	fc.IssueComments = map[string][]forge.IssueComment{
 		"org/repo/7": {{
 			ID:     42,
@@ -1086,6 +1214,7 @@ func TestReconcileOrphaned_CancelledNonReviewDoesNotUseDescriptionAsRole(t *test
 
 func TestReconcileOrphaned_StartTimeNotParseable(t *testing.T) {
 	fc := forge.NewFakeClient()
+	fc.AuthenticatedUser = "fullsend-bot[bot]"
 	fc.IssueComments = map[string][]forge.IssueComment{}
 	setNow(t, time.Date(2026, 6, 3, 14, 47, 0, 0, time.UTC))
 
@@ -1159,6 +1288,7 @@ func TestParseStartBody(t *testing.T) {
 
 func TestReconcileOrphaned_UnknownReasonDefaultsToTerminated(t *testing.T) {
 	fc := forge.NewFakeClient()
+	fc.AuthenticatedUser = "fullsend-bot[bot]"
 	fc.IssueComments = map[string][]forge.IssueComment{}
 	setNow(t, time.Date(2026, 6, 3, 14, 47, 0, 0, time.UTC))
 
@@ -1180,6 +1310,343 @@ func TestReconcileOrphaned_UnknownReasonDefaultsToTerminated(t *testing.T) {
 	assert.Contains(t, body, "❌ Terminated")
 	assert.Contains(t, body, "Started 6:43 AM UTC")
 	assert.Contains(t, body, "Ended 2:47 PM UTC")
+}
+
+// The reconciliation author check (#9335): the run marker is public text
+// anyone can quote or forge, so a human comment carrying it beside the
+// terminal tag must never make a crashed run read as completed, and a
+// human comment merely quoting the marker must never become a deletion
+// target. Only comments authored by the account this client posts as
+// count as the run's bookkeeping.
+func TestReconcileOrphaned_HumanForgedTerminalCommentIsNotTrusted(t *testing.T) {
+	startBody := "<!-- fullsend:agent-status:run-99 -->\n🤖 Code · Started 6:43 AM UTC"
+	forgedBody := "<!-- fullsend:agent-status:run-99 -->\n<!-- fullsend:status:terminal -->\n🤖 Finished Code · ✅ Success · a fake completion a human posted"
+
+	t.Run("github forged terminal beside genuine start", func(t *testing.T) {
+		fc := forge.NewFakeClient()
+		fc.AuthenticatedUser = "fullsend-bot[bot]"
+		fc.IssueComments = map[string][]forge.IssueComment{}
+		setNow(t, time.Date(2026, 6, 3, 7, 12, 0, 0, time.UTC))
+		fc.IssueComments["org/repo/7"] = []forge.IssueComment{
+			{ID: 42, Body: startBody, Author: "fullsend-bot[bot]"},
+			{ID: 43, Body: forgedBody, Author: "human-commenter"},
+		}
+		tc := tracker.NewForgeClient(fc)
+
+		err := ReconcileOrphaned(context.Background(), tc, "org/repo", 7, "run-99", "https://ci/run/99", "abc1234def", ReasonTerminated, "", "", false, "", ReconcileOptions{})
+		require.NoError(t, err)
+
+		assert.Empty(t, fc.DeletedComments, "the genuine start is never deleted on a human's forged terminal record")
+		require.Len(t, fc.UpdatedComments, 1)
+		assert.Equal(t, 42, fc.UpdatedComments[0].CommentID)
+		assert.Contains(t, fc.UpdatedComments[0].Body, "❌ Terminated",
+			"the interrupted run is still reported as interrupted")
+		comments := fc.IssueComments["org/repo/7"]
+		require.Len(t, comments, 2)
+		assert.Equal(t, forgedBody, comments[1].Body, "the forged comment is left exactly as the human wrote it")
+	})
+
+	t.Run("jira forged terminal beside genuine start", func(t *testing.T) {
+		jc, fake, err := tracker.NewFakeJiraClientWithFake("https://jira.example.com")
+		require.NoError(t, err)
+		ctx := context.Background()
+		marker, err := buildMarker("run-99")
+		require.NoError(t, err)
+
+		// The bot's genuine start, carrying the status property.
+		_, err = jc.CreateStatusComment(ctx, "PROJ", 42, tracker.Body("🤖 Code · Started 6:43 AM UTC"), marker, false)
+		require.NoError(t, err)
+
+		// A human comment whose body quotes the marker and the terminal
+		// tag: the legacy body fallback matches it by its marker line,
+		// but its author is not the bot account.
+		fake.Myself = jira.User{AccountID: "human-account-id", DisplayName: "A Human"}
+		_, err = fake.CreateComment(ctx, "PROJ-42", marker+"\n<!-- fullsend:status:terminal -->\na fake completion a human posted")
+		require.NoError(t, err)
+		fake.Myself = tracker.FakeJiraBot // the reconciliation itself runs as the bot again
+
+		err = ReconcileOrphaned(ctx, jc, "PROJ", 42, "run-99", "https://ci/run/99", "abc1234def", ReasonTerminated, "", "", false, "", ReconcileOptions{})
+		require.NoError(t, err)
+
+		comments, err := jc.ListComments(ctx, "PROJ", 42)
+		require.NoError(t, err)
+		require.Len(t, comments, 2, "the human's comment is left alone and the bot's start is finalized in place")
+		assert.Contains(t, string(comments[0].Body), "Terminated",
+			"the interrupted run is still reported as interrupted")
+		assert.Contains(t, string(comments[1].Body), "a fake completion a human posted",
+			"the forged comment is left exactly as the human wrote it")
+		assert.True(t, comments[0].StatusProp, "the finalized comment is the bot's start")
+	})
+
+	t.Run("jira human-edited bot terminal comment is not trusted", func(t *testing.T) {
+		jc, fake, err := tracker.NewFakeJiraClientWithFake("https://jira.example.com")
+		require.NoError(t, err)
+		ctx := context.Background()
+		marker, err := buildMarker("run-99")
+		require.NoError(t, err)
+
+		// The bot's genuine terminal result, then its genuine start: a
+		// run that completed. A human with Edit All Comments then edited
+		// the bot's terminal comment, so its last editor is a foreign
+		// account and the comment is no longer the run's bookkeeping.
+		_, err = jc.CreateStatusComment(ctx, "PROJ", 42, tracker.Body("🤖 Finished Code · ✅ Success · Started 6:43 AM UTC · Ended 6:50 AM UTC\n\nAgent result"), marker, true)
+		require.NoError(t, err)
+		_, err = jc.CreateStatusComment(ctx, "PROJ", 42, tracker.Body("🤖 Code · Started 6:43 AM UTC"), marker, false)
+		require.NoError(t, err)
+		fake.Comments["PROJ-42"][0].UpdateAuthor = jira.User{AccountID: "human-editor", DisplayName: "A Human"}
+
+		err = ReconcileOrphaned(ctx, jc, "PROJ", 42, "run-99", "https://ci/run/99", "abc1234def", ReasonTerminated, "", "", false, "", ReconcileOptions{})
+		require.NoError(t, err)
+
+		comments, err := jc.ListComments(ctx, "PROJ", 42)
+		require.NoError(t, err)
+		require.Len(t, comments, 2, "the human-edited terminal comment is neither deleted nor rewritten")
+		assert.Contains(t, string(comments[0].Body), "Finished Code",
+			"the edited terminal comment keeps its posted body: a foreign last editor disqualifies it")
+		assert.Contains(t, string(comments[1].Body), "Terminated",
+			"the run is still reported as interrupted: the edited terminal record is not trusted")
+		assert.True(t, comments[1].StatusProp, "the finalized comment is the bot's start")
+	})
+
+	t.Run("unresolved identity fails closed", func(t *testing.T) {
+		fc := forge.NewFakeClient()
+		fc.AuthenticatedUser = "" // the authenticated user resolves to nothing
+		fc.IssueComments = map[string][]forge.IssueComment{}
+		fc.IssueComments["org/repo/7"] = []forge.IssueComment{
+			{ID: 42, Body: startBody, Author: "fullsend-bot[bot]"},
+		}
+		tc := tracker.NewForgeClient(fc)
+
+		err := ReconcileOrphaned(context.Background(), tc, "org/repo", 7, "run-99", "https://ci/run/99", "abc1234def", ReasonTerminated, "", "", false, "", ReconcileOptions{})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "empty login")
+		assert.Empty(t, fc.UpdatedComments, "nothing is trusted, rewritten or deleted when the identity is unresolved")
+		assert.Empty(t, fc.DeletedComments)
+	})
+}
+
+// A human comment that merely quotes the run marker is never picked for
+// deletion as a stale start (#9335): with a genuine terminal record from
+// the bot present, only the bot's own stale start is cleaned up.
+func TestReconcileOrphaned_QuotedMarkerCommentIsNotADeletionTarget(t *testing.T) {
+	fc := forge.NewFakeClient()
+	fc.AuthenticatedUser = "fullsend-bot[bot]"
+	fc.IssueComments = map[string][]forge.IssueComment{}
+	startBody := "<!-- fullsend:agent-status:run-99 -->\n🤖 Code · Started 6:43 AM UTC"
+	mergedBody := "<!-- fullsend:agent-status:run-99 -->\n<!-- fullsend:status:terminal -->\n🤖 Finished Code · ✅ Success · Started 6:43 AM UTC · Ended 6:50 AM UTC\n\nAgent result"
+	quotedBody := "the run marker <!-- fullsend:agent-status:run-99 --> appeared in my build log, what is it?"
+	fc.IssueComments["org/repo/7"] = []forge.IssueComment{
+		{ID: 41, Body: startBody, Author: "fullsend-bot[bot]"},
+		{ID: 42, Body: quotedBody, Author: "human-commenter"},
+		{ID: 43, Body: mergedBody, Author: "fullsend-bot[bot]"},
+	}
+	tc := tracker.NewForgeClient(fc)
+
+	err := ReconcileOrphaned(context.Background(), tc, "org/repo", 7, "run-99", "https://ci/run/99", "abc1234def", ReasonTerminated, "", "", false, "", ReconcileOptions{})
+	require.NoError(t, err)
+
+	assert.Empty(t, fc.UpdatedComments, "a run whose merged result is terminal is never rewritten as interrupted")
+	assert.Equal(t, []int{41}, fc.DeletedComments, "only the bot's own stale start is deleted")
+	comments := fc.IssueComments["org/repo/7"]
+	require.Len(t, comments, 2)
+	assert.Equal(t, quotedBody, comments[0].Body, "the human's quoting comment survives untouched")
+	assert.Equal(t, mergedBody, comments[1].Body)
+}
+
+// The body-based status recognition is anchored (#9335): a bot-authored
+// result posted around the CLI doors — the agents repo's raw gh post
+// scripts — can quote the current run's live marker and the terminal tag
+// anywhere below its runner-owned opening, and the unanchored scan used
+// to read that quote as a terminal record, deleting the genuine start
+// comment of a crashed run instead of reporting it interrupted. The
+// match requires the exact run marker as the body's complete first line
+// and the terminal tag inside the opening, matching nextwork's parser
+// and the Jira property leg.
+func TestReconcileOrphaned_QuotedLiveMarkersBelowOpeningNotTrusted(t *testing.T) {
+	startBody := "<!-- fullsend:agent-status:run-99 -->\n🤖 Code · Started 6:43 AM UTC"
+	// A bot-authored agent result quoting the run's live marker and the
+	// terminal tag in its agent text: the injection premise. Both
+	// markers sit below the runner-owned opening (the text before the
+	// first blank line), where no door writes them.
+	quotedBody := "**Code report**\n\nthe run posted <!-- fullsend:agent-status:run-99 --> and <!-- fullsend:status:terminal --> inside its result text"
+
+	t.Run("github quoted terminal record beside genuine start", func(t *testing.T) {
+		fc := forge.NewFakeClient()
+		fc.AuthenticatedUser = "fullsend-bot[bot]"
+		fc.IssueComments = map[string][]forge.IssueComment{}
+		setNow(t, time.Date(2026, 6, 3, 7, 12, 0, 0, time.UTC))
+		fc.IssueComments["org/repo/7"] = []forge.IssueComment{
+			{ID: 42, Body: startBody, Author: "fullsend-bot[bot]"},
+			{ID: 43, Body: quotedBody, Author: "fullsend-bot[bot]"},
+		}
+		tc := tracker.NewForgeClient(fc)
+
+		err := ReconcileOrphaned(context.Background(), tc, "org/repo", 7, "run-99", "https://ci/run/99", "abc1234def", ReasonTerminated, "", "", false, "", ReconcileOptions{})
+		require.NoError(t, err)
+
+		// The quote supplied no terminal record: the genuine start is
+		// finalized as interrupted, never deleted as a stale start, and
+		// the quoting result is neither a rewrite nor a deletion
+		// target.
+		assert.Empty(t, fc.DeletedComments, "the genuine start is never deleted on a quoted terminal record")
+		require.Len(t, fc.UpdatedComments, 1)
+		assert.Equal(t, 42, fc.UpdatedComments[0].CommentID)
+		assert.Contains(t, fc.UpdatedComments[0].Body, "❌ Terminated",
+			"the interrupted run is still reported as interrupted")
+		comments := fc.IssueComments["org/repo/7"]
+		require.Len(t, comments, 2)
+		assert.Equal(t, quotedBody, comments[1].Body, "the quoting result is left exactly as the agent posted it")
+	})
+
+	t.Run("github genuine terminal record with quoted markers below the opening", func(t *testing.T) {
+		// The anchoring must not break the genuine path: a merged result
+		// carries the marker as its first line and the terminal tag
+		// inside its opening, and quotes below the opening change
+		// nothing.
+		mergedBody := "<!-- fullsend:agent-status:run-99 -->\n<!-- fullsend:status:terminal -->\n🤖 Finished Code · ✅ Success · Started 6:43 AM UTC · Ended 6:50 AM UTC\n\nAgent result quoting <!-- fullsend:agent-status:run-99 --> and <!-- fullsend:status:terminal --> in its text"
+		fc := forge.NewFakeClient()
+		fc.AuthenticatedUser = "fullsend-bot[bot]"
+		fc.IssueComments = map[string][]forge.IssueComment{}
+		setNow(t, time.Date(2026, 6, 3, 7, 12, 0, 0, time.UTC))
+		fc.IssueComments["org/repo/7"] = []forge.IssueComment{
+			{ID: 41, Body: startBody, Author: "fullsend-bot[bot]"},
+			{ID: 43, Body: mergedBody, Author: "fullsend-bot[bot]"},
+		}
+		tc := tracker.NewForgeClient(fc)
+
+		err := ReconcileOrphaned(context.Background(), tc, "org/repo", 7, "run-99", "https://ci/run/99", "abc1234def", ReasonTerminated, "", "", false, "", ReconcileOptions{})
+		require.NoError(t, err)
+
+		assert.Empty(t, fc.UpdatedComments, "a run whose merged result is terminal is never rewritten as interrupted")
+		assert.Equal(t, []int{41}, fc.DeletedComments, "the bot's own stale start is still cleaned up")
+		assert.Equal(t, mergedBody, fc.IssueComments["org/repo/7"][0].Body)
+	})
+
+	t.Run("client naming no identity fails closed", func(t *testing.T) {
+		// authenticatedMatches' fail-closed branch: a tracker that names
+		// no authenticated identity — neither tracker.
+		// CommentAuthorIdentity nor authenticatedLoginResolver — must
+		// stop reconciliation before any comment is trusted, rewritten
+		// or deleted, pinning the type-assertion order (#9335).
+		fc := forge.NewFakeClient()
+		fc.AuthenticatedUser = "fullsend-bot[bot]"
+		fc.IssueComments = map[string][]forge.IssueComment{}
+		fc.IssueComments["org/repo/7"] = []forge.IssueComment{
+			{ID: 42, Body: startBody, Author: "fullsend-bot[bot]"},
+		}
+		comments, err := tracker.NewForgeClient(fc).ListComments(context.Background(), "org/repo", 7)
+		require.NoError(t, err)
+		stub := &listOnlyNoIdentityClient{comments: comments}
+
+		err = ReconcileOrphaned(context.Background(), stub, "org/repo", 7, "run-99", "https://ci/run/99", "abc1234def", ReasonTerminated, "", "", false, "", ReconcileOptions{})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "cannot name the authenticated account")
+		assert.Empty(t, stub.writes, "nothing is trusted, rewritten or deleted when the tracker names no identity")
+	})
+}
+
+// listOnlyNoIdentityClient implements tracker.Client's comment half
+// only and names no authenticated identity — neither tracker.
+// CommentAuthorIdentity nor authenticatedLoginResolver — so
+// authenticatedMatches takes its fail-closed branch (#9335).
+type listOnlyNoIdentityClient struct {
+	tracker.Client
+	comments []tracker.Comment
+	writes   []string
+}
+
+func (c *listOnlyNoIdentityClient) ListComments(ctx context.Context, project string, number int) ([]tracker.Comment, error) {
+	return c.comments, nil
+}
+
+func (c *listOnlyNoIdentityClient) UpdateComment(ctx context.Context, project string, number int, commentID string, body tracker.Body) error {
+	c.writes = append(c.writes, "update:"+commentID)
+	return nil
+}
+
+func (c *listOnlyNoIdentityClient) DeleteComment(ctx context.Context, project string, number int, commentID string) error {
+	c.writes = append(c.writes, "delete:"+commentID)
+	return nil
+}
+
+// A workflow re-run keeps its run ID, so both attempts share one status
+// marker (#9335): when the first attempt already completed and the
+// re-run is killed, its start comment is newer than every terminal
+// record and is finalized as interrupted in place — the attempt keeps
+// its record — instead of being deleted as a stale start.
+func TestReconcileOrphaned_NewerStartUnderSameMarkerIsFinalizedNotDeleted(t *testing.T) {
+	startBody := "<!-- fullsend:agent-status:run-99 -->\n🤖 Code · Started 8:11 AM UTC"
+	mergedBody := "<!-- fullsend:agent-status:run-99 -->\n<!-- fullsend:status:terminal -->\n🤖 Finished Code · ✅ Success · Started 6:43 AM UTC · Ended 6:50 AM UTC\n\nAgent result"
+
+	t.Run("github re-run start newer than the terminal record", func(t *testing.T) {
+		fc := forge.NewFakeClient()
+		fc.AuthenticatedUser = "fullsend-bot[bot]"
+		fc.IssueComments = map[string][]forge.IssueComment{}
+		setNow(t, time.Date(2026, 6, 3, 9, 30, 0, 0, time.UTC))
+		fc.IssueComments["org/repo/7"] = []forge.IssueComment{
+			{ID: 42, Body: mergedBody, Author: "fullsend-bot[bot]", CreatedAt: "2026-06-03T06:50:00Z"},
+			{ID: 43, Body: startBody, Author: "fullsend-bot[bot]", CreatedAt: "2026-06-03T08:11:00Z"},
+		}
+		tc := tracker.NewForgeClient(fc)
+
+		err := ReconcileOrphaned(context.Background(), tc, "org/repo", 7, "run-99", "https://ci/run/99", "abc1234def", ReasonTerminated, "", "", false, "", ReconcileOptions{})
+		require.NoError(t, err)
+
+		assert.Empty(t, fc.DeletedComments, "the re-run attempt's start is never deleted")
+		require.Len(t, fc.UpdatedComments, 1)
+		assert.Equal(t, 43, fc.UpdatedComments[0].CommentID,
+			"the newer start is finalized in place, keeping the killed attempt's record")
+		assert.Contains(t, fc.UpdatedComments[0].Body, "❌ Terminated")
+		assert.Contains(t, fc.UpdatedComments[0].Body, "Started 8:11 AM UTC")
+		comments := fc.IssueComments["org/repo/7"]
+		require.Len(t, comments, 2)
+		assert.Equal(t, mergedBody, comments[0].Body, "the first attempt's terminal result stays as written")
+	})
+
+	t.Run("start older than the terminal record is still deleted", func(t *testing.T) {
+		fc := forge.NewFakeClient()
+		fc.AuthenticatedUser = "fullsend-bot[bot]"
+		fc.IssueComments = map[string][]forge.IssueComment{}
+		fc.IssueComments["org/repo/7"] = []forge.IssueComment{
+			{ID: 42, Body: startBody, Author: "fullsend-bot[bot]", CreatedAt: "2026-06-03T06:43:00Z"},
+			{ID: 43, Body: mergedBody, Author: "fullsend-bot[bot]", CreatedAt: "2026-06-03T06:50:00Z"},
+		}
+		tc := tracker.NewForgeClient(fc)
+
+		err := ReconcileOrphaned(context.Background(), tc, "org/repo", 7, "run-99", "https://ci/run/99", "abc1234def", ReasonTerminated, "", "", false, "", ReconcileOptions{})
+		require.NoError(t, err)
+
+		assert.Empty(t, fc.UpdatedComments)
+		assert.Equal(t, []int{42}, fc.DeletedComments,
+			"a start older than the terminal write is the same attempt's stale start, deleted as before")
+	})
+
+	t.Run("jira re-run start newer than the terminal record", func(t *testing.T) {
+		jc, fake, err := tracker.NewFakeJiraClientWithFake("https://jira.example.com")
+		require.NoError(t, err)
+		ctx := context.Background()
+		marker, err := buildMarker("run-99")
+		require.NoError(t, err)
+
+		// First attempt's terminal result, then the re-run's start: both
+		// carry the same run's status property, the start newer.
+		_, err = jc.CreateStatusComment(ctx, "PROJ", 42, tracker.Body("🤖 Finished Code · ✅ Success · Started 6:43 AM UTC · Ended 6:50 AM UTC\n\nAgent result"), marker, true)
+		require.NoError(t, err)
+		_, err = jc.CreateStatusComment(ctx, "PROJ", 42, tracker.Body("🤖 Code · Started 8:11 AM UTC"), marker, false)
+		require.NoError(t, err)
+		fake.Comments["PROJ-42"][1].Created = "2026-08-06T00:00:05.000+0000"
+
+		err = ReconcileOrphaned(ctx, jc, "PROJ", 42, "run-99", "https://ci/run/99", "abc1234def", ReasonTerminated, "", "", false, "", ReconcileOptions{})
+		require.NoError(t, err)
+
+		comments, err := jc.ListComments(ctx, "PROJ", 42)
+		require.NoError(t, err)
+		require.Len(t, comments, 2, "both comments survive: the terminal result and the finalized re-run start")
+		assert.Contains(t, string(comments[1].Body), "Terminated",
+			"the re-run's start is finalized as interrupted in place")
+		assert.Contains(t, string(comments[0].Body), "Finished Code",
+			"the first attempt's terminal result stays as written")
+	})
 }
 
 func TestClientFactory_CalledBeforePostStart(t *testing.T) {
@@ -1676,6 +2143,7 @@ func TestParagraphBreak_BetweenStatusAndMetadata(t *testing.T) {
 
 	t.Run("interrupted body", func(t *testing.T) {
 		fc := forge.NewFakeClient()
+		fc.AuthenticatedUser = "fullsend-bot[bot]"
 		fc.IssueComments = map[string][]forge.IssueComment{}
 		setNow(t, time.Date(2026, 6, 3, 7, 12, 0, 0, time.UTC))
 

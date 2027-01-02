@@ -44,6 +44,7 @@ import (
 	"github.com/fullsend-ai/fullsend/internal/harness"
 	vertexinference "github.com/fullsend-ai/fullsend/internal/inference/vertex"
 	"github.com/fullsend-ai/fullsend/internal/inference/vertexauth"
+	"github.com/fullsend-ai/fullsend/internal/marker"
 	"github.com/fullsend-ai/fullsend/internal/mintclient"
 	"github.com/fullsend-ai/fullsend/internal/mintcore"
 	"github.com/fullsend-ai/fullsend/internal/normevent"
@@ -1791,6 +1792,33 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 			printer.StepWarn("Status notifications disabled: " + notifyErr.Error())
 		} else {
 			description := titleCase(strings.ReplaceAll(agentName, "-", " "))
+			if preferred := marker.AgentResultMarker(agentName); preferred != "" {
+				// Every built-in agent whose post step posts a marked
+				// result sets its preferred result marker (#9335): of the
+				// comments the run posts, only the one carrying the
+				// agent's own marker is the merge target — the review run
+				// posts several (risk assessment, review, open threads)
+				// and merges into the review comment alone. The claim on
+				// the marker is run-affine: the posting doors carry the
+				// run's CI run ID in a separate hidden run marker beside
+				// the plain one (the Jira property stores the run-scoped
+				// form), so another interleaved run of the same bot
+				// (or another agent sharing its Jira identity)
+				// never has its result rewritten by this run. Custom
+				// agents choose their own --marker, which the runner
+				// cannot name; their runs keep the first-result rule, and
+				// timeline analysis refuses the candidates a run-scoped
+				// marker form ties to another run.
+				notifier.SetPreferredResultMarker(preferred)
+				// Every built-in agent's result comment keeps the plain
+				// marker byte-for-byte with the run ID in a separate
+				// hidden run marker beside it (<!-- fullsend:<agent>-run:<runID> -->,
+				// the review body's shape — see doorRunMarker), so the
+				// claim on the plain form is run-affine too (#9335,
+				// #10277): the notifier reads the scope from the run
+				// marker the posting door wrote beside the plain one.
+				notifier.SetRunResultMarker(tracker.RunMarkerBase(preferred))
+			}
 			if err := notifier.PostStart(ctx, description); err != nil {
 				printer.StepWarn("Failed to post start status: " + err.Error())
 			} else {
@@ -8534,11 +8562,16 @@ func setupStatusNotifierJira(notifyCfg config.StatusNotificationConfig, jc jiraC
 		return nil, err
 	}
 
-	// Prefer the CI run ID when available (e.g. GITHUB_RUN_ID) so the
-	// status-comment marker matches the value passed to reconcile-status
-	// --run-id, enabling orphan reconciliation to find the comment.
+	// Prefer the CI run ID when available so the status-comment marker
+	// matches the value passed to reconcile-status --run-id, enabling
+	// orphan reconciliation to find the comment. Derived with doorRunID
+	// — the same GITHUB_RUN_ID-then-CI_PIPELINE_ID order the posting
+	// doors scope result markers with — so the run-affine claim matches
+	// the scope the door wrote on this run's own result (#9335); a
+	// GitLab-CI Jira-source run would otherwise compare a synthetic
+	// timestamp against CI_PIPELINE_ID and never claim its own result.
 	// Fall back to a synthetic timestamp when no CI run ID is set.
-	runID := os.Getenv("GITHUB_RUN_ID")
+	runID := doorRunID(os.Getenv)
 	if runID == "" {
 		runID = fmt.Sprintf("%d", time.Now().UnixNano())
 	}

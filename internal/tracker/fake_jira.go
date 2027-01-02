@@ -43,6 +43,11 @@ type FakeJiraClient struct {
 	// the listings built on it.
 	ListCommentsError error
 
+	// CommentListCalls counts ListComments calls. Tests use it to pin
+	// that a timeline scan costs one listing for the whole pass, not one
+	// per candidate comment (#9335).
+	CommentListCalls int
+
 	CreatedBody      string
 	UpdatedIssueKey  string
 	UpdatedCommentID string
@@ -222,6 +227,7 @@ func (f *FakeJiraClient) CreateIssue(_ context.Context, in jira.CreateIssueInput
 }
 
 func (f *FakeJiraClient) ListComments(_ context.Context, issueIDOrKey string) ([]jira.Comment, error) {
+	f.CommentListCalls++
 	if f.ListCommentsError != nil {
 		return nil, f.ListCommentsError
 	}

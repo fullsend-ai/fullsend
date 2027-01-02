@@ -730,6 +730,51 @@ func TestListIssueComments_PaginationLimit(t *testing.T) {
 	assert.Equal(t, 100, pages)
 }
 
+// TestListIssueComments_SkipsSystemNotes pins the bot-authored system-note
+// exclusion (#9335): when the coder bot opens an MR that references the
+// issue, GitLab inserts a "mentioned in merge request" system note between
+// the run's start comment and its result. A system note cannot be updated,
+// so it must stay out of the listing entirely — the run's timeline then
+// sees the start and the actual result comment only, and the merge rewrites
+// the result rather than a note GitLab would refuse.
+func TestListIssueComments_SkipsSystemNotes(t *testing.T) {
+	client, mux := setupTest(t)
+	ctx := context.Background()
+
+	mux.HandleFunc("/api/v4/projects/myorg%2Fmyrepo/issues/3/notes", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(t, w, http.StatusOK, []map[string]any{
+			{
+				"id":         100,
+				"body":       "<!-- fullsend:agent-status:run-1 -->\n🤖 Code · Started 1:00 PM UTC",
+				"created_at": "2024-01-01T13:00:00Z",
+				"author":     map[string]string{"username": "fullsend-bot"},
+			},
+			{
+				"id":         101,
+				"body":       "mentioned in merge request fullsend-bot!15",
+				"created_at": "2024-01-01T13:05:00Z",
+				"system":     true,
+				"author":     map[string]string{"username": "fullsend-bot"},
+			},
+			{
+				"id":         102,
+				"body":       "<!-- fullsend:code-agent -->\n**Code result**",
+				"created_at": "2024-01-01T13:10:00Z",
+				"author":     map[string]string{"username": "fullsend-bot"},
+			},
+		})
+	})
+
+	comments, err := client.ListIssueComments(ctx, "myorg", "myrepo", 3)
+	require.NoError(t, err)
+	require.Len(t, comments, 2)
+	assert.Equal(t, 100, comments[0].ID)
+	assert.Contains(t, comments[0].Body, "fullsend:agent-status:run-1")
+	assert.Equal(t, 102, comments[1].ID)
+	assert.Contains(t, comments[1].Body, "Code result",
+		"the actual result comment is the only rewrite candidate after the start")
+}
+
 func TestCreateIssueComment(t *testing.T) {
 	client, mux := setupTest(t)
 	ctx := context.Background()
@@ -863,6 +908,176 @@ func TestUpdateNoteOnParent_RejectsInvalidParentType(t *testing.T) {
 	client, _ := setupTest(t)
 	err := client.UpdateNoteOnParent(context.Background(), "myorg", "myrepo", "snippets", 1, 1, "x")
 	require.Error(t, err)
+}
+
+// TestCompletionNotes_MR_UseKnownParentDirectly pins the #10276 fix on the
+// merge-request completion flow: completion rewrites the agent's result
+// note in place and deletes the start note, each with only the note's
+// numeric ID. Both operations must address the direct note endpoints
+// (PUT/DELETE /projects/:id/merge_requests/:iid/notes/:note_id) using the
+// parent the client learned when it created and listed the notes — no
+// project scan, which on a busy project could exhaust the finalizer
+// deadline after the update and leave the merged result next to a start
+// comment the fallback cannot finalize.
+func TestCompletionNotes_MR_UseKnownParentDirectly(t *testing.T) {
+	client, mux := setupTest(t)
+	client.noteTarget = "merge_requests"
+	ctx := context.Background()
+
+	var scans atomic.Int32
+	mux.HandleFunc("/api/v4/projects/myorg%2Fmyrepo/merge_requests", func(w http.ResponseWriter, _ *http.Request) {
+		scans.Add(1)
+	})
+
+	// One handler serves the noteable's notes collection: POST creates
+	// the start note, GET lists the timeline whose analysis drives the
+	// completion merge.
+	mux.HandleFunc("/api/v4/projects/myorg%2Fmyrepo/merge_requests/7/notes", func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodPost:
+			var body map[string]string
+			readJSONBody(t, r, &body)
+			assert.Equal(t, "started", body["body"])
+			writeJSON(t, w, http.StatusCreated, map[string]any{
+				"id":         900,
+				"body":       "started",
+				"created_at": "2026-02-01T10:00:00Z",
+				"author":     map[string]string{"username": "fullsend-bot"},
+			})
+		case http.MethodGet:
+			writeJSON(t, w, http.StatusOK, []map[string]any{
+				{"id": 900, "body": "started", "created_at": "2026-02-01T10:00:00Z", "author": map[string]string{"username": "fullsend-bot"}},
+				{"id": 901, "body": "<!-- fullsend:code-agent -->\n**Code result**", "created_at": "2026-02-01T10:05:00Z", "author": map[string]string{"username": "fullsend-bot"}},
+			})
+		default:
+			t.Errorf("unexpected %s on the notes collection", r.Method)
+		}
+	})
+
+	var updatedBodies []string
+	mux.HandleFunc("/api/v4/projects/myorg%2Fmyrepo/merge_requests/7/notes/901", func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, http.MethodPut, r.Method, "the result note must be rewritten via the direct note endpoint")
+		var body map[string]string
+		readJSONBody(t, r, &body)
+		updatedBodies = append(updatedBodies, body["body"])
+		writeJSON(t, w, http.StatusOK, map[string]any{"id": 901, "body": body["body"]})
+	})
+
+	var deleted atomic.Int32
+	mux.HandleFunc("/api/v4/projects/myorg%2Fmyrepo/merge_requests/7/notes/900", func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, http.MethodDelete, r.Method, "the start note must be removed via the direct note endpoint")
+		deleted.Add(1)
+		w.WriteHeader(http.StatusNoContent)
+	})
+
+	// The completion flow's API surface: the start note was created and
+	// the timeline listed through this client, then the result note is
+	// rewritten and the start note deleted by ID alone.
+	_, err := client.CreateIssueComment(ctx, "myorg", "myrepo", 7, "started")
+	require.NoError(t, err)
+	_, err = client.ListIssueComments(ctx, "myorg", "myrepo", 7)
+	require.NoError(t, err)
+	require.NoError(t, client.UpdateIssueComment(ctx, "myorg", "myrepo", 901, "merged result"))
+	require.NoError(t, client.DeleteIssueComment(ctx, "myorg", "myrepo", 900))
+	require.Equal(t, int32(1), deleted.Load(), "the start note must have been deleted exactly once")
+	require.Len(t, updatedBodies, 1)
+	assert.Equal(t, "merged result", updatedBodies[0])
+	assert.Zero(t, scans.Load(), "updating and deleting notes with a known parent must not scan the project")
+}
+
+// TestCompletionNotes_Issues_KnownFromCreate pins the issue-target
+// counterpart: a note this client created is updated and fetched directly
+// by ID, without listing the project's issues.
+func TestCompletionNotes_Issues_KnownFromCreate(t *testing.T) {
+	client, mux := setupTest(t)
+	ctx := context.Background()
+
+	var scans atomic.Int32
+	mux.HandleFunc("/api/v4/projects/myorg%2Fmyrepo/issues", func(w http.ResponseWriter, _ *http.Request) {
+		scans.Add(1)
+	})
+
+	mux.HandleFunc("/api/v4/projects/myorg%2Fmyrepo/issues/3/notes", func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, http.MethodPost, r.Method)
+		writeJSON(t, w, http.StatusCreated, map[string]any{
+			"id":         200,
+			"body":       "start",
+			"created_at": "2026-02-01T10:00:00Z",
+			"author":     map[string]string{"username": "fullsend-bot"},
+		})
+	})
+	var updateCount atomic.Int32
+	mux.HandleFunc("/api/v4/projects/myorg%2Fmyrepo/issues/3/notes/200", func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodPut:
+			var body map[string]string
+			readJSONBody(t, r, &body)
+			assert.Equal(t, "finalized in place", body["body"])
+			updateCount.Add(1)
+			writeJSON(t, w, http.StatusOK, map[string]any{"id": 200, "body": body["body"]})
+		case http.MethodGet:
+			writeJSON(t, w, http.StatusOK, map[string]any{
+				"id":         200,
+				"body":       "finalized in place",
+				"created_at": "2026-02-01T10:00:00Z",
+				"author":     map[string]string{"username": "fullsend-bot"},
+			})
+		default:
+			t.Errorf("unexpected %s on the note", r.Method)
+		}
+	})
+
+	_, err := client.CreateIssueComment(ctx, "myorg", "myrepo", 3, "start")
+	require.NoError(t, err)
+	require.NoError(t, client.UpdateIssueComment(ctx, "myorg", "myrepo", 200, "finalized in place"))
+	comment, err := client.GetIssueComment(ctx, "myorg", "myrepo", 200)
+	require.NoError(t, err)
+	assert.Equal(t, 200, comment.ID)
+	assert.Equal(t, int32(1), updateCount.Load())
+	assert.Zero(t, scans.Load(), "notes created by this client must be updated and fetched without scanning the project")
+}
+
+// TestUpdateIssueComment_IgnoresKnownParentOfOtherType guards the
+// note-target check in the remembered-parent lookup: a note observed on a
+// merge request (via GetNoteOnParent's caller-supplied parent, which may
+// differ from this client's noteTarget) must not leak into the
+// issues-targeted ID-only operations. The update still falls back to the
+// documented issues scan.
+func TestUpdateIssueComment_IgnoresKnownParentOfOtherType(t *testing.T) {
+	client, mux := setupTest(t) // noteTarget defaults to "issues"
+	ctx := context.Background()
+
+	var mrNoteMethods []string
+	mux.HandleFunc("/api/v4/projects/myorg%2Fmyrepo/merge_requests/7/notes/321", func(w http.ResponseWriter, r *http.Request) {
+		mrNoteMethods = append(mrNoteMethods, r.Method)
+		if r.Method == http.MethodGet {
+			writeJSON(t, w, http.StatusOK, map[string]any{
+				"id":         321,
+				"body":       "playback-current: 2",
+				"created_at": "2026-02-01T10:00:00Z",
+				"author":     map[string]string{"username": "fullsend-bot"},
+			})
+			return
+		}
+		t.Errorf("unexpected %s on the MR note: the issues-targeted update must not touch it", r.Method)
+	})
+
+	// The issues scan finds the note on issue 1.
+	mux.HandleFunc("/api/v4/projects/myorg%2Fmyrepo/issues", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(t, w, http.StatusOK, []map[string]any{{"iid": 1}})
+	})
+	handleTracked(t, mux, "/api/v4/projects/myorg%2Fmyrepo/issues/1/notes/321", func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, http.MethodPut, r.Method)
+		writeJSON(t, w, http.StatusOK, map[string]any{"id": 321, "body": "updated"})
+	})
+
+	_, err := client.GetNoteOnParent(ctx, "myorg", "myrepo", "merge_requests", 7, 321)
+	require.NoError(t, err)
+
+	err = client.UpdateIssueComment(ctx, "myorg", "myrepo", 321, "updated")
+	require.NoError(t, err)
+	require.Len(t, mrNoteMethods, 1, "only the explicit-parent GET may touch the MR note")
+	assert.Equal(t, http.MethodGet, mrNoteMethods[0])
 }
 
 func TestDeleteIssueComment(t *testing.T) {

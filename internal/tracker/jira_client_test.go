@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/fullsend-ai/fullsend/internal/config"
@@ -542,6 +543,240 @@ func TestJiraClient_UpdateStatusComment_PropertyError(t *testing.T) {
 	if !errors.Is(err, propertyErr) {
 		t.Errorf("UpdateStatusComment error = %v, want wrapped property error", err)
 	}
+	// The body update runs first, so a property failure happens after
+	// the visible body already carries the new content.
+	if fc.UpdatedBody != "finished" {
+		t.Errorf("updated body = %q, want %q (body must be written before the property)", fc.UpdatedBody, "finished")
+	}
+}
+
+// A failed body update must not tag the comment as a status comment
+// (#10275): the property write happens only after the body update
+// succeeds, so the comment keeps its previous terminal state instead of
+// being classified terminal while its visible body never changed.
+func TestJiraClient_UpdateStatusComment_BodyError_NoProperty(t *testing.T) {
+	updateErr := errors.New("update denied")
+	fc := &FakeJiraClient{UpdateError: updateErr}
+	c := newTestJiraClient(t, fc, "https://jira.example.com")
+	ctx := context.Background()
+	marker := "<!-- fullsend:agent-status:run-42 -->"
+
+	created, err := c.CreateStatusComment(ctx, "PROJ", 42, "started", marker, false)
+	if err != nil {
+		t.Fatalf("CreateStatusComment: %v", err)
+	}
+
+	err = c.UpdateStatusComment(ctx, "PROJ", 42, created.ID, "finished", marker, true)
+	if !errors.Is(err, updateErr) {
+		t.Errorf("UpdateStatusComment error = %v, want wrapped body-update error", err)
+	}
+	if fc.PropertyWrites != 0 {
+		t.Errorf("SetCommentProperty called %d times after a failed body update, want 0", fc.PropertyWrites)
+	}
+	// The comment keeps its pre-update classification: still found by
+	// marker, still non-terminal, body never rewritten.
+	found, terminal, err := c.FindStatusComment(ctx, "PROJ", 42, marker)
+	if err != nil {
+		t.Fatalf("FindStatusComment: %v", err)
+	}
+	if found == nil {
+		t.Fatal("FindStatusComment returned nil")
+	}
+	if terminal {
+		t.Error("comment is terminal after a failed body update; the property must not have been written")
+	}
+	if found.Body != "started" {
+		t.Errorf("comment body = %q, want the unchanged %q", found.Body, "started")
+	}
+}
+
+// A merged body just over jira.MaxMarkdownBytes still posts: the trim
+// keeps the status header, as much of the result as fits, the trim
+// notice, and the run-details <details> section, in that order, and the
+// result stays under the size at which MarkdownToADF rejects input
+// (#10275). The fake's UpdateComment runs the real conversion, so this
+// fails without the trim.
+func TestJiraClient_UpdateStatusComment_TrimsOverLimitMergedBody(t *testing.T) {
+	fc := &FakeJiraClient{}
+	c := newTestJiraClient(t, fc, "https://jira.example.com")
+	ctx := context.Background()
+	marker := "<!-- fullsend:agent-status:run-42 -->"
+
+	created, err := c.CreateStatusComment(ctx, "PROJ", 42, "started", marker, false)
+	if err != nil {
+		t.Fatalf("CreateStatusComment: %v", err)
+	}
+
+	const header = "🤖 Finished Triaging issue · ✅ Success · Started 12:00 PM UTC · Completed 12:05 PM UTC"
+	const details = "<details>\n<summary>Run details</summary>\n\nRun: https://ci/run/42 · commit a1b2c3d\n\n</details>"
+	// A couple hundred bytes over the 32 KiB conversion cap: the merged
+	// body must post trimmed, not fail MarkdownToADF.
+	const findings = "finding 0123456789 line one\nfinding 0123456789 line two\n\n"
+	merged := header + "\n\n" + strings.Repeat(findings, 600) + "\n\n" + details
+	if len(merged) <= jira.MaxMarkdownBytes {
+		t.Fatalf("test merged body is %d bytes, want over %d", len(merged), jira.MaxMarkdownBytes)
+	}
+
+	if err := c.UpdateStatusComment(ctx, "PROJ", 42, created.ID, Body(merged), marker, true); err != nil {
+		t.Fatalf("UpdateStatusComment with over-limit merged body: %v", err)
+	}
+	if len(fc.UpdatedBody) > jira.MaxMarkdownBytes {
+		t.Errorf("updated body is %d bytes, want <= %d", len(fc.UpdatedBody), jira.MaxMarkdownBytes)
+	}
+	if !strings.HasPrefix(fc.UpdatedBody, header+"\n") {
+		t.Errorf("updated body must keep the status header first, got:\n%.200s", fc.UpdatedBody)
+	}
+	if !strings.Contains(fc.UpdatedBody, trimmedResultNotice) {
+		t.Errorf("updated body must say the result was trimmed, got:\n%.200s...%s", fc.UpdatedBody, tailExcerpt(fc.UpdatedBody))
+	}
+	if !strings.HasSuffix(fc.UpdatedBody, details) {
+		t.Errorf("updated body must end with the run-details section, got tail:\n%s", tailExcerpt(fc.UpdatedBody))
+	}
+	if !strings.Contains(fc.UpdatedBody, "finding 0123456789 line one") {
+		t.Error("updated body lost the start of the result content; the trim must keep it from the top")
+	}
+	found, terminal, err := c.FindStatusComment(ctx, "PROJ", 42, marker)
+	if err != nil {
+		t.Fatalf("FindStatusComment: %v", err)
+	}
+	if found == nil || found.ID != created.ID {
+		t.Fatalf("status comment not found after update: %+v", found)
+	}
+	if !terminal {
+		t.Error("updated completion comment is not terminal")
+	}
+}
+
+// tailExcerpt returns the last 300 bytes of s for failure messages.
+func tailExcerpt(s string) string {
+	if len(s) > 300 {
+		return s[len(s)-300:]
+	}
+	return s
+}
+
+// The trim cut can land inside a fenced code block; the fence must be
+// closed so the trim notice and run-details tail render outside it. The
+// closer's bytes count against the cap like any other kept byte, so the
+// assembled body must fit for every header alignment — a cut that lands
+// exactly on a line boundary is the alignment that used to leave the
+// body len(closer) bytes over, and the padding cases shift the header
+// (and so the cut) across several alignments.
+func TestJiraClient_UpdateStatusComment_TrimsOverLimitBodyInsideFence(t *testing.T) {
+	for _, pad := range []string{"", "xx", "xxxx", "xxxxxx", "xxxxxxx", "xxxxxxxx", "xxxxxxxxx"} {
+		t.Run(fmt.Sprintf("header pad %d", len(pad)), func(t *testing.T) {
+			fc := &FakeJiraClient{}
+			c := newTestJiraClient(t, fc, "https://jira.example.com")
+			ctx := context.Background()
+			marker := "<!-- fullsend:agent-status:run-42 -->"
+
+			created, err := c.CreateStatusComment(ctx, "PROJ", 42, "started", marker, false)
+			if err != nil {
+				t.Fatalf("CreateStatusComment: %v", err)
+			}
+
+			header := "🤖 Finished Triaging issue · ✅ Success · Started 12:00 PM UTC · Completed 12:05 PM UTC" + pad
+			const details = "<details>\n<summary>Run details</summary>\n\nRun: https://ci/run/42 · commit a1b2c3d\n\n</details>"
+			// An open code fence running past the trim's cut point: the trimmed
+			// body must close it so the notice and details aren't swallowed
+			// into the code block.
+			fenced := "```bash\n" + strings.Repeat("late line abcdefgh\n", 1800)
+			merged := header + "\n\n" + fenced + "\n\n" + details
+			if len(merged) <= jira.MaxMarkdownBytes {
+				t.Fatalf("test merged body is %d bytes, want over %d", len(merged), jira.MaxMarkdownBytes)
+			}
+
+			if err := c.UpdateStatusComment(ctx, "PROJ", 42, created.ID, Body(merged), marker, true); err != nil {
+				t.Fatalf("UpdateStatusComment with over-limit fenced body: %v", err)
+			}
+			if len(fc.UpdatedBody) > jira.MaxMarkdownBytes {
+				t.Errorf("updated body is %d bytes, want <= %d — the fence closer must fit inside the cap", len(fc.UpdatedBody), jira.MaxMarkdownBytes)
+			}
+			if !strings.Contains(fc.UpdatedBody, trimmedResultNotice) {
+				t.Errorf("updated body must say the result was trimmed, got tail:\n%s", tailExcerpt(fc.UpdatedBody))
+			}
+			if !strings.HasSuffix(fc.UpdatedBody, details) {
+				t.Errorf("updated body must end with the run-details section, got tail:\n%s", tailExcerpt(fc.UpdatedBody))
+			}
+			// The trimmed result must end with a closed fence before the notice.
+			trimmedEnd := strings.Index(fc.UpdatedBody, trimmedResultNotice)
+			if trimmedEnd < 0 {
+				t.Fatal("trim notice not found")
+			}
+			result := strings.TrimRight(fc.UpdatedBody[:trimmedEnd], "\n")
+			if !strings.HasSuffix(result, "```") {
+				t.Errorf("trimmed result must close the fence it was cut in, got tail:\n%s", tailExcerpt(result))
+			}
+		})
+	}
+}
+
+// TestFenceOpener pins the CommonMark subset the Jira size trim's fence
+// scanner promises (fenceOpener's doc comment): a run of three or more
+// backticks or tildes opens a fence, and a backtick fence's info string
+// cannot contain a backtick. The caller strips the up to three leading
+// spaces CommonMark allows before it calls in.
+func TestFenceOpener(t *testing.T) {
+	tests := []struct {
+		line string
+		ch   byte
+		run  int
+		ok   bool
+	}{
+		{"```", '`', 3, true},
+		{"```go", '`', 3, true},
+		{"````", '`', 4, true},
+		{"```bash -lc 'echo hi'", '`', 3, true},
+		{"~~~", '~', 3, true},
+		{"~~~~sh", '~', 4, true},
+		{"~~~info with a backtick `x", '~', 3, true}, // only the backtick fence forbids backticks in the info string
+		{"``", 0, 0, false},
+		{"~~", 0, 0, false},
+		{"```info`with`backticks", 0, 0, false},
+		{"text", 0, 0, false},
+		{"`", 0, 0, false},
+		{"", 0, 0, false},
+	}
+	for _, tt := range tests {
+		ch, run, ok := fenceOpener(tt.line)
+		if ch != tt.ch || run != tt.run || ok != tt.ok {
+			t.Errorf("fenceOpener(%q) = (%q, %d, %v), want (%q, %d, %v)", tt.line, ch, run, ok, tt.ch, tt.run, tt.ok)
+		}
+	}
+}
+
+// TestUnclosedFenceCloser pins the fence state machine behind the Jira
+// size trim: which body ends inside an unclosed fence, which closing
+// line closes it, and which indentation never opens or closes one
+// (unclosedFenceCloser's doc comment).
+func TestUnclosedFenceCloser(t *testing.T) {
+	tests := []struct {
+		name   string
+		body   string
+		closer string
+		open   bool
+	}{
+		{"open backtick fence", "```go\ncode", "```", true},
+		{"open tilde fence", "~~~~\ncode", "~~~~", true},
+		{"closing run of the same length closes", "```\ncode\n```", "", false},
+		{"longer closing run closes", "```\ncode\n````", "", false},
+		{"shorter closing run never closes", "````\ncode\n```", "````", true},
+		{"closing run with trailing content never closes", "```\ncode\n```x", "```", true},
+		{"wrong character never closes", "```\ncode\n~~~", "```", true},
+		{"up to three leading spaces open", "   ```\ncode", "```", true},
+		{"up to three leading spaces close", "```\ncode\n   ```", "", false},
+		{"deeper indentation never opens", "    ```\ncode", "", false},
+		{"deeper indentation never closes", "```\ncode\n    ```", "```", true},
+		{"body outside any fence", "just text", "", false},
+		{"empty body", "", "", false},
+	}
+	for _, tt := range tests {
+		closer, open := unclosedFenceCloser(tt.body)
+		if closer != tt.closer || open != tt.open {
+			t.Errorf("unclosedFenceCloser(%q) = (%q, %v), want (%q, %v) (%s)",
+				tt.body, closer, open, tt.closer, tt.open, tt.name)
+		}
+	}
 }
 
 func TestJiraClient_FindCommentByMarkerProperty(t *testing.T) {
@@ -574,6 +809,30 @@ func TestJiraClient_FindCommentByMarkerProperty(t *testing.T) {
 	notFound := c.FindCommentByMarkerProperty(jiraComments, "<!-- other -->")
 	if notFound != nil {
 		t.Errorf("FindCommentByMarkerProperty should return nil for non-matching marker, got %+v", notFound)
+	}
+}
+
+// A marker property stored in its run-scoped form (#10277,
+// "<!-- fullsend:review-agent:<runID> -->") is still found by a lookup
+// with the base marker: the property keeps the marker the posting door
+// chose, so the lookup must accept the scope without rewriting storage.
+func TestJiraClient_FindCommentByMarkerProperty_MatchesRunScopedStorage(t *testing.T) {
+	fc := &FakeJiraClient{}
+	c := newTestJiraClient(t, fc, "https://jira.example.com")
+	ctx := context.Background()
+	const base = "<!-- fullsend:review-agent -->"
+
+	_, err := c.CreateCommentWithMarker(ctx, "PROJ", 42, "content", "<!-- fullsend:review-agent:9876543210 -->")
+	if err != nil {
+		t.Fatalf("CreateCommentWithMarker: %v", err)
+	}
+	jiraComments, err := c.ListJiraComments(ctx, "PROJ", 42)
+	if err != nil {
+		t.Fatalf("ListJiraComments: %v", err)
+	}
+
+	if found := c.FindCommentByMarkerProperty(jiraComments, base); found == nil {
+		t.Fatal("FindCommentByMarkerProperty returned nil for a base lookup over run-scoped storage, want a match")
 	}
 }
 
@@ -768,6 +1027,33 @@ func TestJiraClient_AuthenticatedUser(t *testing.T) {
 	}
 }
 
+// TestJiraClient_AuthenticatedAccountID pins the identity method the
+// authorization gate asserts (tracker.CommentAuthorIdentity): the
+// account ID is returned verbatim — never the display name — an empty
+// account ID is passed through for the caller to reject, and the
+// GetMyself error surfaces unchanged.
+func TestJiraClient_AuthenticatedAccountID(t *testing.T) {
+	jc, fj, err := NewFakeJiraClientWithFake("https://acme.atlassian.net")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := jc.AuthenticatedAccountID(context.Background())
+	if err != nil || got != FakeJiraBot.AccountID {
+		t.Fatalf("AuthenticatedAccountID() = %q, %v; want the account ID, not the display name", got, err)
+	}
+
+	fj.Myself = jira.User{DisplayName: "no account id"}
+	got, err = jc.AuthenticatedAccountID(context.Background())
+	if err != nil || got != "" {
+		t.Fatalf("AuthenticatedAccountID() = %q, %v; want an empty account ID passed through for the caller to reject", got, err)
+	}
+
+	fj.MyselfError = errors.New("401")
+	if _, err := jc.AuthenticatedAccountID(context.Background()); err == nil {
+		t.Fatal("AuthenticatedAccountID() must return the GetMyself error")
+	}
+}
+
 func TestJiraClient_LinkIssues(t *testing.T) {
 	jc, fj, err := NewFakeJiraClientWithFake("https://acme.atlassian.net")
 	if err != nil {
@@ -959,4 +1245,79 @@ func TestJiraClient_RemoveIssueLabel(t *testing.T) {
 	if err := client.RemoveIssueLabel(context.Background(), "PROJ", 7, "absent"); err != nil {
 		t.Fatalf("removing an absent label sends no update, so LabelError is not reached: %v", err)
 	}
+}
+
+// Direct coverage of fitStatusBodyForJira's edge branches: bodies under
+// the limit pass through untouched, bodies with no structure to
+// preserve fail visibly rather than being corrupted, and bodies without
+// a <details> tail still trim to fit with the header first and the
+// notice last.
+func TestFitStatusBodyForJira(t *testing.T) {
+	t.Run("under limit unchanged", func(t *testing.T) {
+		body := "header line\n\nresult content\n\n<details>\nsummary\n\n</details>"
+		if got := fitStatusBodyForJira(body); got != body {
+			t.Errorf("fitStatusBodyForJira changed an under-limit body:\n%q", got)
+		}
+	})
+	t.Run("single-line over-limit body returned unchanged", func(t *testing.T) {
+		// No newline means no header to preserve; the conversion must
+		// fail downstream (and so no property write) rather than the
+		// trim corrupting the body.
+		body := strings.Repeat("x", jira.MaxMarkdownBytes+100)
+		if got := fitStatusBodyForJira(body); got != body {
+			t.Errorf("fitStatusBodyForJira trimmed a headerless body")
+		}
+	})
+	t.Run("no details section trims to header plus notice", func(t *testing.T) {
+		body := "header line\n\n" + strings.Repeat("result para\n\n", 7000)
+		got := fitStatusBodyForJira(body)
+		if len(got) > jira.MaxMarkdownBytes {
+			t.Errorf("trimmed body is %d bytes, want <= %d", len(got), jira.MaxMarkdownBytes)
+		}
+		if !strings.HasPrefix(got, "header line\n\n") {
+			t.Errorf("trimmed body must keep the header first, got:\n%.100s", got)
+		}
+		if !strings.HasSuffix(got, trimmedResultNotice) {
+			t.Errorf("trimmed body must end with the trim notice, got tail:\n%s", tailExcerpt(got))
+		}
+		if !strings.Contains(got, "result para") {
+			t.Error("trimmed body lost the start of the result content")
+		}
+	})
+	t.Run("closed fence before the cut is not re-closed", func(t *testing.T) {
+		body := "header line\n\n```bash\nshort\n```\n\n" + strings.Repeat("result para\n\n", 7000)
+		got := fitStatusBodyForJira(body)
+		trimmedEnd := strings.Index(got, trimmedResultNotice)
+		if trimmedEnd < 0 {
+			t.Fatal("trim notice not found")
+		}
+		result := strings.TrimRight(got[:trimmedEnd], "\n")
+		if strings.HasSuffix(result, "```") {
+			t.Errorf("a fence closed before the cut point must not be re-closed, got tail:\n%s", tailExcerpt(result))
+		}
+		if len(got) > jira.MaxMarkdownBytes {
+			t.Errorf("trimmed body is %d bytes, want <= %d", len(got), jira.MaxMarkdownBytes)
+		}
+	})
+	t.Run("oversized details tail is trimmed with the content", func(t *testing.T) {
+		// A body whose last <details> block cannot fit beside the
+		// header, separators and trim notice must not be preserved as
+		// the tail: preserving it kept the rebuilt comment over the
+		// cap and Jira rejected the merge (#10275's failure mode).
+		details := "<details>\n<summary>Result details</summary>\n\n" + strings.Repeat("d", jira.MaxMarkdownBytes) + "\n\n</details>"
+		body := "header line\n\n" + strings.Repeat("result para\n\n", 7000) + details
+		got := fitStatusBodyForJira(body)
+		if len(got) > jira.MaxMarkdownBytes {
+			t.Errorf("trimmed body is %d bytes, want <= %d", len(got), jira.MaxMarkdownBytes)
+		}
+		if !strings.HasPrefix(got, "header line\n\n") {
+			t.Errorf("trimmed body must keep the header first, got:\n%.100s", got)
+		}
+		if !strings.HasSuffix(got, trimmedResultNotice) {
+			t.Errorf("trimmed body must end with the trim notice, got tail:\n%s", tailExcerpt(got))
+		}
+		if strings.Contains(got, "<details>") {
+			t.Error("a details block the frame cannot carry must be trimmed with the content, not preserved as the tail")
+		}
+	})
 }

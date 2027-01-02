@@ -711,7 +711,7 @@ if [ "${STAGE}" = "review" ]; then
         2>/dev/null || echo "[]")
 
       REVIEW_NOTE=$(printf '%s' "${NOTES_PAGE}" \
-        | jq --arg bid "${BOT_ID}" '[.[] | select(.author.id == ($bid | tonumber) and (.body | contains("<!-- fullsend:review-agent -->")))] | first // empty' \
+        | jq --arg bid "${BOT_ID}" '[.[] | select(.author.id == ($bid | tonumber) and (.body | test("<!-- fullsend:review-agent(:[a-zA-Z0-9_-]+)? -->")))] | first // empty' \
         2>/dev/null || echo "")
 
       if [ -n "${REVIEW_NOTE}" ] && [ "${REVIEW_NOTE}" != "null" ]; then
@@ -907,7 +907,7 @@ if [ "${STAGE}" = "fix" ]; then
         2>/dev/null || echo "[]")
 
       REVIEW_NOTE=$(printf '%s' "${NOTES_PAGE}" \
-        | jq --arg bid "${BOT_ID}" '[.[] | select(.author.id == ($bid | tonumber) and (.body | contains("<!-- fullsend:review-agent -->")))] | first // empty' \
+        | jq --arg bid "${BOT_ID}" '[.[] | select(.author.id == ($bid | tonumber) and (.body | test("<!-- fullsend:review-agent(:[a-zA-Z0-9_-]+)? -->")))] | first // empty' \
         2>/dev/null || echo "")
 
       if [ -n "${REVIEW_NOTE}" ] && [ "${REVIEW_NOTE}" != "null" ]; then
