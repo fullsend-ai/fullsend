@@ -1,9 +1,13 @@
 package cli
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"net"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -198,6 +202,75 @@ func diagnosePreflightGitHubFailure(exitCode int, err error, output string) erro
 	}
 
 	return fmt.Errorf("GitHub API connectivity check failed (exit %d):\n%s", exitCode, output)
+}
+
+// policyDNSReasonPattern matches OpenShell's log line for a GitHub API host
+// lookup its policy DNS refused, and captures the reason code: an answer it
+// rejected (policy_dns_no_valid_address), a failed upstream query
+// (policy_dns_upstream_timeout), or a name the policy does not allow
+// (policy_dns_ineligible).
+var policyDNSReasonPattern = regexp.MustCompile(` DENIED api\.github\.com \[reason:(policy_dns_[a-z_]+)\]`)
+
+// preflightCollectLogsFn reads a sandbox's OpenShell log. Override in tests to
+// avoid running openshell.
+var preflightCollectLogsFn = sandbox.CollectLogsContext
+
+// preflightRunnerLookupFn looks a host up on the machine running fullsend.
+// Override in tests to avoid real DNS.
+var preflightRunnerLookupFn = net.DefaultResolver.LookupIPAddr
+
+// preflightEvidenceTimeout limits each of the two reads, which normally take a
+// fraction of a second. The sandbox replacement waits for them.
+const preflightEvidenceTimeout = 5 * time.Second
+
+// reportPreflightDNSEvidence logs why the sandbox could not look up the
+// GitHub API host, when err is the DNS diagnosis: OpenShell's reason codes
+// with their counts, and whether the machine running fullsend itself gets a
+// loopback or another address. gh reports every cause as the same connection
+// error, and the job log can outlive the uploaded OpenShell logs. n is the
+// number of the sandbox in this run, from 1. Call it before the sandbox is
+// deleted. It only logs, so it cannot change the outcome of the run.
+//
+// The line holds codes, counts and address classes only. It must not contain
+// errPreflightGitHubDNS's text, which the behaviour suite reads as the
+// terminal DNS failure.
+func reportPreflightDNSEvidence(ctx context.Context, sandboxName string, n int, err error, printer *ui.Printer) {
+	if !errors.Is(err, errPreflightGitHubDNS) {
+		return
+	}
+	logsCtx, cancelLogs := context.WithTimeout(ctx, preflightEvidenceTimeout)
+	defer cancelLogs()
+	reasons := "none"
+	if logs, logsErr := preflightCollectLogsFn(logsCtx, sandboxName, "sandbox"); logsErr != nil {
+		reasons = "unavailable"
+	} else if found := policyDNSReasons(logs); found != "" {
+		reasons = found
+	}
+
+	lookupCtx, cancelLookup := context.WithTimeout(ctx, preflightEvidenceTimeout)
+	defer cancelLookup()
+	answer := "none"
+	if addrs, lookupErr := preflightRunnerLookupFn(lookupCtx, "api.github.com"); lookupErr == nil && len(addrs) > 0 {
+		answer = "other"
+		if slices.ContainsFunc(addrs, func(a net.IPAddr) bool { return a.IP.IsLoopback() }) {
+			answer = "loopback"
+		}
+	}
+	printer.StepInfo(fmt.Sprintf("sandbox DNS evidence: sandbox=%d reasons=%s runner_answer=%s", n, reasons, answer))
+}
+
+// policyDNSReasons returns the reason codes in an OpenShell sandbox log with
+// how often each occurs, sorted, as "code:count,code:count".
+func policyDNSReasons(logs string) string {
+	counts := map[string]int{}
+	for _, m := range policyDNSReasonPattern.FindAllStringSubmatch(logs, -1) {
+		counts[m[1]]++
+	}
+	var out []string
+	for _, code := range slices.Sorted(maps.Keys(counts)) {
+		out = append(out, fmt.Sprintf("%s:%d", code, counts[code]))
+	}
+	return strings.Join(out, ",")
 }
 
 // isPreflightAuthOrConfigFailure reports whether output shows an HTTP
