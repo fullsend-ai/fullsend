@@ -197,12 +197,20 @@ echo "ok"
 	assert.Contains(t, string(out), "ok")
 }
 
+// unsafeGitSSLNoVerifySet matches a scaffold template that sets
+// GIT_SSL_NO_VERIFY: a shell assignment or export, a YAML mapping entry
+// (GIT_SSL_NO_VERIFY: true, an unquoted key; quoted keys are out of scope),
+// or a YAML list-form variable entry (- name: GIT_SSL_NO_VERIFY, #10545 —
+// matched wherever the entry's other keys sit, so a description line
+// between the name and the value is caught too; flow mappings and entries
+// whose name key is not the first stay outside). Not any mention: the job
+// scripts name the variable to unset it, which is the opposite of
+// disabling verification, so an unset line or a plain mention stays exempt.
+var unsafeGitSSLNoVerifySet = regexp.MustCompile(
+	`GIT_SSL_NO_VERIFY\s*[:=]|export\s+GIT_SSL_NO_VERIFY\b|-\s*name:\s*GIT_SSL_NO_VERIFY\b`)
+
 func TestGitLabTemplatesSourceTrustCIServerCABeforeNetwork(t *testing.T) {
 	scriptMarker := "trust-ci-server-ca.sh"
-	// GIT_SSL_NO_VERIFY is matched as an assignment or export (shell or
-	// YAML), not any mention: the job scripts name it to unset it, which is the
-	// opposite of disabling verification.
-	unsafeAssign := regexp.MustCompile(`GIT_SSL_NO_VERIFY\s*[:=]|export\s+GIT_SSL_NO_VERIFY\b`)
 	unsafe := []string{
 		"curl -k ",
 		"InsecureSkipVerify",
@@ -242,7 +250,7 @@ func TestGitLabTemplatesSourceTrustCIServerCABeforeNetwork(t *testing.T) {
 			for _, needle := range unsafe {
 				assert.NotContains(t, s, needle, "%s must not disable TLS verification (%q)", path, needle)
 			}
-			assert.Empty(t, unsafeAssign.FindString(s), "%s must not set GIT_SSL_NO_VERIFY", path)
+			assert.Empty(t, unsafeGitSSLNoVerifySet.FindString(s), "%s must not set GIT_SSL_NO_VERIFY in any form the matcher recognizes (assignment, export, YAML mapping, YAML list)", path)
 		})
 	}
 }

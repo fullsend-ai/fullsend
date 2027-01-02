@@ -1350,19 +1350,22 @@ reason and resource IDs.
   and `go build` also run without any CA bundle (`GIT_SSL_CAINFO`,
   `SSL_CERT_FILE`, `SSL_CERT_DIR`), TLS key log (`SSLKEYLOGFILE`), askpass
   program or token-printing Git trace setting in the job environment, and use
-  the system CA store. Runners that rely on one of these settings, such as
-  `GOTOOLCHAIN=local` on an air-gapped runner, should pin a release version
-  instead, which downloads the release binary and leaves the Go settings
-  untouched. The source build's job log names (never the values of) each setting
-  from its first two lists that the runner had set. If the source build fails,
-  the log repeats that list and points to the release-version pin.
-  Whatever `fullsend_ref` pins, every agent, poll and dispatcher job also clears
-  the Git settings that can turn off TLS verification or leak the job token; see
-  [Git settings every job clears](operations.md#git-settings-every-job-clears).
-  A managed schedule left by a previous installer credential remains eligible
-  for adoption or hand-back when its reported owner still has project
-  Maintainer access. An unknown or lower-privilege owner requires manual
-  reconciliation.
+  the system CA store. The fetch and the build also run without the
+  additional, non-token-printing Git trace settings `GIT_TRACE_PACKET` and
+  `GIT_TRACE_SETUP`, which `install-fullsend-cli.sh` drops per invocation for
+  its own git calls and `go build`. Runners that rely on one of these
+  settings, such as `GOTOOLCHAIN=local` on an air-gapped runner, should pin
+  a release version instead, which downloads the release binary and leaves
+  the Go settings untouched. The source build's job log names (never the
+  values of) each setting from its first two lists that the runner had set.
+  If the source build fails, the log repeats that list and points to the
+  release-version pin. Whatever `fullsend_ref` pins, every agent, poll and
+  dispatcher job also clears the Git settings that can turn off TLS
+  verification or leak the job token; see [Git settings every job
+  clears](operations.md#git-settings-every-job-clears). A managed schedule left
+  by a previous installer credential remains eligible for adoption or
+  hand-back when its reported owner still has project Maintainer access. An
+  unknown or lower-privilege owner requires manual reconciliation.
 - **Polling schedule ownership:** once install records the activation, it
   recreates the managed polling schedules (`fullsend slash poll`,
   `fullsend event poll`) under the trigger account, so a scheduled poll runs as
@@ -2372,6 +2375,18 @@ reports a template whose image tag does not match `gitlab.fullsend_ref` as
 content drift, and `repos install` repairs it. Templates fetched for a pin
 that predates this rendering hardcode `fullsend-runner:dev`. Install replaces
 that with the pinned release's image too.
+
+The same pin governs when a project gets scaffold changes such as the Git
+settings every job clears (see [Git settings every job
+clears](operations.md#git-settings-every-job-clears)): a project gets them
+only once `gitlab.fullsend_ref` points at a release that contains them. The
+upgrade steps: move `gitlab.fullsend_ref` to that release, re-run
+`fullsend repos install`, and merge the change the install produces. An
+install run delivers the templates of the ref `gitlab.fullsend_ref` names —
+rendered from the running CLI when the pin is that CLI's own release,
+otherwise fetched at the pin, a release tag, a branch and a SHA alike — so
+a pinned branch or SHA that already contains a change delivers it at the
+next install.
 
 For a release pin or an unset pin, the image already contains the CLI the jobs
 need. The poll and agent jobs' `before_script` runs
