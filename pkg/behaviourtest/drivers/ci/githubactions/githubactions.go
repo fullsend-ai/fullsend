@@ -48,6 +48,11 @@ const (
 	// reach a terminal state.
 	countSettlePoll = 5 * time.Second
 
+	// maxJobsRereads bounds how often the dispatch count and absence checks
+	// reread an inconclusive jobs list for a completed run. At countSettlePoll
+	// that is 30 seconds.
+	maxJobsRereads = 6
+
 	// pollMinBudget is the least wait budget a harness poll is started
 	// with. A poll that would begin with less than this is skipped, so
 	// the driver never cuts its own last poll short and then reports the
@@ -2291,15 +2296,40 @@ func (d *Driver) failedHarnessPollOnce(ctx context.Context, remaining time.Durat
 // reached a terminal conclusion — or whose job matrix has not expanded
 // yet — is polled until it completes, so an in-flight duplicate is
 // classified by its final conclusion instead of being counted while its
-// cancellation is still in progress.
+// cancellation is still in progress. A completed run whose job listing does
+// not show the matrix yet is read again, up to maxJobsRereads times, and
+// then taken as it is.
 func (d *Driver) CountHarnessDispatches(ctx context.Context, owner, repo, agent string, after time.Time) (int, error) {
+	return d.waitDispatches(ctx, owner, repo, agent, after, false)
+}
+
+// WaitForHarnessAbsence implements ci.HarnessAbsenceWaiter. It settles the
+// runs as CountHarnessDispatches does, but checks every listing it reads on
+// the way, so a job that one listing shows and a later one misses still
+// fails the wait. A cancelled job fails it too, because it can have run
+// before it was cancelled. A completed run may first list only some of its
+// matrix jobs, so reread unless an explicit empty matrix and the relevant
+// built-in stage already rule out the agent. A run that never shows its
+// matrix is inconclusive, except if it was cancelled or failed without jobs.
+func (d *Driver) WaitForHarnessAbsence(ctx context.Context, owner, repo, agent string, after time.Time) error {
+	_, err := d.waitDispatches(ctx, owner, repo, agent, after, true)
+	return err
+}
+
+// waitDispatches polls settleHarnessDispatchCount until no run is pending.
+func (d *Driver) waitDispatches(ctx context.Context, owner, repo, agent string, after time.Time, absence bool) (int, error) {
 	wd := d.deadlineFor(dispatchWait)
 	deadline := wd.at
 	completedJobs := make(map[forge.WorkflowRun][]forge.WorkflowJob)
+	rereads := make(map[runAttempt]int)
 	lastPending := -1
+	operation := fmt.Sprintf("harness %q dispatch count", agent)
+	if absence {
+		operation = fmt.Sprintf("harness %q absence check", agent)
+	}
 	for {
 		pollCtx, cancel := d.pollBound(ctx, wd)
-		count, pending, err := d.settleHarnessDispatchCount(pollCtx, owner, repo, agent, after, completedJobs)
+		count, pending, err := d.settleHarnessDispatchCount(pollCtx, owner, repo, agent, after, completedJobs, rereads, absence)
 		cancel()
 		cut := pollCutShort(ctx, pollCtx, err)
 		if cut {
@@ -2313,11 +2343,11 @@ func (d *Driver) CountHarnessDispatches(ctx context.Context, owner, repo, agent 
 		}
 		lastPending = pending
 		if cut || d.now().After(deadline) {
-			msg := fmt.Sprintf("harness %q dispatch count did not settle: %d run(s) still pending after %s",
-				agent, pending, wd.budget)
+			msg := fmt.Sprintf("%s did not settle: %d run(s) still pending after %s",
+				operation, pending, wd.budget)
 			if pending < 0 {
-				msg = fmt.Sprintf("harness %q dispatch count did not settle: the run listing did not finish within %s",
-					agent, wd.budget)
+				msg = fmt.Sprintf("%s did not settle: the run listing did not finish within %s",
+					operation, wd.budget)
 			}
 			if line := d.describeRateLimitState(); line != "" {
 				msg += "; " + line
@@ -2395,6 +2425,28 @@ func classifyJobsError(status string, err error) jobsReadOutcome {
 	}
 }
 
+// emptyHarnessMatrixDecided confirms that the dispatch job published an
+// empty matrix. The first visible matrix job can appear before its peers.
+func emptyHarnessMatrixDecided(jobs []forge.WorkflowJob) bool {
+	if harnessMatrixUnresolved(jobs) {
+		return false
+	}
+	var dispatched, matrixEmpty, matrixHasAgents bool
+	for _, job := range jobs {
+		if strings.HasSuffix(job.Name, harnessDispatchJobSuffix) {
+			dispatched = job.Status == "completed" && job.Conclusion == "success"
+		}
+		if strings.Contains(job.Name, harnessJobNameMarker) {
+			if strings.Contains(job.Name, "${{") {
+				matrixEmpty = matrixEmpty || (job.Status == "completed" && job.Conclusion == "skipped")
+			} else {
+				matrixHasAgents = true
+			}
+		}
+	}
+	return dispatched && matrixEmpty && !matrixHasAgents
+}
+
 // settleHarnessDispatchCount classifies harness runs created after the
 // trigger time into counted dispatches and pending runs. A run is pending
 // when its agent job exists but has not completed, or when the run itself
@@ -2412,7 +2464,16 @@ func classifyJobsError(status string, err error) jobsReadOutcome {
 // computing the matrix (#7957 review, third pass — mirrors
 // harnessRoundPollOnce's guard; cancelled static jobs added #7996 review;
 // success/failure built-in matches added #7996 review, second pass).
-func (d *Driver) settleHarnessDispatchCount(ctx context.Context, owner, repo, agent string, after time.Time, completedJobs map[forge.WorkflowRun][]forge.WorkflowJob) (count, pending int, err error) {
+//
+// The job listing can lag behind a run's completion, so a completed run
+// without a decisive match is pending too while its matrix is not visible.
+// rereads counts those reads per run attempt and ends that state after
+// maxJobsRereads. A nil rereads takes the first listing as final.
+//
+// With absence set, nothing is counted. A matching job that could have
+// run is an error. An unresolved matrix is only tolerated for runs that
+// ended before scheduling agent work (see WaitForHarnessAbsence).
+func (d *Driver) settleHarnessDispatchCount(ctx context.Context, owner, repo, agent string, after time.Time, completedJobs map[forge.WorkflowRun][]forge.WorkflowJob, rereads map[runAttempt]int, absence bool) (count, pending int, err error) {
 	allRuns, err := d.listHarnessRunsAfterPaginated(ctx, owner, repo, after)
 	if err != nil {
 		return 0, 0, err
@@ -2440,6 +2501,47 @@ func (d *Driver) settleHarnessDispatchCount(ctx context.Context, owner, repo, ag
 				}
 				return 0, 0, err
 			}
+		}
+		if absence {
+			builtinSkipped, builtinPending := false, false
+			for _, job := range matchingAgentJobs(jobs, agent) {
+				builtin := isBuiltinRoleMatch(job, agent)
+				switch {
+				case job.Conclusion == "skipped":
+					builtinSkipped = builtinSkipped || builtin
+				case builtin && r.Status != "completed" && job.Conclusion == "" && runUnstarted(job.Status):
+					// Route can still skip a queued built-in stage. A
+					// concrete custom matrix job is already a dispatch.
+					builtinPending = true
+				default:
+					return 0, 0, fmt.Errorf("expected harness %q not to run, but job %q found in workflow run %d", agent, job.Name, r.ID)
+				}
+			}
+			// Skip further polling once both dispatch paths are ruled out.
+			if !builtinPending && (builtinRoleJobName(agent) == "" || builtinSkipped) && emptyHarnessMatrixDecided(jobs) {
+				continue
+			}
+			if r.Status != "completed" {
+				pending++
+				continue
+			}
+			if r.Conclusion == "startup_failure" && len(jobs) == 0 {
+				continue
+			}
+			// Completion and a visible matrix peer do not establish that the
+			// job listing already shows every agent. Allow the same bounded
+			// settling window whether the matrix is missing or partly visible.
+			key := runAttempt{r.ID, r.RunAttempt}
+			if rereads[key] < maxJobsRereads {
+				rereads[key]++
+				pending++
+				continue
+			}
+			if harnessMatrixUnresolved(jobs) && r.Conclusion != "cancelled" && !(r.Conclusion == "failure" && len(jobs) == 0) {
+				return 0, 0, fmt.Errorf("cannot tell whether harness %q ran: the jobs of workflow run %d (conclusion %s) never showed the harness matrix",
+					agent, r.ID, r.Conclusion)
+			}
+			continue
 		}
 		hasJob, job := matchAgentJob(jobs, agent)
 		if !cached {
@@ -2469,6 +2571,11 @@ func (d *Driver) settleHarnessDispatchCount(ctx context.Context, owner, repo, ag
 			// job finishes expanding the matrix, so an executing run
 			// cannot be classified yet.
 			pending++
+		case rereads != nil && r.Conclusion != "cancelled" && harnessMatrixUnresolved(jobs):
+			if key := (runAttempt{r.ID, r.RunAttempt}); rereads[key] < maxJobsRereads {
+				rereads[key]++
+				pending++
+			}
 		}
 	}
 	return count, pending, nil

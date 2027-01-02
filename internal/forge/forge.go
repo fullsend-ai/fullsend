@@ -691,6 +691,9 @@ type WorkflowRun struct {
 	Conclusion string // "success", "failure", "cancelled", etc.
 	HTMLURL    string
 	CreatedAt  string
+
+	// ProviderStatus preserves the forge state when several states share one Status.
+	ProviderStatus string
 	// Path is the run's workflow file, e.g. ".github/workflows/fullsend.yaml".
 	// Only populated by ListRecentWorkflowRuns, which lists runs of every
 	// workflow; other run reads leave it empty.

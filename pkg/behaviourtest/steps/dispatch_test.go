@@ -501,6 +501,75 @@ func TestNegativeSettleDuration(t *testing.T) {
 	}
 }
 
+// A run can still be deciding what to dispatch when the fixed settle ends.
+// Its agent job is not visible yet, so checking at that moment would pass a
+// run that goes on to start the agent.
+func TestThenHarnessAgentDidNotRun_WaitsForRunsStillDeciding(t *testing.T) {
+	settled := false
+	mock := &mockCIDriver{
+		countFn: func(context.Context, string, string, string, time.Time) (int, error) {
+			settled = true
+			return 0, nil // the job was cancelled, so it is not counted
+		},
+		assertNoArtifactFn: func(context.Context, string, string, string, time.Time) error {
+			if settled {
+				return fmt.Errorf("the agent ran")
+			}
+			return nil
+		},
+	}
+	w := &world.World{CI: mock, ScenarioStart: time.Now().Add(-defaultSettleDuration)}
+	require.ErrorContains(t, thenHarnessAgentDidNotRun(w, "agent"), "the agent ran")
+}
+
+// A job the settle wait counted must fail the check even when the next
+// listing no longer shows it.
+func TestThenHarnessAgentDidNotRun_KeepsCountedDispatch(t *testing.T) {
+	mock := &mockCIDriver{
+		countFn: func(context.Context, string, string, string, time.Time) (int, error) {
+			return 1, nil
+		},
+		assertNoArtifactFn: func(context.Context, string, string, string, time.Time) error {
+			return nil
+		},
+	}
+	w := &world.World{CI: mock, ScenarioStart: time.Now().Add(-defaultSettleDuration)}
+	require.ErrorContains(t, thenHarnessAgentDidNotRun(w, "agent"), "1 run(s) dispatched it")
+}
+
+// absenceCIDriver is a driver with the optional ci.HarnessAbsenceWaiter.
+type absenceCIDriver struct {
+	mockCIDriver
+	waitFn func(agent string, after time.Time) error
+}
+
+func (d *absenceCIDriver) WaitForHarnessAbsence(_ context.Context, _, _, agent string, after time.Time) error {
+	return d.waitFn(agent, after)
+}
+
+// The mock has no count or assertion, so a call to either would panic.
+func TestThenHarnessAgentDidNotRun_UsesHarnessAbsenceWaiter(t *testing.T) {
+	start := time.Now().Add(-defaultSettleDuration)
+	for _, want := range []error{nil, fmt.Errorf("the agent ran")} {
+		w := &world.World{ScenarioStart: start, CI: &absenceCIDriver{waitFn: func(agent string, after time.Time) error {
+			assert.Equal(t, "agent", agent)
+			assert.Equal(t, start, after)
+			return want
+		}}}
+		assert.Equal(t, want, thenHarnessAgentDidNotRun(w, "agent"))
+	}
+}
+
+func TestThenHarnessAgentDidNotRun_FailsWhenRunsDoNotSettle(t *testing.T) {
+	mock := &mockCIDriver{
+		countFn: func(context.Context, string, string, string, time.Time) (int, error) {
+			return 0, fmt.Errorf("still pending")
+		},
+	}
+	w := &world.World{CI: mock, ScenarioStart: time.Now().Add(-defaultSettleDuration)}
+	require.ErrorContains(t, thenHarnessAgentDidNotRun(w, "agent"), "still pending")
+}
+
 func TestGivenCustomHarness_CommitsAgentFile(t *testing.T) {
 	scm := &fakeURLSCM{files: map[string][]byte{
 		"test-org/test-repo/.fullsend/config.yaml": []byte("version: \"1\"\nagents: []\n"),

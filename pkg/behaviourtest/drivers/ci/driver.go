@@ -180,3 +180,18 @@ func DownloadAgentArtifactsAfter(ctx context.Context, d Driver, owner, repo, age
 	}
 	return d.DownloadNamedArtifactAfter(ctx, owner, repo, "fullsend-"+agent, after, destDir)
 }
+
+// HarnessAbsenceWaiter is an optional extension of Driver for asserting that
+// an agent did not run. CountHarnessDispatches followed by
+// AssertNoHarnessAgentArtifact reads the jobs twice, and the second listing
+// can miss a job the first one showed; this checks every listing it reads
+// while the runs settle. It is a separate interface so that external Driver
+// implementations keep compiling; for a Driver without it, the step falls
+// back to those two calls.
+type HarnessAbsenceWaiter interface {
+	// WaitForHarnessAbsence waits for the harness runs created at or after
+	// the given time to complete. It returns an error as soon as one of them
+	// shows a job for the agent that was not skipped, when it cannot tell
+	// what a completed run dispatched, or when the runs do not settle.
+	WaitForHarnessAbsence(ctx context.Context, owner, repo, agent string, after time.Time) error
+}
