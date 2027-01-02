@@ -3092,6 +3092,109 @@ jobs:
           export FULLSEND_FAILURE_CATEGORY="workflow setup"
           bash "${script}"
 
+  finalize-status:
+    name: Finalize status
+    needs:
+      - route
+      - triage
+      - code
+      - review
+      - fix
+      - retro
+      - prioritize
+    if: always() && needs.route.outputs.stage != ''
+    runs-on: ${{ inputs.runner_image }}
+    permissions:
+      contents: read
+      id-token: write
+      issues: write
+      pull-requests: read
+    steps:
+      - name: Checkout caller repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ (github.event_name == 'pull_request_target' || github.event_name == 'pull_request' || github.event_name == 'pull_request_review') && github.event.pull_request.base.sha || github.sha }}
+          persist-credentials: false
+          allow-unsafe-pr-checkout: ${{ github.event_name == 'pull_request_target' }}
+          sparse-checkout: |
+            .fullsend/
+          sparse-checkout-cone-mode: false
+
+      - name: Checkout upstream install action
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ (github.event_name == 'pull_request' && job.workflow_sha == github.sha && github.event.pull_request.base.sha || job.workflow_sha) }}
+          path: .workflow-actions
+          fetch-depth: 1
+          sparse-checkout: |
+            .github/actions/install-fullsend-cli/
+          sparse-checkout-cone-mode: false
+
+      - name: Install fullsend CLI
+        uses: ./.workflow-actions/.github/actions/install-fullsend-cli
+        with:
+          mode: upstream
+          workflow_repository: ${{ job.workflow_repository }}
+          workflow_sha: ${{ (github.event_name == 'pull_request' && job.workflow_sha == github.sha && github.event.pull_request.base.sha || job.workflow_sha) }}
+          github_token: ${{ github.token }}
+
+      - name: Reconcile orphaned status comments
+        env:
+          EVENT_PAYLOAD: ${{ needs.route.outputs.event_payload }}
+          STAGE: ${{ needs.route.outputs.stage }}
+          MINT_URL: ${{ inputs.mint_url }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          TRIAGE_RESULT: ${{ needs.triage.result }}
+          CODE_RESULT: ${{ needs.code.result }}
+          REVIEW_RESULT: ${{ needs.review.result }}
+          FIX_RESULT: ${{ needs.fix.result }}
+          RETRO_RESULT: ${{ needs.retro.result }}
+          PRIORITIZE_RESULT: ${{ needs.prioritize.result }}
+        run: |
+          set -euo pipefail
+          case "${STAGE}" in
+            triage) JOB_STATUS="${TRIAGE_RESULT}" ;;
+            code) JOB_STATUS="${CODE_RESULT}" ;;
+            review) JOB_STATUS="${REVIEW_RESULT}" ;;
+            fix) JOB_STATUS="${FIX_RESULT}" ;;
+            retro) JOB_STATUS="${RETRO_RESULT}" ;;
+            prioritize) JOB_STATUS="${PRIORITIZE_RESULT}" ;;
+            *)
+              echo "::notice::Stage ${STAGE} has no built-in agent job to reconcile"
+              exit 0
+              ;;
+          esac
+          if [[ "${JOB_STATUS}" != "failure" && "${JOB_STATUS}" != "cancelled" ]]; then
+            echo "::notice::Agent job ended with ${JOB_STATUS}; no orphaned status reconciliation needed"
+            exit 0
+          fi
+
+          NUMBER=$(jq -r '.pull_request.number // .issue.number // empty' <<<"${EVENT_PAYLOAD}")
+          if [[ -z "${NUMBER}" || ! "${NUMBER}" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::Could not extract a valid issue or pull request number from the event payload"
+            exit 1
+          fi
+          SHA=$(jq -r '.pull_request.head.sha // empty' <<<"${EVENT_PAYLOAD}")
+          if [[ -z "${SHA}" ]]; then
+            SHA="${GITHUB_SHA}"
+          fi
+
+          RECONCILE_FLAGS=(--repo "${GITHUB_REPOSITORY}" --number "${NUMBER}" --run-id "${RUN_ID}")
+          RECONCILE_FLAGS+=(--mint-url "${MINT_URL}" --role "${STAGE}")
+          RECONCILE_FLAGS+=(--fullsend-dir "${GITHUB_WORKSPACE}")
+          RECONCILE_FLAGS+=(--job-status "${JOB_STATUS}")
+          RECONCILE_FLAGS+=(--run-url "${RUN_URL}")
+          RECONCILE_FLAGS+=(--sha "${SHA}")
+          if [[ "${JOB_STATUS}" == "cancelled" ]]; then
+            RECONCILE_FLAGS+=(--reason cancelled)
+          fi
+          if [[ "${STAGE}" == "review" ]] \
+            && fullsend reconcile-status --help 2>&1 | grep -F -- '--review-run' >/dev/null; then
+            RECONCILE_FLAGS+=(--review-run)
+          fi
+          fullsend reconcile-status "${RECONCILE_FLAGS[@]}"
   harness-dispatch:
     name: Harness dispatch
     # A fork or Dependabot PR on pull_request never dispatches (see
