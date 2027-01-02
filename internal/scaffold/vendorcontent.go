@@ -160,7 +160,7 @@ func isVendoredReusableWorkflow(path string) bool {
 // repos: check-fix-eligibility.sh directly by the vendored reusable
 // workflows, pre-fetch-review-body.sh and count-fix-commits.jq by the fix
 // job's "Pre-fetch review body" (#8353) and "Extract PR number and
-// context" (#8425) steps, the other four by the root composite action
+// context" (#8425) steps, the other five by the root composite action
 // (action.yml, invoked as ./.defaults/ with GITHUB_ACTION_PATH resolving
 // into the vendored tree). retry-with-backoff.sh is sourced by
 // install-podman.sh and install-openshell.sh, so it must ship with them.
@@ -175,6 +175,7 @@ func isVendoredReusableWorkflow(path string) bool {
 // current path regardless of whether they are listed.
 var vendoredDefaultsScripts = map[string]bool{
 	".github/scripts/check-fix-eligibility.sh":        true,
+	".github/scripts/configure-podman-dns.sh":         true,
 	".github/scripts/count-fix-commits.jq":            true,
 	".github/scripts/install-openshell.sh":            true,
 	".github/scripts/install-podman.sh":               true,

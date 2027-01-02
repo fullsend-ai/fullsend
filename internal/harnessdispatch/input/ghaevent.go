@@ -65,6 +65,17 @@ func LoadGHAEvent(ctx context.Context, opts GHAEventOptions) (*normevent.Event, 
 	return ev, nil
 }
 
+func githubActorKind(login, typ string) normevent.ActorKind {
+	switch {
+	case strings.HasSuffix(strings.ToLower(login), "[bot]") || typ == "Bot":
+		return normevent.ActorBot
+	case typ == "User":
+		return normevent.ActorHuman
+	default:
+		return ""
+	}
+}
+
 func mapGitHubWebhook(ctx context.Context, opts GHAEventOptions, raw map[string]any) (*normevent.Event, error) {
 	action := opts.EventAction
 	if action == "" {
@@ -76,9 +87,15 @@ func mapGitHubWebhook(ctx context.Context, opts GHAEventOptions, raw map[string]
 	if actorID == "" {
 		actorID = opts.GitHubActor
 	}
-	actorKind := normevent.ActorHuman
-	if strings.HasSuffix(strings.ToLower(actorID), "[bot]") || stringField(sender, "type") == "Bot" {
-		actorKind = normevent.ActorBot
+	actorKind := githubActorKind(actorID, stringField(sender, "type"))
+	var triggerActor *normevent.Actor
+	if actorKind == "" || stringField(sender, "login") == "" {
+		// The legacy GITHUB_ACTOR and human defaults are not evidence of
+		// who made the change for an actor-restricted route (ADR 0110).
+		triggerActor = &normevent.Actor{}
+	}
+	if actorKind == "" {
+		actorKind = normevent.ActorHuman
 	}
 
 	role := normevent.RoleNone
@@ -96,7 +113,8 @@ func mapGitHubWebhook(ctx context.Context, opts GHAEventOptions, raw map[string]
 	}
 
 	ev := &normevent.Event{
-		Repo: opts.Repository,
+		Repo:         opts.Repository,
+		TriggerActor: triggerActor,
 		Actor: normevent.Actor{
 			ID:             actorID,
 			Kind:           actorKind,
@@ -123,7 +141,7 @@ func mapGitHubWebhook(ctx context.Context, opts GHAEventOptions, raw map[string]
 	case "pull_request_review":
 		return mapPRReviewEvent(ev, raw, action, actorID)
 	case "issue_comment":
-		return mapIssueCommentEvent(ctx, opts, raw, action, actorID)
+		return mapIssueCommentEvent(ctx, opts, ev, raw, action, actorID)
 	default:
 		return nil, fmt.Errorf("unsupported github event name %q", opts.EventName)
 	}
@@ -227,6 +245,9 @@ func mapPREvent(ev *normevent.Event, raw map[string]any, action, actorID string)
 	ev.Actor.IsEntityAssignee = isAssignee(pr, actorID)
 	ev.State.Labels = labelNames(pr)
 	ev.State.ChangeProposal = changeProposalFromPR(pr)
+	if run := nestedMap(raw, "workflow_run"); run != nil && ev.State.ChangeProposal.IsFork {
+		ev.TriggerActor = forkTriggerActor(raw, run, action)
+	}
 
 	switch action {
 	case "opened", "reopened":
@@ -266,48 +287,32 @@ func mapPREvent(ev *normevent.Event, raw map[string]any, action, actorID string)
 	return ev, nil
 }
 
-func mapIssueCommentEvent(ctx context.Context, opts GHAEventOptions, raw map[string]any, action, actorID string) (*normevent.Event, error) {
+// A fork controls which events start the stub. Only use its original run
+// actor when GitHub's record of the reconstructed action confirms the login.
+// An inferred synchronize has no push record. An empty actor (never nil)
+// keeps modes from falling back to the sender used by authorization and CEL.
+func forkTriggerActor(raw, run map[string]any, action string) *normevent.Actor {
+	var expected string
+	switch action {
+	case "opened":
+		expected = stringField(raw, "pull_request", "user", "login")
+	case "ready_for_review":
+		expected = stringField(raw, "ready_for_review_by")
+	case "closed":
+		expected = stringField(raw, "sender", "login") // API-verified closer
+	}
+	login := stringField(run, "actor", "login")
+	if expected == "" || !strings.EqualFold(login, expected) {
+		return &normevent.Actor{}
+	}
+	return &normevent.Actor{ID: login, Kind: githubActorKind(login, stringField(run, "actor", "type"))}
+}
+
+func mapIssueCommentEvent(ctx context.Context, opts GHAEventOptions, ev *normevent.Event, raw map[string]any, action, actorID string) (*normevent.Event, error) {
 	issue := nestedMap(raw, "issue")
 	if issue == nil {
 		return nil, fmt.Errorf("issue_comment missing issue")
 	}
-	ev := &normevent.Event{
-		Repo: opts.Repository,
-		Actor: normevent.Actor{
-			ID:             actorID,
-			Kind:           normevent.ActorHuman,
-			Role:           normevent.RoleNone,
-			IsEntityAuthor: false,
-		},
-		Source: normevent.Source{
-			System:  normevent.SystemGitHub,
-			RawType: opts.EventName,
-		},
-		State: normevent.State{
-			Labels: []string{},
-		},
-	}
-	if action != "" {
-		ev.Source.RawAction = action
-	}
-
-	sender := nestedMap(raw, "sender")
-	if strings.HasSuffix(strings.ToLower(actorID), "[bot]") || stringField(sender, "type") == "Bot" {
-		ev.Actor.Kind = normevent.ActorBot
-	}
-	if opts.Forge != nil && actorID != "" {
-		parts := strings.SplitN(opts.Repository, "/", 2)
-		if len(parts) == 2 {
-			if gh, ok := opts.Forge.(forge.GitHubExtensions); ok {
-				if perm, err := gh.GetCollaboratorPermission(ctx, parts[0], parts[1], actorID); err == nil {
-					ev.Actor.Role = normevent.MapGitHubPermission(perm)
-				} else {
-					log.Printf("harness dispatch: collaborator permission lookup failed for %s on %s: %v", actorID, opts.Repository, err)
-				}
-			}
-		}
-	}
-
 	ev.Entity = entityFromIssue(issue)
 	ev.Actor.IsEntityAuthor = strings.EqualFold(stringField(issue, "user", "login"), actorID)
 	ev.Actor.IsEntityAssignee = isAssignee(issue, actorID)
@@ -339,7 +344,10 @@ func mapIssueCommentEvent(ctx context.Context, opts GHAEventOptions, raw map[str
 		return nil, fmt.Errorf("issue_comment missing comment")
 	}
 	body := stringField(comment, "body")
-	cmd, instr := extractCommentCommand(body)
+	// GitHub's Bash router removes every CR before reading the command.
+	// Match it here so a manual request cannot fall through to human mode.
+	// Keep the original body for CEL and the shared Forgejo parser unchanged.
+	cmd, instr := extractCommentCommand(strings.ReplaceAll(body, "\r", ""))
 	switch action {
 	case "created":
 		ev.Transition.Kind = normevent.TransitionCommentAdded

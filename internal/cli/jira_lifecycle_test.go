@@ -147,18 +147,11 @@ func (c countingTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 }
 
 // labelAuthorClient is the Jira client with the author of chosen changelog
-// entries replaced: jiramock records every label change as changer-001,
-// and the scenario needs label changes by other accounts. It also records
-// each label the poller removes, as jiramock does not apply the removal.
+// entries replaced: jiramock records every label change a test makes as
+// changer-001, and the scenario needs label changes by other accounts.
 type labelAuthorClient struct {
 	*jira.LiveClient
 	authors map[string]jira.User // changelog entry ID → author
-	removed *[]string            // "KEY label" per RemoveIssueLabel call
-}
-
-func (c labelAuthorClient) RemoveIssueLabel(ctx context.Context, issueIDOrKey, label string) error {
-	*c.removed = append(*c.removed, issueIDOrKey+" "+label)
-	return c.LiveClient.RemoveIssueLabel(ctx, issueIDOrKey, label)
 }
 
 func (c labelAuthorClient) ListChangelog(ctx context.Context, issueIDOrKey string) ([]jira.ChangelogEntry, error) {
@@ -254,7 +247,7 @@ func newJiraLifecycle(t *testing.T, host string) *jiraLifecycle {
 		host:      host,
 		configDir: configDir,
 		state:     state,
-		client:    labelAuthorClient{LiveClient: client, authors: map[string]jira.User{}, removed: &[]string{}},
+		client:    labelAuthorClient{LiveClient: client, authors: map[string]jira.User{}},
 		requests:  requests,
 		matcher:   matcher,
 		pipelines: &recordingPipelineDispatcher{},
@@ -271,6 +264,13 @@ func newJiraLifecycle(t *testing.T, host string) *jiraLifecycle {
 	state.SetRoleGroup("Administrators", "fullsend-bot-group")
 	state.SetUserGroups(lifecycleJiraBot, "fullsend-bot-group")
 	state.AddIssue(lifecycleIssueKey, []string{"bug"})
+	// A label the poller removes is the next piece of activity and the next
+	// changelog entry. Recorded at the current time instead, it would move
+	// lastCheck past the activity of the steps after it.
+	state.SetEditClock(func() time.Time {
+		l.labelChanges++
+		return l.at()
+	})
 	return l
 }
 
@@ -498,18 +498,17 @@ func TestJiraWorkItemVerticalLifecycle(t *testing.T) {
 
 			// 4. A user without a project role asks for code by removing
 			// ready-to-code and adding it back. Nothing dispatches, and
-			// the poller asks Jira to remove the label (ADR 0096).
+			// the poller removes the label from the issue (ADR 0096).
 			l.unlabel(lifecycleOutsider, "Outside User", "ready-to-code")
 			l.label(lifecycleOutsider, "Outside User", "ready-to-code")
 			assert.Empty(t, l.mustPoll(t), "a label added by a user without a project role must not dispatch")
-			assert.Equal(t, []string{lifecycleIssueKey + " ready-to-code"}, *l.client.removed,
-				"the poller must ask Jira to remove the label of a refused request")
+			assert.Equal(t, []string{"bug", "ready-for-triage"}, l.state.Labels(lifecycleIssueKey),
+				"the poller must remove the label of a refused request and no other")
 
-			// 5. A developer removes ready-to-code and adds it back: code
-			// dispatches. On GitLab the first pipeline creation fails: the
-			// cycle fails, the issue's checkpoint stays put, and the next
-			// cycle retries it.
-			l.unlabel(lifecycleDeveloper, "Test Commenter", "ready-to-code")
+			// 5. A developer adds ready-to-code, which step 4 took off the
+			// issue: code dispatches. On GitLab the first pipeline creation
+			// fails: the cycle fails, the issue's checkpoint stays put, and
+			// the next cycle retries it.
 			l.label(lifecycleDeveloper, "Test Commenter", "ready-to-code")
 			if host == jirapoll.TargetForgeGitLab {
 				l.pipelines.failStage, l.pipelines.failNext = "code", 1

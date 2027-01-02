@@ -15,6 +15,7 @@ import (
 
 	"github.com/fullsend-ai/fullsend/internal/harnessdispatch/input"
 	"github.com/fullsend-ai/fullsend/internal/normevent"
+	"github.com/fullsend-ai/fullsend/internal/triggermode"
 )
 
 // The fork pull request path (fullsend-fork-pr.yaml -> the shim's
@@ -299,7 +300,17 @@ func TestResolveForkPullRequestStep(t *testing.T) {
 		{
 			name: "marked ready for review", list: []forkPR{open}, pr: &open,
 			events: []map[string]any{event("ready_for_review", recentTime, "contributor")},
-			want:   map[string]string{"resolved": "true", "action": "ready_for_review"},
+			want:   map[string]string{"resolved": "true", "action": "ready_for_review", "ready_by": "contributor"},
+		},
+		{
+			name: "ready actor comes from the matching event, not a later label", list: []forkPR{open}, pr: &open,
+			events: []map[string]any{event("ready_for_review", recentTime, "automation[bot]"), labeled(forkRunCreated, "triager")},
+			want:   map[string]string{"action": "ready_for_review", "ready_by": "automation[bot]", "author": "contributor"},
+		},
+		{
+			name: "stale ready event does not identify a pusher", list: []forkPR{open}, pr: &open,
+			events: []map[string]any{event("ready_for_review", oldTime, "contributor")},
+			want:   map[string]string{"action": "synchronize", "ready_by": ""},
 		},
 		{
 			// The draft flag is passed on; "Determine stage" skips review.
@@ -667,13 +678,23 @@ func TestEvaluateCELRouteWorkflowRun(t *testing.T) {
 	script := extractReusableDispatchStepScript(t, "route", "Evaluate CEL route")
 	open := forkPR{number: 7, state: "open", sha: forkHeadSHA, created: oldTime}
 	for _, tc := range []struct {
-		action, sender string
-		kind           normevent.TransitionKind
+		name, action, sender, login, accountType, readyBy string
+		kind                                              normevent.TransitionKind
+		wantActor                                         normevent.ActorKind
 	}{
-		{"synchronize", "contributor", normevent.TransitionSynchronized},
-		{"closed", "maintainer", normevent.TransitionClosed},
+		{"verified opener", "opened", "contributor", "Contributor", "User", "", normevent.TransitionOpened, normevent.ActorHuman},
+		{"unrelated bot near opening", "opened", "contributor", "helper[bot]", "Bot", "", normevent.TransitionOpened, ""},
+		{"unknown account type", "opened", "contributor", "contributor", "Mannequin", "", normevent.TransitionOpened, ""},
+		{"labeling bot on human PR", "synchronize", "contributor", "helper[bot]", "Bot", "", normevent.TransitionSynchronized, ""},
+		{"matching author cannot prove a push", "synchronize", "contributor", "contributor", "User", "", normevent.TransitionSynchronized, ""},
+		{"missing actor", "opened", "contributor", "", "", "", normevent.TransitionOpened, ""},
+		{"verified ready by another actor", "ready_for_review", "contributor", "automation", "Bot", "automation", normevent.TransitionMarkedReady, normevent.ActorBot},
+		{"author did not mark ready", "ready_for_review", "contributor", "contributor", "User", "automation", normevent.TransitionMarkedReady, ""},
+		{"missing ready evidence", "ready_for_review", "contributor", "contributor", "User", "", normevent.TransitionMarkedReady, ""},
+		{"verified closer", "closed", "maintainer", "maintainer", "User", "", normevent.TransitionClosed, normevent.ActorHuman},
+		{"different closer", "closed", "maintainer", "other", "User", "", normevent.TransitionClosed, ""},
 	} {
-		t.Run(tc.action, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
 			runnerTemp := filepath.Join(dir, "runner-temp")
 			bin := filepath.Join(runnerTemp, "fullsend")
@@ -702,6 +723,9 @@ func TestEvaluateCELRouteWorkflowRun(t *testing.T) {
 				"FORK_PR_FILE=" + prFile,
 				"ROUTED_ACTION=" + tc.action,
 				"ROUTED_SENDER=" + tc.sender,
+				"FORK_PR_READY_BY=" + tc.readyBy,
+				"WR_ACTOR_LOGIN=" + tc.login,
+				"WR_ACTOR_TYPE=" + tc.accountType,
 			}
 			b, err := cmd.CombinedOutput()
 			require.NoError(t, err, string(b))
@@ -725,7 +749,7 @@ func TestEvaluateCELRouteWorkflowRun(t *testing.T) {
 			assert.Equal(t, tc.action, ev.Action)
 			assert.EqualValues(t, 7, ev.PullRequest["number"])
 			assert.Equal(t, tc.sender, ev.Sender.Login)
-			assert.Equal(t, "User", ev.Sender.Type)
+			assert.Equal(t, map[bool]string{true: "Bot", false: "User"}[strings.HasSuffix(tc.sender, "[bot]")], ev.Sender.Type)
 			assert.Nil(t, ev.Label, "a fork PR's rebuilt event never carries a label")
 
 			// The same loader `fullsend dispatch --input-driver gha-event`
@@ -740,6 +764,17 @@ func TestEvaluateCELRouteWorkflowRun(t *testing.T) {
 			assert.Equal(t, normevent.EntityChangeProposal, norm.Entity.Kind)
 			assert.Equal(t, 7, norm.Entity.ID)
 			assert.Equal(t, tc.sender, norm.Actor.ID)
+			// Ambiguous actions stay unknown for modes. CEL and permission
+			// checks keep the API-verified author or closer.
+			assert.Equal(t, tc.wantActor == normevent.ActorHuman, triggermode.Decide("review", triggermode.Modes{Human: true}, norm).Allow)
+			assert.Equal(t, tc.wantActor == normevent.ActorBot, triggermode.Decide("review", triggermode.Modes{Bot: true}, norm).Allow)
+			assert.True(t, triggermode.Decide("review", triggermode.Modes{Human: true, Bot: true}, norm).Allow)
+			cel, err := norm.ToMap()
+			require.NoError(t, err)
+			assert.Equal(t, tc.sender, cel["actor"].(map[string]any)["id"])
+			assert.NotContains(t, cel, "workflow_run")
+			assert.NotContains(t, cel, "ready_for_review_by")
+			assert.NotContains(t, cel, "TriggerActor")
 			require.NotNil(t, norm.State.ChangeProposal)
 			assert.True(t, norm.State.ChangeProposal.IsFork)
 			assert.Equal(t, forkHeadSHA, norm.State.ChangeProposal.HeadSHA)
@@ -810,6 +845,8 @@ func TestForkPRWorkflowRunWiring(t *testing.T) {
 			assert.Equal(t, "github.event_name == 'workflow_run'", s.If)
 			assert.Equal(t, "${{ github.token }}", s.Env["GH_TOKEN"], "the lookup uses the read-only workflow token")
 			assert.Equal(t, ForkPRStubPath, s.Env["STUB_PATH"])
+		case "cel-route":
+			assert.Equal(t, "${{ steps.fork-pr.outputs.ready_by }}", s.Env["FORK_PR_READY_BY"])
 		case "route":
 			assert.Contains(t, s.Env["CLOSED_PULL_REQUEST"], "(github.event_name == 'workflow_run' && steps.bash-route.outputs.event_action == 'closed')",
 				"a closed fork PR fails closed on a CEL error like a closed pull_request")

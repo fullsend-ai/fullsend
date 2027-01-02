@@ -383,6 +383,12 @@ summary highlighting the changes that matter most to end users.
    (pre-flight step A6) is described by its user-visible effect only:
    no advisory id and no security or vulnerability wording until the
    advisory is published. If it is breaking, still list it as breaking.
+   When the release has a migration note (pre-flight step A7), end the
+   highlights with a link to it:
+   `https://fullsend.sh/docs/guides/getting-started/upgrading#vxyz` for
+   `vX.Y.Z` (the heading's anchor drops the dots). If the research finds a
+   change that needs action and the note lacks it, add it to the note in a
+   `docs:` PR.
 4. **Present the draft to the user.** Use `AskUserQuestion` to show the
    proposed highlights text and ask:
 
@@ -433,9 +439,11 @@ installs the binary as `fullsend-<tag>` so multiple versions can coexist.
 If the user posts releases to a chat channel, draft the post from the
 confirmed highlights. Lead with what users must do: upgrade steps,
 then breaking changes under a "Check before upgrading" heading, then
-the other changes as short bullets. Link to the release and to the
-versioned docs (`https://fullsend.sh/docs/v/vX.Y.Z/...`), which exist
-only after post-flight step D2.
+the other changes as short bullets. Under "Check before upgrading",
+link to the release's migration note when it has one. Link to the
+release and to the versioned docs
+(`https://fullsend.sh/docs/v/vX.Y.Z/...`), which exist only after
+post-flight step D2.
 
 Check every link before handing the draft over. Each must return 200.
 For a link with a `#<anchor>`, fetch the page without the anchor and

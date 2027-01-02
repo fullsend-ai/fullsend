@@ -52,17 +52,32 @@ func TestNewIssuesLinkCmd_Flags(t *testing.T) {
 	}
 }
 
-func TestRunIssuesLink_Jira(t *testing.T) {
+// newLinkJiraFake returns a Jira client over a fake holding an issue for
+// each key, in the project the key names.
+func newLinkJiraFake(t *testing.T, keys ...string) (*tracker.JiraClient, *tracker.FakeJiraClient) {
+	t.Helper()
 	jc, fj, err := tracker.NewFakeJiraClientWithFake("https://acme.atlassian.net")
 	require.NoError(t, err)
+	fj.Issues = map[string]*jira.Issue{}
+	for _, key := range keys {
+		project, _, ok := strings.Cut(key, "-")
+		require.True(t, ok, "issue key %q", key)
+		fj.Issues[key] = &jira.Issue{Key: key, Fields: jira.IssueFields{Project: &jira.ProjectRef{Key: project}}}
+	}
+	return jc, fj
+}
+
+func TestRunIssuesLink_Jira(t *testing.T) {
+	jc, fj := newLinkJiraFake(t, "PROJ-123", "OTHER-456")
 	var out bytes.Buffer
 	cfg := &issuesLinkConfig{
-		trackerName: trackerJira,
-		from:        "PROJ-123",
-		to:          "OTHER-456",
-		linkType:    "Blocks",
-		testClient:  jc,
-		testPrinter: ui.New(&out),
+		trackerName:      trackerJira,
+		from:             "PROJ-123",
+		to:               "OTHER-456",
+		linkType:         "Blocks",
+		testClient:       jc,
+		testPrinter:      ui.New(&out),
+		testConfigReader: jiraCreateConfig(t, "PROJ", "PROJ", "OTHER"),
 	}
 
 	require.NoError(t, runIssuesLink(context.Background(), cfg))
@@ -71,15 +86,15 @@ func TestRunIssuesLink_Jira(t *testing.T) {
 }
 
 func TestRunIssuesLink_TypePassedThroughVerbatim(t *testing.T) {
-	jc, fj, err := tracker.NewFakeJiraClientWithFake("https://acme.atlassian.net")
-	require.NoError(t, err)
+	jc, fj := newLinkJiraFake(t, "PROJ-1", "PROJ-2")
 	cfg := &issuesLinkConfig{
-		trackerName: trackerJira,
-		from:        "PROJ-1",
-		to:          "PROJ-2",
-		linkType:    "Problem/Incident",
-		testClient:  jc,
-		testPrinter: ui.New(io.Discard),
+		trackerName:      trackerJira,
+		from:             "PROJ-1",
+		to:               "PROJ-2",
+		linkType:         "Problem/Incident",
+		testClient:       jc,
+		testPrinter:      ui.New(io.Discard),
+		testConfigReader: jiraCreateConfig(t, "PROJ", "PROJ"),
 	}
 
 	require.NoError(t, runIssuesLink(context.Background(), cfg))
@@ -88,15 +103,15 @@ func TestRunIssuesLink_TypePassedThroughVerbatim(t *testing.T) {
 }
 
 func TestRunIssuesLink_TypeWhitespacePreserved(t *testing.T) {
-	jc, fj, err := tracker.NewFakeJiraClientWithFake("https://acme.atlassian.net")
-	require.NoError(t, err)
+	jc, fj := newLinkJiraFake(t, "PROJ-1", "PROJ-2")
 	cfg := &issuesLinkConfig{
-		trackerName: trackerJira,
-		from:        "PROJ-1",
-		to:          "PROJ-2",
-		linkType:    " Blocks ",
-		testClient:  jc,
-		testPrinter: ui.New(io.Discard),
+		trackerName:      trackerJira,
+		from:             "PROJ-1",
+		to:               "PROJ-2",
+		linkType:         " Blocks ",
+		testClient:       jc,
+		testPrinter:      ui.New(io.Discard),
+		testConfigReader: jiraCreateConfig(t, "PROJ", "PROJ"),
 	}
 
 	require.NoError(t, runIssuesLink(context.Background(), cfg))
@@ -121,12 +136,13 @@ func TestRunIssuesLink_InvalidKeyBeforeCredentials(t *testing.T) {
 
 func TestRunIssuesLink_ClientWithoutLinker(t *testing.T) {
 	cfg := &issuesLinkConfig{
-		trackerName: trackerJira,
-		from:        "PROJ-1",
-		to:          "PROJ-2",
-		linkType:    "Blocks",
-		testClient:  nonLinkerClient{},
-		testPrinter: ui.New(io.Discard),
+		trackerName:      trackerJira,
+		from:             "PROJ-1",
+		to:               "PROJ-2",
+		linkType:         "Blocks",
+		testClient:       nonLinkerClient{},
+		testPrinter:      ui.New(io.Discard),
+		testConfigReader: jiraCreateConfig(t, "PROJ", "PROJ"),
 	}
 
 	err := runIssuesLink(context.Background(), cfg)
@@ -255,22 +271,175 @@ func TestRunIssuesLink_TrackerRequired(t *testing.T) {
 }
 
 func TestRunIssuesLink_LinkError(t *testing.T) {
-	jc, fj, err := tracker.NewFakeJiraClientWithFake("https://acme.atlassian.net")
-	require.NoError(t, err)
+	jc, fj := newLinkJiraFake(t, "PROJ-1", "PROJ-2")
 	fj.LinkError = errors.New("jira api: 400 No issue link type with name 'Nope' found.")
 	cfg := &issuesLinkConfig{
-		trackerName: trackerJira,
-		from:        "PROJ-1",
-		to:          "PROJ-2",
-		linkType:    "Nope",
-		testClient:  jc,
-		testPrinter: ui.New(io.Discard),
+		trackerName:      trackerJira,
+		from:             "PROJ-1",
+		to:               "PROJ-2",
+		linkType:         "Nope",
+		testClient:       jc,
+		testPrinter:      ui.New(io.Discard),
+		testConfigReader: jiraCreateConfig(t, "PROJ", "PROJ"),
 	}
 
-	err = runIssuesLink(context.Background(), cfg)
+	err := runIssuesLink(context.Background(), cfg)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "linking issues")
 	assert.Contains(t, err.Error(), "No issue link type")
+}
+
+func TestRunIssuesLink_LinkForbidden(t *testing.T) {
+	jc, fj := newLinkJiraFake(t, "PROJ-1", "PROJ-2")
+	fj.LinkError = fmt.Errorf("jira api: 403: %w", forge.ErrForbidden)
+	cfg := &issuesLinkConfig{
+		trackerName:      trackerJira,
+		from:             "PROJ-1",
+		to:               "PROJ-2",
+		linkType:         "Blocks",
+		testClient:       jc,
+		testPrinter:      ui.New(io.Discard),
+		testConfigReader: jiraCreateConfig(t, "PROJ", "PROJ"),
+	}
+
+	err := runIssuesLink(context.Background(), cfg)
+	assertIssueTargetDenied(t, err)
+	assert.ErrorIs(t, err, forge.ErrForbidden)
+	assert.Contains(t, err.Error(), "Jira refused to link PROJ-1 to PROJ-2")
+	assert.Empty(t, fj.Links)
+}
+
+func TestRunIssuesLink_KeyProjectNotAllowed(t *testing.T) {
+	tests := []struct {
+		name   string
+		from   string
+		to     string
+		denied string
+	}{
+		{name: "from disallowed", from: "SEC-1", to: "PROJ-2", denied: `"SEC"`},
+		{name: "to disallowed", from: "PROJ-1", to: "SEC-2", denied: `"SEC"`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			jc, fj := newLinkJiraFake(t, tt.from, tt.to)
+			cfg := &issuesLinkConfig{
+				trackerName:      trackerJira,
+				from:             tt.from,
+				to:               tt.to,
+				linkType:         "Blocks",
+				testClient:       jc,
+				testPrinter:      ui.New(io.Discard),
+				testConfigReader: jiraCreateConfig(t, "PROJ", "PROJ"),
+			}
+			err := runIssuesLink(context.Background(), cfg)
+			assertIssueTargetDenied(t, err)
+			assert.Contains(t, err.Error(), tt.denied)
+			assert.Contains(t, err.Error(), "tracker.jira.allowed_targets.projects")
+			assert.Zero(t, fj.GetIssueReads, "no Jira request is sent for a denied key")
+			assert.Empty(t, fj.Links)
+		})
+	}
+}
+
+// TestRunIssuesLink_KeyProjectCheckedBeforeCredentials checks that a
+// disallowed project is refused before a client is built, so no Jira
+// credentials are needed to get the denial.
+func TestRunIssuesLink_KeyProjectCheckedBeforeCredentials(t *testing.T) {
+	t.Setenv("FULLSEND_JIRA_TOKEN", "")
+	cfg := &issuesLinkConfig{
+		trackerName:      trackerJira,
+		from:             "PROJ-1",
+		to:               "SEC-2",
+		linkType:         "Blocks",
+		testPrinter:      ui.New(io.Discard),
+		testConfigReader: jiraCreateConfig(t, "PROJ", "PROJ"),
+	}
+	assertIssueTargetDenied(t, runIssuesLink(context.Background(), cfg))
+}
+
+func TestRunIssuesLink_MovedIssueProjectNotAllowed(t *testing.T) {
+	for _, end := range []string{"from", "to"} {
+		t.Run(end, func(t *testing.T) {
+			jc, fj := newLinkJiraFake(t, "PROJ-1", "PROJ-2")
+			// PROJ-<n> is an old key of an issue that now lives in SEC.
+			moved := "PROJ-1"
+			if end == "to" {
+				moved = "PROJ-2"
+			}
+			fj.Issues[moved].Key = "SEC-9"
+			fj.Issues[moved].Fields.Project = &jira.ProjectRef{Key: "SEC"}
+			cfg := &issuesLinkConfig{
+				trackerName:      trackerJira,
+				from:             "PROJ-1",
+				to:               "PROJ-2",
+				linkType:         "Blocks",
+				testClient:       jc,
+				testPrinter:      ui.New(io.Discard),
+				testConfigReader: jiraCreateConfig(t, "PROJ", "PROJ"),
+			}
+			err := runIssuesLink(context.Background(), cfg)
+			assertIssueTargetDenied(t, err)
+			assert.Contains(t, err.Error(), `"SEC"`)
+			assert.Empty(t, fj.Links)
+		})
+	}
+}
+
+func TestRunIssuesLink_IssueProjectMissing(t *testing.T) {
+	jc, fj := newLinkJiraFake(t, "PROJ-1", "PROJ-2")
+	fj.Issues["PROJ-2"].Fields.Project = nil
+	cfg := &issuesLinkConfig{
+		trackerName:      trackerJira,
+		from:             "PROJ-1",
+		to:               "PROJ-2",
+		linkType:         "Blocks",
+		testClient:       jc,
+		testPrinter:      ui.New(io.Discard),
+		testConfigReader: jiraCreateConfig(t, "PROJ", "PROJ"),
+	}
+	err := runIssuesLink(context.Background(), cfg)
+	assertIssueTargetDenied(t, err)
+	assert.Contains(t, err.Error(), "did not report its project")
+	assert.Empty(t, fj.Links)
+}
+
+func TestRunIssuesLink_ReadErrors(t *testing.T) {
+	tests := []struct {
+		name   string
+		err    error
+		denied bool
+	}{
+		{name: "forbidden", err: fmt.Errorf("jira api: 403: %w", forge.ErrForbidden), denied: true},
+		{name: "not found", err: fmt.Errorf("jira api: 404: %w", forge.ErrNotFound)},
+		{name: "server error", err: errors.New("jira api: 500 internal error")},
+	}
+	for _, tt := range tests {
+		for _, after := range []int{0, 1} {
+			t.Run(fmt.Sprintf("%s/read%d", tt.name, after+1), func(t *testing.T) {
+				jc, fj := newLinkJiraFake(t, "PROJ-1", "OTHER-2")
+				fj.GetIssueError = tt.err
+				fj.GetIssueErrorAfter = after
+				cfg := &issuesLinkConfig{
+					trackerName:      trackerJira,
+					from:             "PROJ-1",
+					to:               "OTHER-2",
+					linkType:         "Blocks",
+					testClient:       jc,
+					testPrinter:      ui.New(io.Discard),
+					testConfigReader: jiraCreateConfig(t, "PROJ", "PROJ", "OTHER"),
+				}
+				err := runIssuesLink(context.Background(), cfg)
+				if tt.denied {
+					assertIssueTargetDenied(t, err)
+					assert.ErrorIs(t, err, forge.ErrForbidden)
+					assert.Contains(t, err.Error(), "Jira refused to read issue")
+				} else {
+					assertNotIssueTargetDenied(t, err)
+				}
+				assert.Empty(t, fj.Links)
+			})
+		}
+	}
 }
 
 func TestParseIssueKey(t *testing.T) {
@@ -815,6 +984,7 @@ func TestRunIssuesGet_IssueNotFound(t *testing.T) {
 func TestRunIssuesPostComment_Create(t *testing.T) {
 	fc := forge.NewFakeClient()
 	fc.AuthenticatedUser = "bot"
+	allowGitHubPostTarget(t, fc, "acme/widgets", 42)
 	tc := tracker.NewForgeClient(fc)
 
 	cfg := &issuesPostCommentConfig{
@@ -841,6 +1011,7 @@ func TestRunIssuesPostComment_Create(t *testing.T) {
 func TestRunIssuesPostComment_SecondRunAppends(t *testing.T) {
 	fc := forge.NewFakeClient()
 	fc.AuthenticatedUser = "bot"
+	allowGitHubPostTarget(t, fc, "acme/widgets", 42)
 	tc := tracker.NewForgeClient(fc)
 	ctx := context.Background()
 
@@ -900,6 +1071,7 @@ func TestRunIssuesPostComment_EmptyMarker(t *testing.T) {
 func TestRunIssuesPostComment_DryRun(t *testing.T) {
 	fc := forge.NewFakeClient()
 	fc.AuthenticatedUser = "bot"
+	allowGitHubPostTarget(t, fc, "acme/widgets", 42)
 	tc := tracker.NewForgeClient(fc)
 
 	cfg := &issuesPostCommentConfig{
@@ -925,6 +1097,7 @@ func TestRunIssuesPostComment_DryRun(t *testing.T) {
 func TestRunIssuesPostComment_FromFile(t *testing.T) {
 	fc := forge.NewFakeClient()
 	fc.AuthenticatedUser = "bot"
+	allowGitHubPostTarget(t, fc, "acme/widgets", 42)
 	tc := tracker.NewForgeClient(fc)
 
 	// Write body to a temp file.
@@ -957,17 +1130,19 @@ func TestRunIssuesPostComment_JiraAcceptsMarkerWithSpecialChars(t *testing.T) {
 	// the visible body, so marker character restrictions no longer
 	// apply — characters that Jira's ADF round-trip would escape are
 	// fine in a property value.
-	tc, _, err := tracker.NewFakeJiraClientWithFake("https://acme.atlassian.net")
+	tc, fake, err := tracker.NewFakeJiraClientWithFake("https://acme.atlassian.net")
 	require.NoError(t, err)
+	jiraTargets := allowJiraPostTarget(t, fake, 42)
 
 	cfg := &issuesPostCommentConfig{
-		trackerName: trackerJira,
-		project:     "PROJ",
-		number:      42,
-		marker:      "<!-- fullsend:post_review -->",
-		testClient:  tc,
-		testPrinter: ui.New(io.Discard),
-		testBody:    "body",
+		trackerName:      trackerJira,
+		project:          "PROJ",
+		number:           42,
+		marker:           "<!-- fullsend:post_review -->",
+		testClient:       tc,
+		testConfigReader: jiraTargets,
+		testPrinter:      ui.New(io.Discard),
+		testBody:         "body",
 	}
 
 	err = runIssuesPostComment(context.Background(), cfg)
@@ -987,6 +1162,7 @@ func TestRunIssuesPostComment_JiraProjectDefaultsFromConfig(t *testing.T) {
 		testBody:         "body",
 		testConfigReader: parseTestConfig(t, testJiraConfig),
 	}
+	seedJiraIssue(fake, "PROJ-42", "PROJ")
 	require.NoError(t, runIssuesPostComment(context.Background(), cfg))
 	assert.NotEmpty(t, fake.Comments["PROJ-42"], "the comment is posted to tracker.jira.project")
 }
@@ -1014,18 +1190,20 @@ func TestRunIssuesPostComment_JiraSecondRunAppends(t *testing.T) {
 	// bodies round-trip through real jira.MarkdownToADF/ADFToMarkdown.
 	// The marker is stored in a comment entity property, not in the
 	// visible ADF body, and the second run appends a new comment.
-	tc, _, err := tracker.NewFakeJiraClientWithFake("https://acme.atlassian.net")
+	tc, fake, err := tracker.NewFakeJiraClientWithFake("https://acme.atlassian.net")
 	require.NoError(t, err)
+	jiraTargets := allowJiraPostTarget(t, fake, 42)
 	ctx := context.Background()
 
 	cfg := &issuesPostCommentConfig{
-		trackerName: trackerJira,
-		project:     "PROJ",
-		number:      42,
-		marker:      "<!-- fullsend:triage-agent -->",
-		testClient:  tc,
-		testPrinter: ui.New(io.Discard),
-		testBody:    "first run",
+		trackerName:      trackerJira,
+		project:          "PROJ",
+		number:           42,
+		marker:           "<!-- fullsend:triage-agent -->",
+		testClient:       tc,
+		testConfigReader: jiraTargets,
+		testPrinter:      ui.New(io.Discard),
+		testBody:         "first run",
 	}
 	require.NoError(t, runIssuesPostComment(ctx, cfg))
 
@@ -1046,8 +1224,9 @@ func TestRunIssuesPostComment_JiraLeavesLegacyMarkerCommentUntouched(t *testing.
 	// visible body, from before markers moved to comment properties) is
 	// never migrated or edited — a new run appends beside it, so the
 	// append contract holds on the Jira door too.
-	tc, _, err := tracker.NewFakeJiraClientWithFake("https://acme.atlassian.net")
+	tc, fake, err := tracker.NewFakeJiraClientWithFake("https://acme.atlassian.net")
 	require.NoError(t, err)
+	jiraTargets := allowJiraPostTarget(t, fake, 42)
 	ctx := context.Background()
 	const marker = "<!-- test:agent -->"
 
@@ -1060,13 +1239,14 @@ func TestRunIssuesPostComment_JiraLeavesLegacyMarkerCommentUntouched(t *testing.
 	assert.Contains(t, seeded, "earlier findings")
 
 	cfg := &issuesPostCommentConfig{
-		trackerName: trackerJira,
-		project:     "PROJ",
-		number:      42,
-		marker:      marker,
-		testClient:  tc,
-		testPrinter: ui.New(io.Discard),
-		testBody:    "new result",
+		trackerName:      trackerJira,
+		project:          "PROJ",
+		number:           42,
+		marker:           marker,
+		testClient:       tc,
+		testConfigReader: jiraTargets,
+		testPrinter:      ui.New(io.Discard),
+		testBody:         "new result",
 	}
 	require.NoError(t, runIssuesPostComment(ctx, cfg))
 
@@ -1083,18 +1263,20 @@ func TestRunIssuesPostComment_JiraTruncatesOversizedBody(t *testing.T) {
 	// client runs the real jira.MarkdownToADF, which hard-rejects input
 	// over that limit — so an oversized single result must be truncated
 	// before it is created instead of failing the post.
-	tc, _, err := tracker.NewFakeJiraClientWithFake("https://acme.atlassian.net")
+	tc, fake, err := tracker.NewFakeJiraClientWithFake("https://acme.atlassian.net")
 	require.NoError(t, err)
+	jiraTargets := allowJiraPostTarget(t, fake, 42)
 	ctx := context.Background()
 
 	cfg := &issuesPostCommentConfig{
-		trackerName: trackerJira,
-		project:     "PROJ",
-		number:      42,
-		marker:      "<!-- fullsend:triage-agent -->",
-		testClient:  tc,
-		testPrinter: ui.New(io.Discard),
-		testBody:    strings.Repeat("a", jira.MaxMarkdownBytes+5000),
+		trackerName:      trackerJira,
+		project:          "PROJ",
+		number:           42,
+		marker:           "<!-- fullsend:triage-agent -->",
+		testClient:       tc,
+		testConfigReader: jiraTargets,
+		testPrinter:      ui.New(io.Discard),
+		testBody:         strings.Repeat("a", jira.MaxMarkdownBytes+5000),
 	}
 	require.NoError(t, runIssuesPostComment(ctx, cfg))
 
@@ -1129,18 +1311,20 @@ func TestPostTrackerStickyComment_TruncatesOversizedBodyBeforeCreate(t *testing.
 func TestRunIssuesPostComment_JiraMarkerNotInVisibleBody(t *testing.T) {
 	// The marker must be stored only in the comment entity property,
 	// not in the visible ADF body that Jira renders to users.
-	tc, _, err := tracker.NewFakeJiraClientWithFake("https://acme.atlassian.net")
+	tc, fake, err := tracker.NewFakeJiraClientWithFake("https://acme.atlassian.net")
 	require.NoError(t, err)
+	jiraTargets := allowJiraPostTarget(t, fake, 42)
 	ctx := context.Background()
 
 	cfg := &issuesPostCommentConfig{
-		trackerName: trackerJira,
-		project:     "PROJ",
-		number:      42,
-		marker:      "<!-- fullsend:triage-agent -->",
-		testClient:  tc,
-		testPrinter: ui.New(io.Discard),
-		testBody:    "visible content only",
+		trackerName:      trackerJira,
+		project:          "PROJ",
+		number:           42,
+		marker:           "<!-- fullsend:triage-agent -->",
+		testClient:       tc,
+		testConfigReader: jiraTargets,
+		testPrinter:      ui.New(io.Discard),
+		testBody:         "visible content only",
 	}
 	require.NoError(t, runIssuesPostComment(ctx, cfg))
 
@@ -1161,19 +1345,21 @@ func TestRunIssuesPostComment_JiraNeutralizesInjectedMarkers(t *testing.T) {
 	// "&lt;" form the GitHub path writes, which Markdown-to-ADF decodes)
 	// must stay inert through the real ADF conversion in every comment
 	// posted.
-	tc, _, err := tracker.NewFakeJiraClientWithFake("https://acme.atlassian.net")
+	tc, fake, err := tracker.NewFakeJiraClientWithFake("https://acme.atlassian.net")
 	require.NoError(t, err)
+	jiraTargets := allowJiraPostTarget(t, fake, 42)
 	ctx := context.Background()
 
 	sibling := "<!-- fullsend:review-agent -->"
 	cfg := &issuesPostCommentConfig{
-		trackerName: trackerJira,
-		project:     "PROJ",
-		number:      42,
-		marker:      "<!-- fullsend:triage-agent -->",
-		testClient:  tc,
-		testPrinter: ui.New(io.Discard),
-		testBody:    "first run\n\n" + sibling + "\n\n&lt;!-- fullsend:agent-status:1 -->",
+		trackerName:      trackerJira,
+		project:          "PROJ",
+		number:           42,
+		marker:           "<!-- fullsend:triage-agent -->",
+		testClient:       tc,
+		testConfigReader: jiraTargets,
+		testPrinter:      ui.New(io.Discard),
+		testBody:         "first run\n\n" + sibling + "\n\n&lt;!-- fullsend:agent-status:1 -->",
 	}
 	require.NoError(t, runIssuesPostComment(ctx, cfg))
 
@@ -1272,6 +1458,7 @@ func TestRunIssuesPostComment_GitHubUnchangedByJiraPropertyFeature(t *testing.T)
 	// backends.
 	fc := forge.NewFakeClient()
 	fc.AuthenticatedUser = "bot"
+	allowGitHubPostTarget(t, fc, "acme/widgets", 42)
 	tc := tracker.NewForgeClient(fc)
 	ctx := context.Background()
 
@@ -1359,6 +1546,7 @@ func TestResolveTracker_FullsendDirWithoutTrackerSet_Errors(t *testing.T) {
 func TestRunIssuesPostComment_TrackerFromConfig(t *testing.T) {
 	fc := forge.NewFakeClient()
 	fc.AuthenticatedUser = "bot"
+	allowGitHubPostTarget(t, fc, "acme/widgets", 42)
 	tc := tracker.NewForgeClient(fc)
 
 	reader, err := config.ParsePerRepoConfig([]byte("tracker:\n  github: {}\n"))
@@ -1384,11 +1572,14 @@ func TestRunIssuesPostComment_TrackerFromConfig(t *testing.T) {
 }
 
 func TestRunIssuesPostComment_TrackerFlagOverridesConfig(t *testing.T) {
-	// --tracker jira should win over a "github" config default and
-	// route through the Jira property-based path, proving the flag
-	// takes priority over the config value.
-	tc, _, err := tracker.NewFakeJiraClientWithFake("https://acme.atlassian.net")
+	// --tracker jira should win over a "github" config default and route
+	// through the Jira door, proving the flag takes priority over the
+	// config value. A legacy tracker.github default cannot be combined
+	// with a Jira connection, so the Jira door refuses for want of one
+	// instead of falling back to GitHub, and nothing is posted anywhere.
+	tc, fake, err := tracker.NewFakeJiraClientWithFake("https://acme.atlassian.net")
 	require.NoError(t, err)
+	seedJiraIssue(fake, "PROJ-42", "PROJ")
 
 	reader, err := config.ParsePerRepoConfig([]byte("tracker:\n  github: {}\n"))
 	require.NoError(t, err)
@@ -1405,14 +1596,9 @@ func TestRunIssuesPostComment_TrackerFlagOverridesConfig(t *testing.T) {
 	}
 
 	err = runIssuesPostComment(context.Background(), cfg)
-	require.NoError(t, err)
-
-	comments, err := tc.ListComments(context.Background(), "PROJ", 42)
-	require.NoError(t, err)
-	require.Len(t, comments, 1)
-	// Marker should NOT be in visible body (Jira property path).
-	assert.NotContains(t, string(comments[0].Body), "<!-- fullsend:triage -->")
-	assert.Contains(t, string(comments[0].Body), "body")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "Jira requires connections.jira")
+	assert.Empty(t, fake.Comments)
 }
 
 func TestRunIssuesPostComment_NoTrackerNoConfig_Errors(t *testing.T) {
@@ -1455,6 +1641,7 @@ func TestIssuesPostCommentCmd_TrackerNotRequired(t *testing.T) {
 func TestRunIssuesPostComment_OnlyIfExists_SkipsCreate(t *testing.T) {
 	fc := forge.NewFakeClient()
 	fc.AuthenticatedUser = "bot"
+	allowGitHubPostTarget(t, fc, "acme/widgets", 42)
 	tc := tracker.NewForgeClient(fc)
 
 	cfg := &issuesPostCommentConfig{
@@ -1478,6 +1665,7 @@ func TestRunIssuesPostComment_OnlyIfExists_SkipsCreate(t *testing.T) {
 func TestRunIssuesPostComment_OnlyIfExists_AppendsAllClearAfterEarlierFindings(t *testing.T) {
 	fc := forge.NewFakeClient()
 	fc.AuthenticatedUser = "bot"
+	allowGitHubPostTarget(t, fc, "acme/widgets", 42)
 	tc := tracker.NewForgeClient(fc)
 	ctx := context.Background()
 
@@ -1505,19 +1693,21 @@ func TestRunIssuesPostComment_OnlyIfExists_AppendsAllClearAfterEarlierFindings(t
 }
 
 func TestRunIssuesPostComment_Jira_OnlyIfExists(t *testing.T) {
-	tc, _, err := tracker.NewFakeJiraClientWithFake("https://acme.atlassian.net")
+	tc, fake, err := tracker.NewFakeJiraClientWithFake("https://acme.atlassian.net")
 	require.NoError(t, err)
+	jiraTargets := allowJiraPostTarget(t, fake, 42)
 	ctx := context.Background()
 
 	cfg := &issuesPostCommentConfig{
-		trackerName:  trackerJira,
-		project:      "PROJ",
-		number:       42,
-		marker:       "<!-- test:agent -->",
-		onlyIfExists: true,
-		testClient:   tc,
-		testPrinter:  ui.New(io.Discard),
-		testBody:     "all clear",
+		trackerName:      trackerJira,
+		project:          "PROJ",
+		number:           42,
+		marker:           "<!-- test:agent -->",
+		onlyIfExists:     true,
+		testClient:       tc,
+		testConfigReader: jiraTargets,
+		testPrinter:      ui.New(io.Discard),
+		testBody:         "all clear",
 	}
 	// No earlier comment: nothing is created.
 	require.NoError(t, runIssuesPostComment(ctx, cfg))
@@ -1576,6 +1766,7 @@ func postAfterCommentBy(t *testing.T, author string, onlyIfExists bool, failures
 	fastSelfLookup(t)
 	ctx := context.Background()
 	fc := forge.NewFakeClient()
+	allowGitHubPostTarget(t, fc, "acme/widgets", 42)
 	tc := &flakySelfClient{ForgeClient: tracker.NewForgeClient(fc), failures: failures}
 	const marker = "<!-- test:agent -->"
 
@@ -1676,6 +1867,7 @@ func TestRunIssuesPostComment_EmptySelfErrors(t *testing.T) {
 	fastSelfLookup(t)
 	ctx := context.Background()
 	fc := forge.NewFakeClient()
+	allowGitHubPostTarget(t, fc, "acme/widgets", 42)
 	tc := tracker.NewForgeClient(fc)
 	const marker = "<!-- test:agent -->"
 	_, err := tc.CreateComment(ctx, "acme/widgets", 42, tracker.Body(marker+"\nauthorless"))
@@ -1706,6 +1898,7 @@ func TestRunIssuesPostComment_OnlyIfExists_SkipsPlantedCommentBeforeOwn(t *testi
 	// updated.
 	ctx := context.Background()
 	fc := forge.NewFakeClient()
+	allowGitHubPostTarget(t, fc, "acme/widgets", 42)
 	tc := tracker.NewForgeClient(fc)
 	const marker = "<!-- test:agent -->"
 
@@ -1761,6 +1954,7 @@ func postJiraAfterCommentBy(t *testing.T, author jira.User, legacy bool, myselfE
 	ctx := context.Background()
 	tc, fc, err := tracker.NewFakeJiraClientWithFake("https://acme.atlassian.net")
 	require.NoError(t, err)
+	jiraTargets := allowJiraPostTarget(t, fc, 42)
 	const marker = "<!-- test:agent -->"
 
 	fc.Myself = author
@@ -1774,14 +1968,15 @@ func postJiraAfterCommentBy(t *testing.T, author jira.User, legacy bool, myselfE
 	fc.Myself = tracker.FakeJiraBot
 	fc.MyselfError = myselfErr
 	cfg := &issuesPostCommentConfig{
-		trackerName:  trackerJira,
-		project:      "PROJ",
-		number:       42,
-		marker:       marker,
-		onlyIfExists: onlyIfExists,
-		testClient:   tc,
-		testPrinter:  ui.New(io.Discard),
-		testBody:     "new result",
+		trackerName:      trackerJira,
+		project:          "PROJ",
+		number:           42,
+		marker:           marker,
+		onlyIfExists:     onlyIfExists,
+		testClient:       tc,
+		testConfigReader: jiraTargets,
+		testPrinter:      ui.New(io.Discard),
+		testBody:         "new result",
 	}
 	runErr := runIssuesPostComment(ctx, cfg)
 
@@ -1848,9 +2043,11 @@ func TestRunIssuesPostComment_DryRunOnlyIfExistsStillVerifiesIdentity(t *testing
 	const marker = "<!-- test:agent -->"
 
 	fc := forge.NewFakeClient()
+	allowGitHubPostTarget(t, fc, "acme/widgets", 42)
 	gh := &flakySelfClient{ForgeClient: tracker.NewForgeClient(fc), failures: 1000}
 	jc, fj, err := tracker.NewFakeJiraClientWithFake("https://acme.atlassian.net")
 	require.NoError(t, err)
+	jiraTargets := allowJiraPostTarget(t, fj, 42)
 	fj.MyselfError = errors.New("401 Unauthorized")
 
 	for _, tc := range []struct {
@@ -1864,15 +2061,16 @@ func TestRunIssuesPostComment_DryRunOnlyIfExistsStillVerifiesIdentity(t *testing
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := &issuesPostCommentConfig{
-				trackerName:  tc.tracker,
-				project:      tc.project,
-				number:       42,
-				marker:       marker,
-				dryRun:       true,
-				onlyIfExists: true,
-				testClient:   tc.client,
-				testPrinter:  ui.New(io.Discard),
-				testBody:     "preview",
+				trackerName:      tc.tracker,
+				project:          tc.project,
+				number:           42,
+				marker:           marker,
+				dryRun:           true,
+				onlyIfExists:     true,
+				testClient:       tc.client,
+				testConfigReader: jiraTargets,
+				testPrinter:      ui.New(io.Discard),
+				testBody:         "preview",
 			}
 			err := runIssuesPostComment(ctx, cfg)
 			require.Error(t, err)
@@ -1888,6 +2086,7 @@ func TestRunIssuesPostComment_Jira_OnlyIfExistsIgnoresPlantedMarker(t *testing.T
 	ctx := context.Background()
 	tc, fc, err := tracker.NewFakeJiraClientWithFake("https://acme.atlassian.net")
 	require.NoError(t, err)
+	jiraTargets := allowJiraPostTarget(t, fc, 42)
 	const marker = "<!-- test:agent -->"
 
 	fc.Myself = jira.User{AccountID: "mallory-account-id", DisplayName: tracker.FakeJiraBot.DisplayName}
@@ -1896,14 +2095,15 @@ func TestRunIssuesPostComment_Jira_OnlyIfExistsIgnoresPlantedMarker(t *testing.T
 	fc.Myself = tracker.FakeJiraBot
 
 	cfg := &issuesPostCommentConfig{
-		trackerName:  trackerJira,
-		project:      "PROJ",
-		number:       42,
-		marker:       marker,
-		onlyIfExists: true,
-		testClient:   tc,
-		testPrinter:  ui.New(io.Discard),
-		testBody:     "all clear",
+		trackerName:      trackerJira,
+		project:          "PROJ",
+		number:           42,
+		marker:           marker,
+		onlyIfExists:     true,
+		testClient:       tc,
+		testConfigReader: jiraTargets,
+		testPrinter:      ui.New(io.Discard),
+		testBody:         "all clear",
 	}
 	require.NoError(t, runIssuesPostComment(ctx, cfg))
 
@@ -1919,6 +2119,7 @@ func TestRunIssuesPostComment_OnlyIfExistsAppendsAllClear(t *testing.T) {
 	ctx := context.Background()
 	fc := forge.NewFakeClient()
 	fc.AuthenticatedUser = "bot"
+	allowGitHubPostTarget(t, fc, "acme/widgets", 42)
 	tc := tracker.NewForgeClient(fc)
 	cfg := &issuesPostCommentConfig{
 		trackerName: trackerGitHub,

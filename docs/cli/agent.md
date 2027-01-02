@@ -14,6 +14,15 @@ When `--fullsend-dir` is omitted and `.fullsend` does not exist, the command
 stops with `no .fullsend directory in the current directory; run from the
 repository root or pass --fullsend-dir <path>`.
 
+`agent add`, `agent set`, `agent update` and `agent remove` edit
+`config.yaml` in place. Only the `agents:` entries and
+`allowed_remote_resources:` prefixes they change are written; comments, key
+order, indentation and quoting everywhere else are left as they are, and new
+entries follow the indentation of the existing list. If the file cannot be
+edited in place with the same result (for example, it holds more than one
+YAML document), the command rewrites the whole file instead, which drops its
+comments.
+
 ## Commands
 
 | Command | Description |
@@ -21,7 +30,8 @@ repository root or pass --fullsend-dir <path>`.
 | `fullsend agent new <name>` | Generate a complete custom agent and register it |
 | `fullsend agent add <url-or-path>` | Register an agent in config |
 | `fullsend agent list` | List registered agents |
-| `fullsend agent update <name> [sha]` | Update a URL agent or a local harness `base:` URL to a new commit SHA |
+| `fullsend agent update <name> [sha-or-ref]` | Update a URL agent or a local harness `base:` URL to a new commit SHA |
+| `fullsend agent update --all [sha-or-ref]` | Update every agent that has something to pin |
 | `fullsend agent set <name>` | Set an agent's runtime, model or effort |
 | `fullsend agent remove <name>` | Remove an agent from config |
 
@@ -353,7 +363,7 @@ stale provider profiles, schema validation, triggers that never fire), see
 
 ## `agent add`
 
-Register an agent in config by URL or local path. URL sources are automatically pinned to a specific commit SHA and annotated with a `#sha256=...` integrity hash. When a URL references a branch or tag (rather than a commit SHA), the original ref is stored in the config entry's `ref` field so that subsequent `agent update` calls re-resolve against the same branch. The URL prefix is added to `allowed_remote_resources` only when the effective allowlist does not already cover it; the effective allowlist is the layered list plus fullsend's default prefixes. The prefix is appended to the config's own list only: entries the parent chain resolves (fullsend's defaults, `GITHUB_SERVER_URL`-derived prefixes, `config.base.yaml` entries) are never written into `config.yaml`.
+Register an agent in config by URL or local path. URL sources are automatically pinned to a specific commit SHA and annotated with a `#sha256=...` integrity hash. For a branch, `agent add` stores the branch name in `ref`. For a tag, it stores `tag:<name>` (for example, `ref: tag:v1.0.0`). This keeps `agent update` on the same branch or tag even if both share a name. The URL prefix is added to `allowed_remote_resources` only when the effective allowlist does not already cover it; the effective allowlist is the layered list plus fullsend's default prefixes. The prefix is appended to the config's own list only: entries the parent chain resolves (fullsend's defaults, `GITHUB_SERVER_URL`-derived prefixes, `config.base.yaml` entries) are never written into `config.yaml`.
 
 ```bash
 fullsend agent add https://github.com/my-org/agents/blob/main/harness/lint.yaml
@@ -367,7 +377,7 @@ fullsend agent add harness/custom-review.yaml --name my-review
 | `--fullsend-dir` | `.fullsend` | Path to the `.fullsend` configuration directory |
 | `--name` | derived from filename | Explicit agent name |
 
-GitHub blob URLs are resolved to pinned `raw.githubusercontent.com` URLs. Branch names containing `/` (for example `.../blob/user/feature/harness/lint.yaml`) are resolved by probing successively longer branch candidates. If no candidate matches, the default branch is used. Non-GitHub URLs must already contain a commit SHA in the path. Local paths must be relative, must not contain path traversal (`..`), and the file must exist. If an agent with the same name already exists, the command fails.
+GitHub blob URLs are resolved to pinned `raw.githubusercontent.com` URLs. The ref in the URL is resolved as a branch first, then as a tag; an annotated tag is pinned to the commit it points at. Ref names containing `/` (for example `.../blob/user/feature/harness/lint.yaml`) are resolved by probing successively longer candidates, trying every branch candidate before any tag candidate. If the ref matches neither a branch nor a tag, the command fails and names the ref; it never substitutes the default branch. Non-GitHub URLs must already contain a commit SHA in the path. Local paths must be relative, must not contain path traversal (`..`), and the file must exist. If an agent with the same name already exists, the command fails.
 
 ## `agent list`
 
@@ -389,8 +399,9 @@ the `#sha256=...` integrity hash suffix is stripped from the displayed source
 for readability. Disabled agents (`enabled: false`) are included in the listing.
 A built-in agent tuned by an entry without `source:` shows `(built-in)`. An
 entry's settings follow in brackets, for example `[model=sonnet effort=high]`;
-an entry with an `agents[].trigger` shows `trigger` there, and one with a
-`harness:` block shows `harness`.
+an entry with an `agents[].trigger` shows `trigger` there, one that sets
+`trigger_modes` shows `trigger_modes`, and one with a `harness:` block shows
+`harness`. The JSON document does not include `trigger_modes` in schema version 1.
 
 Example output:
 ```
@@ -476,21 +487,49 @@ that CLI version.
 
 ## `agent update`
 
-Update a URL-based agent, or a local-path agent's `base:` URL, to a new commit SHA and recompute the `#sha256=...` integrity hash. If no SHA is provided, the branch ref stored at adoption time is re-resolved; if no ref was stored, the default branch HEAD is used. `agent add` never stores a ref for local-path sources, so an `agent update` on a local-path agent's `base:` URL without an explicit SHA always resolves the base repo's default branch — pass an explicit SHA if the `base:` URL was originally pinned to a different branch.
+Update a URL-based agent, or a local-path agent's `base:` URL, to a new commit SHA and recompute the `#sha256=...` integrity hash.
+
+The optional argument is a commit SHA, a branch or a tag:
+
+- **A 40-character lowercase hex commit SHA** pins that commit. The stored `ref` stays as it is.
+- **A branch or tag name** is resolved to its commit. The command looks for a branch first and then for a tag, as `agent add` does. It records the name in the entry's `ref`: a branch by name, a tag as `tag:<name>` (for example, `ref: tag:v0.59.0`). A later `agent update` without an argument then resolves the same branch or tag. If the name exists as neither a branch nor a tag, the command fails and writes nothing. It does not fall back to the default branch. An abbreviated or uppercase hex string is not treated as a SHA: it is looked up as a branch or tag name.
+- **No argument** resolves the stored branch or tag. If it no longer exists, the command fails. Only entries without a stored ref use the default branch HEAD. `agent add` never stores a ref for local-path sources, so without a stored ref an `agent update` on a local-path agent's `base:` URL resolves the base repo's default branch. Pass a SHA, branch or tag if the `base:` URL was originally pinned to a different branch.
 
 ```bash
 fullsend agent update triage
 fullsend agent update triage a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2
+fullsend agent update triage v0.59.0
 fullsend agent update code
+fullsend agent update --all v0.59.0
 ```
+
+### Update every agent
+
+`agent update --all [sha-or-ref]` updates every agent that has something to pin: URL agents and local-path agents whose harness has a `base:` URL. The argument works as for a single agent and applies to every agent. The command skips agents with nothing to pin, such as built-in agents and local harnesses without a `base:` URL.
+
+When one agent fails, the command leaves that agent's entry unchanged and still updates the others. For example, an agent fails when its source repository has no branch or tag with the given name, or when it is a non-GitHub URL agent and the argument is not a commit SHA. When agents share one local harness file but resolve to different pins, the file can hold only one of them. The command leaves that harness unchanged and reports each of those agents as failed. Agents that share a harness are also applied together: if writing the harness or `config.yaml` fails for one of them, the command restores both files and reports every agent on that harness as failed.
+
+The command ends with one line per agent:
+
+```text
+triage  e0e1e2e3e4e5 -> a0a1a2a3a4a5
+code    unchanged (a0a1a2a3a4a5)
+review  ref (none) -> tag:v1 (a0a1a2a3a4a5)
+docs    integrity hash updated (a0a1a2a3a4a5)
+lint    skipped (nothing to pin)
+fix     failed: ref "v0.59.0" not found as a branch or tag in my-org/agents: ...
+```
+
+The exit code is non-zero only when an update failed. Skipped and unchanged agents do not affect it.
 
 ### Flags
 
 | Flag | Default | Description |
 |------|---------|-------------|
+| `--all` | `false` | Update every agent that has something to pin. Takes no agent name |
 | `--fullsend-dir` | `.fullsend` | Path to the `.fullsend` configuration directory |
 
-URL agents are re-pinned in `config.yaml`. Local-path agents whose harness YAML has a `base:` URL are re-pinned in that YAML file; `config.yaml` is left unchanged. Local-path agents without a `base:` URL have nothing to pin. Non-GitHub URLs require an explicit SHA argument. The integrity hash is recomputed by fetching the content at the new SHA.
+URL agents are re-pinned in `config.yaml`. Local-path agents whose harness YAML has a `base:` URL are re-pinned in that YAML file. For them, `config.yaml` changes only when a branch or tag argument records a new `ref`. Local-path agents without a `base:` URL have nothing to pin. Non-GitHub URLs require a commit SHA argument. The integrity hash is recomputed by fetching the content at the new SHA. An agent is reported as unchanged only when the commit, the stored ref and the integrity hash all stay the same. Otherwise the output names what was rewritten: the commit, the ref, or the integrity hash. Rewriting a local harness keeps the file's permissions.
 
 ## `agent set`
 

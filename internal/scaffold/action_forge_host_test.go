@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -148,7 +149,9 @@ func TestActionDetectInstallMethodUsesJobAPIURL(t *testing.T) {
 				case "/api/v3/repos/fullsend-ai/fullsend/releases/latest":
 					_, _ = w.Write([]byte(`{"tag_name":"v1.2.3"}`))
 				case "/api/v3/repos/fullsend-ai/fullsend/git/tags/" + commitSHA:
-					_, _ = w.Write([]byte(`{}`))
+					// GitHub's answer for a commit; wantPaths checks it is
+					// not retried.
+					http.Error(w, `{"message":"Not Found"}`, http.StatusNotFound)
 				case "/api/v3/repos/fullsend-ai/fullsend/tags":
 					_, _ = w.Write([]byte(`[{"name":"v1.2.3","commit":{"sha":"` + commitSHA + `"}}]`))
 				case "/api/v3/repos/fullsend-ai/fullsend/releases/tags/v1.2.3":
@@ -183,6 +186,56 @@ func TestActionDetectInstallMethodUsesJobAPIURL(t *testing.T) {
 			assert.Equal(t, tc.wantPaths, paths)
 		})
 	}
+}
+
+// TestActionRetriesTagLookup checks that the annotated tag lookup outlasts the
+// errors curl's own --retry gives up on: a lost connection and a 403.
+func TestActionRetriesTagLookup(t *testing.T) {
+	for _, tool := range []string{"bash", "curl", "jq"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skipf("%s not available: %v", tool, err)
+		}
+	}
+	const (
+		tagSHA    = "0123456789abcdef0123456789abcdef01234567"
+		commitSHA = "89abcdef0123456789abcdef0123456789abcdef"
+	)
+	var lookups atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/fullsend-ai/fullsend/git/tags/" + tagSHA:
+			switch lookups.Add(1) {
+			case 1:
+				panic(http.ErrAbortHandler) // closes the connection without an answer
+			case 2:
+				w.WriteHeader(http.StatusForbidden)
+			default:
+				_, _ = w.Write([]byte(`{"object":{"sha":"` + commitSHA + `"}}`))
+			}
+		case "/repos/fullsend-ai/fullsend/tags":
+			_, _ = w.Write([]byte(`[{"name":"v1.2.3","commit":{"sha":"` + commitSHA + `"}}]`))
+		}
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "sleep"), []byte("#!/bin/sh\n"), 0o755))
+	outputPath := filepath.Join(dir, "github-output")
+	cmd := exec.Command("bash", "-c", compositeActionStepNamed(t, "action.yml", "Detect install method").Run)
+	cmd.Env = append(os.Environ(),
+		"PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"),
+		"VERSION="+tagSHA,
+		"GH_TOKEN=token",
+		"API_URL="+srv.URL,
+		"GITHUB_WORKSPACE="+dir,
+		"GITHUB_OUTPUT="+outputPath,
+	)
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, string(out))
+	got, err := os.ReadFile(outputPath)
+	require.NoError(t, err)
+	assert.Equal(t, "install-method=release\nversion-url=v1.2.3\nversion-asset=1.2.3\n", string(got))
+	assert.EqualValues(t, 3, lookups.Load())
 }
 
 // TestActionReleaseDownloadUsesJobServerURL checks the release asset URL is

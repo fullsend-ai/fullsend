@@ -65,15 +65,24 @@ var versionCommentPattern = regexp.MustCompile(`# (v\d+\.\d+\.\d+(?:-[a-zA-Z0-9.
 var gitlabVersionMarkerPattern = regexp.MustCompile(
 	`#\s*fullsend-ref:\s+(?:\S+\s+\()?(v\d+\.\d+\.\d+(?:-[a-zA-Z0-9.-]+)?)`)
 
-// versionSources lists, in order, the scaffold files that carry the
-// installed fullsend version and the pattern that extracts it: the GitHub
-// shim workflow and the GitLab pipeline wrapper.
-var versionSources = []struct {
-	path    string
-	pattern *regexp.Regexp
-}{
-	{".github/workflows/fullsend.yaml", versionCommentPattern},
-	{fullsendPipelineInclude, gitlabVersionMarkerPattern},
+// Inspect GitHub shims in the same order as readWorkflowContent.
+var versionSources = append(GitHubForgeConfig().WorkflowPaths, fullsendPipelineInclude)
+
+func scaffoldVersion(path string, content []byte) string {
+	pattern := versionCommentPattern
+	if path == fullsendPipelineInclude {
+		pattern = gitlabVersionMarkerPattern
+	}
+	if matches := pattern.FindSubmatch(content); len(matches) > 1 {
+		return string(matches[1])
+	}
+	// A GitHub shim pinned directly to a release can omit the SHA comment.
+	if path != fullsendPipelineInclude {
+		if ref := extractWorkflowRef(content, GitHubForgeConfig()); isSemver(ref) {
+			return ref
+		}
+	}
+	return ""
 }
 
 // ScaffoldMetadataOpts holds pre-fetched values for BuildScaffoldPRMetadata.
@@ -205,21 +214,18 @@ func upgradeMetadata(oldVersion, newVersion string) ScaffoldPRMetadata {
 }
 
 // detectExistingVersion reads the installed scaffold from the target
-// repository and extracts the version tag from its traceability comment:
-// "# v0.25.2" in the GitHub shim workflow, or the "# fullsend-ref:" marker
-// in the GitLab pipeline wrapper. Returns an empty string if neither file
-// exists or no version is found.
+// repository and extracts the version from a GitHub shim or GitLab
+// pipeline wrapper. Returns an empty string if no version is found.
 func detectExistingVersion(ctx context.Context, client forge.Client,
 	owner, repo string) string {
 
-	for _, src := range versionSources {
-		content, err := client.GetFileContent(ctx, owner, repo, src.path)
+	for _, path := range versionSources {
+		content, err := client.GetFileContent(ctx, owner, repo, path)
 		if err != nil {
 			continue
 		}
-		matches := src.pattern.FindSubmatch(content)
-		if len(matches) > 1 {
-			return string(matches[1])
+		if version := scaffoldVersion(path, content); version != "" {
+			return version
 		}
 	}
 	return ""
@@ -245,17 +251,17 @@ func RuntimeSection(runtime string) string {
 // about to be committed, using the same markers as detectExistingVersion.
 // Returns an empty string if none of the files carries a version.
 func detectDeliveredVersion(files []forge.TreeFile) string {
-	for _, src := range versionSources {
+	for _, path := range versionSources {
 		for _, f := range files {
-			if f.Path != src.path || f.Delete {
+			if f.Path != path || f.Delete {
 				continue
 			}
 			content, err := f.Bytes()
 			if err != nil {
 				continue
 			}
-			if matches := src.pattern.FindSubmatch(content); len(matches) > 1 {
-				return string(matches[1])
+			if version := scaffoldVersion(path, content); version != "" {
+				return version
 			}
 		}
 	}

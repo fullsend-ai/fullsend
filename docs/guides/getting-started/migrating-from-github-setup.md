@@ -133,8 +133,9 @@ These inputs are never written to `repos.yaml`:
 |---|---|
 | Secrets and sensitive provisioning | `--openai-api-key`, `--jira-token`, `--jira-email`, `--jira-client-id`, `--jira-client-secret`, `--vertex-project`, `--vertex-wif-provider`, `--gitlab-role-token role=token` (repeatable), `--gitlab-role-registry`, `--gitlab-token` (or `GITLAB_TOKEN`) |
 | Repository selection | `--changed-from` compares the manifest with an older file for this run. |
+| Workflow upgrades from a fork | `--scaffold-only` and the optional `--scaffold-fork owner/repo` apply to [existing non-vendored GitHub installations](../../cli/repos.md#upgrade-workflows-from-a-fork). |
 | Local vendoring artifacts | `--fullsend-binary`, `--fullsend-source`. Valid only when a selected repository resolves `vendor: true`; otherwise install fails and points at `fullsend repos set defaults.vendor true` |
-| One-run controls | `-f` / `--manifest`, `--dry-run`, `--json`, `--direct`, `--concurrency`, `--force`, `--reactivate-schedules`, `--rotate-gitlab-roles`, `--rotate-gitlab-role`, `--rotate-gitlab-trigger-token`, `--rotate-gitlab-trigger-account`, `--rotate-trace-signing-key` |
+| One-run controls | `-f` / `--manifest`, `--dry-run`, `--json`, `--direct`, `--concurrency`, `--force`, `--reactivate-schedules`, `--require-manifest-protection`, `--rotate-gitlab-roles`, `--rotate-gitlab-role`, `--rotate-gitlab-trigger-token`, `--rotate-gitlab-trigger-account`, `--rotate-trace-signing-key` |
 
 `--vertex-project` and `--vertex-wif-provider` are optional when the
 effective configuration declares `inference.project` and
@@ -181,7 +182,7 @@ through the inference gateway (`config.inference.gateway`) needs no
 Values resolve the same way on every install, dry run, and status run:
 
 - **Manifest fields** (`fullsend_ref`, `mint_url`, `mint_mode`, `app_set`,
-  `inference.auth`, `vendor`, `signoff`, `config_base`) resolve entry →
+  `inference.auth`, `vendor`, `signoff`, `config_base`, `code_owners`) resolve entry →
   forge section → `defaults`, at the levels each field supports.
 - **Managed configuration** (`config`) resolves field by field, from lowest
   to highest priority: code defaults, the `config_base` preset,
@@ -413,7 +414,7 @@ the rest of the fleet still converges and the run exits non-zero.
 Install rejects a rewrite that makes the effective configuration less
 restrictive than the current one unless `repos.yaml` declares that
 relaxation. The compared keys are `kill_switch`, `roles`,
-`allowed_remote_resources`, agent `enabled: false` suppressions,
+`allowed_remote_resources`, disabled agents, disabled `trigger_modes` switches,
 `tracker.<provider>.allowed_targets`, `connections.<name>.allowed_targets`,
 `connections` (reported when the managed configuration's connections and
 entity sources do not resolve), `inference.gateway.url`,

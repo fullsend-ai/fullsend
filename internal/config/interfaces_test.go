@@ -69,6 +69,172 @@ func TestPerRepoConfig_AgentEntries_TriggerLayeredMerge(t *testing.T) {
 	assert.Equal(t, parentTrigger, merged[0].Trigger, "a blank trigger inherits the parent's")
 }
 
+func TestPerRepoConfig_AgentEntries_TriggerModesLayeredMerge(t *testing.T) {
+	parentBot := false
+	parent := &perRepoConfig{
+		Agents: []AgentEntry{{Name: "code", TriggerModes: TriggerModes{Bot: &parentBot}}},
+	}
+
+	inherit := &perRepoConfig{parent: parent, Agents: []AgentEntry{{Name: "code", Model: "sonnet"}}}
+	merged := inherit.AgentEntries()
+	require.Len(t, merged, 1)
+	require.NotNil(t, merged[0].TriggerModes.Bot)
+	assert.False(t, *merged[0].TriggerModes.Bot, "an omitted mode inherits the parent's")
+	assert.Nil(t, merged[0].TriggerModes.Human)
+	assert.True(t, merged[0].HasSettings())
+
+	overlayManual := false
+	overlayHuman := false
+	overlayBot := true
+	override := &perRepoConfig{parent: parent, Agents: []AgentEntry{{
+		Name:         "code",
+		TriggerModes: TriggerModes{Manual: &overlayManual, Human: &overlayHuman, Bot: &overlayBot},
+	}}}
+	merged = override.AgentEntries()
+	require.Len(t, merged, 1)
+	require.NotNil(t, merged[0].TriggerModes.Manual)
+	require.NotNil(t, merged[0].TriggerModes.Human)
+	require.NotNil(t, merged[0].TriggerModes.Bot)
+	assert.False(t, *merged[0].TriggerModes.Manual)
+	assert.False(t, *merged[0].TriggerModes.Human, "an overlay mode replaces that field only")
+	assert.True(t, *merged[0].TriggerModes.Bot)
+
+	// Mutating the merged value must reach neither the parent layer nor the
+	// overlay layer.
+	*merged[0].TriggerModes.Bot = false
+	*merged[0].TriggerModes.Manual = true
+	assert.False(t, parentBot, "the merge must not write to the parent layer")
+	assert.True(t, overlayBot, "the merge must not write to the overlay layer")
+	assert.False(t, overlayManual, "the merge must not write to the overlay layer")
+}
+
+func TestPerRepoConfig_AgentEntries_TriggerModesNoAliasing(t *testing.T) {
+	newParent := func() (*perRepoConfig, *bool) {
+		bot := false
+		return &perRepoConfig{Agents: []AgentEntry{{Name: "code", TriggerModes: TriggerModes{Bot: &bot}}}}, &bot
+	}
+
+	t.Run("inherited unchanged from parent", func(t *testing.T) {
+		parent, bot := newParent()
+		child := &perRepoConfig{parent: parent, Agents: []AgentEntry{{Name: "review", Model: "sonnet"}}}
+		merged := child.AgentEntries()
+		var code *AgentEntry
+		for i := range merged {
+			if merged[i].Name == "code" {
+				code = &merged[i]
+			}
+		}
+		require.NotNil(t, code)
+		require.NotNil(t, code.TriggerModes.Bot)
+		*code.TriggerModes.Bot = true
+		assert.False(t, *bot, "an entry inherited without an overlay must not alias the parent")
+	})
+
+	t.Run("overlay-only entry", func(t *testing.T) {
+		parent, _ := newParent()
+		human := false
+		child := &perRepoConfig{parent: parent, Agents: []AgentEntry{{Name: "fix", TriggerModes: TriggerModes{Human: &human}}}}
+		merged := child.AgentEntries()
+		var fix *AgentEntry
+		for i := range merged {
+			if merged[i].Name == "fix" {
+				fix = &merged[i]
+			}
+		}
+		require.NotNil(t, fix)
+		require.NotNil(t, fix.TriggerModes.Human)
+		*fix.TriggerModes.Human = true
+		assert.False(t, human, "an overlay-only entry must not alias the overlay layer")
+	})
+
+	t.Run("cloneAgentEntries", func(t *testing.T) {
+		manual := false
+		in := []AgentEntry{{Name: "code", TriggerModes: TriggerModes{Manual: &manual}}}
+		out := cloneAgentEntries(in)
+		require.NotNil(t, out[0].TriggerModes.Manual)
+		*out[0].TriggerModes.Manual = true
+		assert.False(t, manual, "the clone must not alias the source entry")
+	})
+}
+
+func TestTriggerModes_UnmarshalYAMLRejectsUnknownKeys(t *testing.T) {
+	for _, doc := range []string{
+		"name: review\ntrigger_modes:\n  humans: false\n",
+		"name: review\ntrigger_modes:\n  bots: false\n",
+		"name: review\ntrigger_modes:\n  manual: false\n  bot: true\n  extra: true\n",
+	} {
+		var entry AgentEntry
+		err := yaml.Unmarshal([]byte(doc), &entry)
+		require.Error(t, err, doc)
+		assert.Contains(t, err.Error(), "trigger_modes")
+		assert.Contains(t, err.Error(), "unknown key")
+	}
+
+	var entry AgentEntry
+	err := yaml.Unmarshal([]byte("name: review\ntrigger_modes:\n  human: maybe\n"), &entry)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "human")
+
+	err = yaml.Unmarshal([]byte("name: review\ntrigger_modes: yes\n"), &entry)
+	require.Error(t, err)
+
+	entry = AgentEntry{}
+	require.NoError(t, yaml.Unmarshal([]byte("name: review\ntrigger_modes:\n"), &entry))
+	assert.False(t, entry.TriggerModes.Set())
+
+	entry = AgentEntry{}
+	require.NoError(t, yaml.Unmarshal([]byte("name: review\ntrigger_modes: {}\n"), &entry))
+	assert.False(t, entry.TriggerModes.Set())
+}
+
+func TestTriggerModes_UnknownKeyFailsConfigLoad(t *testing.T) {
+	// .fullsend/config.yaml
+	_, err := ParsePerRepoConfigWriter([]byte("agents:\n  - name: review\n    trigger_modes:\n      humans: false\n"))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "unknown key")
+
+	_, err = ParsePerRepoConfigWriterLayered([]byte("agents:\n  - name: review\n    trigger_modes:\n      bots: false\n"), nil)
+	require.Error(t, err)
+
+	// repos.yaml config: block (ManagedConfig)
+	var managed ManagedConfig
+	err = yaml.Unmarshal([]byte("agents:\n  - name: review\n    trigger_modes:\n      bots: false\n"), &managed)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "unknown key")
+
+	require.NoError(t, yaml.Unmarshal([]byte("agents:\n  - name: review\n    trigger_modes:\n      bot: false\n"), &managed))
+}
+
+func TestTriggerModes_RejectDuplicateKeys(t *testing.T) {
+	for _, key := range []string{"manual", "human", "bot"} {
+		for _, values := range [][2]string{{"false", "true"}, {"false", "null"}, {"null", "false"}} {
+			t.Run(key+"/"+values[0]+"-"+values[1], func(t *testing.T) {
+				data := []byte("agents:\n  - name: review\n    trigger_modes: {" +
+					key + ": " + values[0] + ", " + key + ": " + values[1] + "}\n")
+				want := `trigger_modes: duplicate key "` + key + `"`
+				_, err := ParsePerRepoConfigWriter(data)
+				require.ErrorContains(t, err, want)
+				_, err = ParsePerRepoConfigWriterLayered(data, nil)
+				require.ErrorContains(t, err, want)
+				var managed ManagedConfig
+				require.ErrorContains(t, yaml.Unmarshal(data, &managed), want)
+			})
+		}
+	}
+}
+
+func TestAgentEntry_TriggerModesYAML(t *testing.T) {
+	var entry AgentEntry
+	require.NoError(t, yaml.Unmarshal([]byte("name: review\ntrigger_modes:\n  manual: false\n  human: true\n"), &entry))
+	require.NotNil(t, entry.TriggerModes.Manual)
+	require.NotNil(t, entry.TriggerModes.Human)
+	assert.Nil(t, entry.TriggerModes.Bot)
+	assert.False(t, *entry.TriggerModes.Manual)
+	assert.True(t, *entry.TriggerModes.Human)
+	assert.True(t, entry.TriggerModes.Set())
+	assert.True(t, entry.HasSettings())
+}
+
 func TestPerRepoConfig_AgentEntries_HarnessLayeredMerge(t *testing.T) {
 	w, err := ParsePerRepoConfigWriterLayered([]byte(`
 agents:

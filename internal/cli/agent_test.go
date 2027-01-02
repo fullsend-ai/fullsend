@@ -627,7 +627,7 @@ func TestRunAgentUpdate_LocalPathEmptySource(t *testing.T) {
 	dir := t.TempDir()
 	writePerRepoConfig(t, dir, `agents:
   - name: code
-    enabled: false
+    model: opus
 `)
 
 	printer := ui.New(os.Stdout)
@@ -795,7 +795,7 @@ func TestRunAgentUpdate_NotFound(t *testing.T) {
 	assert.Contains(t, err.Error(), "not found")
 }
 
-func TestRunAgentUpdate_InvalidSHA(t *testing.T) {
+func TestRunAgentUpdate_NonSHAArgIsResolvedAsRef(t *testing.T) {
 	dir := t.TempDir()
 	hash := "3333333333333333333333333333333333333333333333333333333333333333"
 	writePerRepoConfig(t, dir, `agents:
@@ -804,10 +804,11 @@ allowed_remote_resources:
   - "https://raw.githubusercontent.com/org/repo/"
 `)
 
+	// A non-SHA argument names a branch or tag, which needs the forge.
 	printer := ui.New(os.Stdout)
 	err := runAgentUpdate(context.Background(), "triage", "not-a-sha", dir, nil, printer)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "invalid commit SHA")
+	assert.Contains(t, err.Error(), "forge client for branch resolution")
 }
 
 // --- agent remove tests ---
@@ -1005,33 +1006,78 @@ func TestPinAgentURL_NilForgeClient(t *testing.T) {
 	assert.Contains(t, err.Error(), "forge client for branch resolution")
 }
 
-func TestPinAgentURL_RefFallbackToDefaultBranch(t *testing.T) {
-	resolvedSHA := "e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6"
-	harnessContent := []byte("role: coder\n")
-
-	_, policy := newAgentTestServer(t, map[string][]byte{
-		"/" + resolvedSHA + "/harness/triage.yaml": harnessContent,
-	})
-
-	origPolicy := fetch.DefaultPolicy
-	fetch.DefaultPolicy = policy
-	defer func() { fetch.DefaultPolicy = origPolicy }()
-
+func TestPinAgentURL_UnresolvableRefErrors(t *testing.T) {
+	// A ref that exists as neither a branch nor a tag must fail rather
+	// than silently pinning the default branch.
 	client := forge.NewFakeClient()
 	client.Repos = []forge.Repository{{
 		FullName:      "org/repo",
 		DefaultBranch: "main",
 	}}
-	client.BranchRefs["org/repo/main"] = resolvedSHA
+	client.BranchRefs["org/repo/main"] = "e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6"
 
 	source := "https://raw.githubusercontent.com/org/repo/some-tag/harness/triage.yaml"
 
 	var buf strings.Builder
 	printer := ui.New(&buf)
-	_, _, err := pinAgentURL(context.Background(), source, client, printer)
-	// Fetch fails (raw.githubusercontent.com != test server) but resolution path was exercised
+	pinned, ref, err := pinAgentURL(context.Background(), source, client, printer)
 	require.Error(t, err)
-	assert.Contains(t, buf.String(), "falling back to default branch")
+	assert.True(t, forge.IsNotFound(err), "expected not-found error, got %v", err)
+	assert.Contains(t, err.Error(), `ref "some-tag" not found as a branch or tag in org/repo`)
+	assert.NotContains(t, err.Error(), "fetching", "must not fetch content for an unresolved ref")
+	assert.Empty(t, pinned)
+	assert.Empty(t, ref)
+	assert.NotContains(t, buf.String(), "falling back to default branch")
+	assert.NotContains(t, buf.String(), "Resolved to")
+}
+
+func TestPinAgentURL_ResolvesTag(t *testing.T) {
+	// A blob URL naming a tag pins the tag's commit, not the default branch.
+	tagSHA := "87a43fcb849546b267a619434ca19dedde8df476"
+
+	origPolicy := fetch.DefaultPolicy
+	fetch.DefaultPolicy = fetch.FetchPolicy{Offline: true}
+	defer func() { fetch.DefaultPolicy = origPolicy }()
+
+	client := forge.NewFakeClient()
+	client.Repos = []forge.Repository{{FullName: "org/repo", DefaultBranch: "main"}}
+	client.BranchRefs["org/repo/main"] = "416a47dd08e9416a47dd08e9416a47dd08e9416a"
+	client.Refs["org/repo/tags/v0.54.0"] = tagSHA
+
+	var buf strings.Builder
+	printer := ui.New(&buf)
+	_, _, err := pinAgentURL(context.Background(),
+		"https://github.com/org/repo/blob/v0.54.0/harness/fix.yaml",
+		client, printer)
+	// Fetch fails (offline policy) but the pinned URL is in the error.
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "https://raw.githubusercontent.com/org/repo/"+tagSHA+"/harness/fix.yaml")
+
+	output := buf.String()
+	assert.Contains(t, output, "org/repo@v0.54.0")
+	assert.Contains(t, output, "Resolved to "+tagSHA[:12])
+	assert.NotContains(t, output, "Using ref")
+	assert.NotContains(t, output, "falling back to default branch")
+}
+
+func TestPinAgentURL_TagWithSlash(t *testing.T) {
+	tagSHA := "f1f2f3f4f5f6f7f8f9f0e1e2e3e4e5e6e7e8e9e0"
+
+	origPolicy := fetch.DefaultPolicy
+	fetch.DefaultPolicy = fetch.FetchPolicy{Offline: true}
+	defer func() { fetch.DefaultPolicy = origPolicy }()
+
+	client := forge.NewFakeClient()
+	client.Refs["org/repo/tags/release/v1"] = tagSHA
+
+	var buf strings.Builder
+	printer := ui.New(&buf)
+	_, _, err := pinAgentURL(context.Background(),
+		"https://github.com/org/repo/blob/release/v1/dir/agent.yaml",
+		client, printer)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "https://raw.githubusercontent.com/org/repo/"+tagSHA+"/dir/agent.yaml")
+	assert.Contains(t, buf.String(), `Using ref "release/v1"`)
 }
 
 func TestPinAgentURL_TransientErrorDoesNotFallback(t *testing.T) {
@@ -1111,21 +1157,15 @@ func TestPinAgentURL_BranchWithSlash(t *testing.T) {
 	assert.Contains(t, err.Error(), "https://raw.githubusercontent.com/org/repo/"+resolvedSHA+"/dir/agent.yaml")
 
 	output := buf.String()
-	assert.Contains(t, output, `Using branch "user/feature"`)
+	assert.Contains(t, output, `Using ref "user/feature"`)
 	assert.Contains(t, output, "Resolved to "+resolvedSHA[:12])
 	assert.NotContains(t, output, "falling back to default branch")
 }
 
-func TestPinAgentURL_UnresolvedRefFetchErrorExplainsFallback(t *testing.T) {
-	mainSHA := "b9b8b7b6b5b4b3b2b1b0a9a8a7a6a5a4a3a2a1a0"
-
-	origPolicy := fetch.DefaultPolicy
-	fetch.DefaultPolicy = fetch.FetchPolicy{Offline: true}
-	defer func() { fetch.DefaultPolicy = origPolicy }()
-
+func TestPinAgentURL_UnresolvedSlashRefErrors(t *testing.T) {
 	client := forge.NewFakeClient()
 	client.Repos = []forge.Repository{{FullName: "org/repo", DefaultBranch: "main"}}
-	client.BranchRefs["org/repo/main"] = mainSHA
+	client.BranchRefs["org/repo/main"] = "b9b8b7b6b5b4b3b2b1b0a9a8a7a6a5a4a3a2a1a0"
 
 	var buf strings.Builder
 	printer := ui.New(&buf)
@@ -1133,18 +1173,20 @@ func TestPinAgentURL_UnresolvedRefFetchErrorExplainsFallback(t *testing.T) {
 		"https://github.com/org/repo/blob/user/typo/dir/agent.yaml",
 		client, printer)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), `no branch matching "user" was found in org/repo`)
-	assert.Contains(t, err.Error(), `default branch "main" was used`)
+	assert.Contains(t, err.Error(), `ref "user" not found as a branch or tag in org/repo`)
 	assert.Contains(t, err.Error(), "pin it to a commit SHA")
-	assert.Contains(t, buf.String(), "falling back to default branch")
+	assert.NotContains(t, err.Error(), "default branch")
+	assert.NotContains(t, buf.String(), "falling back to default branch")
 }
 
 func TestResolveBranchAndPath(t *testing.T) {
+	tagSHA := "87a43fcb849546b267a619434ca19dedde8df476"
 	sha := "c9c8c7c6c5c4c3c2c1c0b9b8b7b6b5b4b3b2b1b0"
 
 	tests := []struct {
 		name       string
 		branches   []string
+		tags       []string
 		ref        string
 		path       string
 		wantBranch string
@@ -1185,6 +1227,41 @@ func TestResolveBranchAndPath(t *testing.T) {
 			wantErr:    true,
 		},
 		{
+			name:       "tag",
+			tags:       []string{"v1.0.0"},
+			ref:        "v1.0.0",
+			path:       "harness/agent.yaml",
+			wantBranch: "tag:v1.0.0",
+			wantPath:   "harness/agent.yaml",
+		},
+		{
+			name:       "tag with slash",
+			tags:       []string{"release/v1"},
+			ref:        "release",
+			path:       "v1/agent.yaml",
+			wantBranch: "tag:release/v1",
+			wantPath:   "agent.yaml",
+		},
+		{
+			name:       "branch preferred over tag of the same name",
+			branches:   []string{"v1"},
+			tags:       []string{"v1"},
+			ref:        "v1",
+			path:       "agent.yaml",
+			wantBranch: "v1",
+			wantPath:   "agent.yaml",
+		},
+		{
+			name: "slash branch preferred over shorter tag prefix",
+			// Branch URLs must resolve as they did before tag support.
+			branches:   []string{"user/feature"},
+			tags:       []string{"user"},
+			ref:        "user",
+			path:       "feature/dir/agent.yaml",
+			wantBranch: "user/feature",
+			wantPath:   "dir/agent.yaml",
+		},
+		{
 			name:       "no candidate resolves",
 			ref:        "missing",
 			path:       "agent.yaml",
@@ -1205,6 +1282,9 @@ func TestResolveBranchAndPath(t *testing.T) {
 			for _, b := range tt.branches {
 				client.BranchRefs["org/repo/"+b] = sha
 			}
+			for _, tag := range tt.tags {
+				client.Refs["org/repo/tags/"+tag] = tagSHA
+			}
 
 			branch, path, gotSHA, err := resolveBranchAndPath(context.Background(), client, "org", "repo", tt.ref, tt.path)
 			assert.Equal(t, tt.wantBranch, branch)
@@ -1215,7 +1295,11 @@ func TestResolveBranchAndPath(t *testing.T) {
 			}
 			require.NoError(t, err)
 			assert.Equal(t, tt.wantPath, path)
-			assert.Equal(t, sha, gotSHA)
+			if strings.HasPrefix(tt.wantBranch, "tag:") {
+				assert.Equal(t, tagSHA, gotSHA)
+			} else {
+				assert.Equal(t, sha, gotSHA)
+			}
 		})
 	}
 }
@@ -1228,6 +1312,46 @@ func TestResolveBranchAndPath_TransientErrorStopsProbing(t *testing.T) {
 	require.Error(t, err)
 	assert.False(t, forge.IsNotFound(err))
 	assert.Equal(t, "user", branch, "should stop at the first candidate on a non-not-found error")
+}
+
+func TestResolveBranchAndPath_TransientTagErrorStopsProbing(t *testing.T) {
+	client := forge.NewFakeClient()
+	client.Errors["GetRef"] = fmt.Errorf("HTTP 500: internal server error")
+
+	ref, _, _, err := resolveBranchAndPath(context.Background(), client, "org", "repo", "v1", "agent.yaml")
+	require.Error(t, err)
+	assert.False(t, forge.IsNotFound(err))
+	assert.Contains(t, err.Error(), "internal server error")
+	assert.Equal(t, "v1", ref)
+}
+
+func TestResolveNamedRef(t *testing.T) {
+	branchSHA := "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+	tagSHA := "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2"
+
+	client := forge.NewFakeClient()
+	client.BranchRefs["org/repo/main"] = branchSHA
+	client.Refs["org/repo/tags/main"] = tagSHA
+	client.Refs["org/repo/tags/v1.0.0"] = tagSHA
+
+	got, err := resolveNamedRef(context.Background(), client, "org", "repo", "main")
+	require.NoError(t, err)
+	assert.Equal(t, branchSHA, got, "branch takes precedence over a tag of the same name")
+
+	got, err = resolveNamedRef(context.Background(), client, "org", "repo", "tag:main")
+	require.NoError(t, err)
+	assert.Equal(t, tagSHA, got)
+
+	// A deleted tag must not fall back to the branch that now owns its name.
+	delete(client.Refs, "org/repo/tags/main")
+	_, err = resolveNamedRef(context.Background(), client, "org", "repo", "tag:main")
+	require.Error(t, err)
+	assert.True(t, forge.IsNotFound(err))
+
+	client.Errors["GetBranchRef"] = fmt.Errorf("rate limited")
+	_, err = resolveNamedRef(context.Background(), client, "org", "repo", "v1.0.0")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "rate limited", "non-not-found errors must not fall through to the tag lookup")
 }
 
 func TestRunAgentUpdate_GitHubURLUsesRawURL(t *testing.T) {
@@ -1312,6 +1436,56 @@ allowed_remote_resources:
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "fetching content")
 	assert.Contains(t, buf.String(), "org/repo@release-1.0", "should resolve against stored ref")
+}
+
+func TestRunAgentUpdate_UsesStoredTagRef(t *testing.T) {
+	tagSHA := "d9d8d7d6d5d4d3d2d1d0c9c8c7c6c5c4c3c2c1c0"
+
+	dir := t.TempDir()
+	oldHash := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	writePerRepoConfig(t, dir, `agents:
+  - source: "https://raw.githubusercontent.com/org/repo/`+testCommitSHA+`/harness/triage.yaml#sha256=`+oldHash+`"
+    ref: tag:v1.0.0
+allowed_remote_resources:
+  - "https://raw.githubusercontent.com/org/repo/"
+`)
+
+	client := forge.NewFakeClient()
+	// A branch created after adoption must not shadow the stored tag.
+	client.BranchRefs["org/repo/v1.0.0"] = testCommitSHA
+	client.Refs["org/repo/tags/v1.0.0"] = tagSHA
+
+	var buf strings.Builder
+	printer := ui.New(&buf)
+	err := runAgentUpdate(context.Background(), "triage", "", dir, client, printer)
+	// Fetch fails (raw.githubusercontent.com != test server) but the tag
+	// was resolved to its commit.
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "fetching content")
+	assert.Contains(t, buf.String(), "org/repo@tag:v1.0.0")
+	assert.Contains(t, buf.String(), "Resolved to "+tagSHA[:12])
+}
+
+func TestRunAgentUpdate_StoredRefNotFound(t *testing.T) {
+	dir := t.TempDir()
+	oldHash := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	writePerRepoConfig(t, dir, `agents:
+  - source: "https://raw.githubusercontent.com/org/repo/`+testCommitSHA+`/harness/triage.yaml#sha256=`+oldHash+`"
+    ref: gone
+allowed_remote_resources:
+  - "https://raw.githubusercontent.com/org/repo/"
+`)
+
+	client := forge.NewFakeClient()
+	client.Refs["org/repo/tags/gone"] = testCommitSHA
+	client.Repos = []forge.Repository{{FullName: "org/repo", DefaultBranch: "main"}}
+	client.BranchRefs["org/repo/main"] = "e1e2e3e4e5e6e7e8e9e0f1f2f3f4f5f6f7f8f9f0"
+
+	printer := ui.New(os.Stdout)
+	err := runAgentUpdate(context.Background(), "triage", "", dir, client, printer)
+	require.Error(t, err)
+	assert.True(t, forge.IsNotFound(err), "expected not-found error, got %v", err)
+	assert.Contains(t, err.Error(), "heads/gone")
 }
 
 func TestRunAgentUpdate_FallsBackToDefaultBranchWhenNoRef(t *testing.T) {
@@ -1553,7 +1727,7 @@ allowed_remote_resources:
 	printer := ui.New(os.Stdout)
 	err := runAgentUpdate(context.Background(), "lint", "", dir, client, printer)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "resolving branch ref")
+	assert.Contains(t, err.Error(), "resolving ref")
 }
 
 func TestRunAgentUpdate_InvalidResolvedSHAUpdate(t *testing.T) {
@@ -1687,16 +1861,17 @@ func TestRunAgentUpdate_LoadError(t *testing.T) {
 	assert.Contains(t, err.Error(), "reading config")
 }
 
-func TestPinAgentURL_GetRepoErrorWrapsRepoErr(t *testing.T) {
+func TestPinAgentURL_UnresolvedRefDoesNotLookUpRepo(t *testing.T) {
 	client := forge.NewFakeClient()
-	// Don't set BranchRefs["org/repo/feature"] so GetBranchRef returns ErrNotFound
+	// No refs for "feature" and GetRepo would fail: an unresolved ref must
+	// error out without consulting the repo's default branch.
 	client.Errors["GetRepo"] = fmt.Errorf("auth failure")
 
 	printer := ui.New(os.Stdout)
 	_, _, err := pinAgentURL(context.Background(), "https://raw.githubusercontent.com/org/repo/feature/harness/triage.yaml", client, printer)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "auth failure")
-	assert.Contains(t, err.Error(), "looking up repo")
+	assert.Contains(t, err.Error(), `ref "feature" not found`)
+	assert.NotContains(t, err.Error(), "auth failure")
 }
 
 func TestNewAgentListCmd_Execute(t *testing.T) {
@@ -2256,6 +2431,18 @@ func TestRunAgentList_TriggerOnlyEntry(t *testing.T) {
 	assert.Contains(t, buf.String(), "(built-in)  [trigger]")
 }
 
+func TestRunAgentList_TriggerModesOnlyEntry(t *testing.T) {
+	dir := t.TempDir()
+	writePerRepoConfig(t, dir, `agents:
+  - name: code
+    trigger_modes:
+      bot: false
+`)
+	var buf strings.Builder
+	require.NoError(t, runAgentList(dir, ui.New(&buf)))
+	assert.Contains(t, buf.String(), "(built-in)  [trigger_modes]")
+}
+
 func TestRunAgentList_BuiltInAndSettings(t *testing.T) {
 	dir := t.TempDir()
 	writePerRepoConfig(t, dir, `agents:
@@ -2363,18 +2550,6 @@ func TestRewriteHarnessBaseURL_InvalidYAMLAfterReplace(t *testing.T) {
 	err := rewriteHarnessBaseURL(path, oldURL, "https://example.com/new.yaml\n{")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "verifying rewritten harness file")
-}
-
-func TestPinAgentURL_DefaultBranchResolveError(t *testing.T) {
-	client := forge.NewFakeClient()
-	client.Repos = []forge.Repository{{
-		FullName:      "org/repo",
-		DefaultBranch: "main",
-	}}
-	printer := ui.New(os.Stdout)
-	_, _, err := pinAgentURL(context.Background(), "https://raw.githubusercontent.com/org/repo/missing-tag/harness/triage.yaml", client, printer)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "resolving default branch")
 }
 
 func TestAllowlistPrefixForURL_OwnerRepoNotInPath(t *testing.T) {
@@ -2962,4 +3137,164 @@ func TestAgentAddWritesPrefix_ConfiguredHostDefaultRepo(t *testing.T) {
 
 	otherPrefix := allowlistPrefixForURL("https://ghe.example.com/my-org/agents/raw/" + testCommitSHA + "/harness/triage.yaml")
 	assert.True(t, agentAddWritesPrefix(cfg, otherPrefix))
+}
+
+// --- agent update: effectively disabled agents ---
+
+func TestRunAgentUpdateAll_SkipsSuppressionOverlayOverBase(t *testing.T) {
+	// A suppression-only overlay {name: triage, enabled: false} over an
+	// agent registered in config.base.yaml: --all skips it and leaves
+	// config.yaml byte-for-byte unchanged (no source: or ref: is written
+	// into the suppression entry).
+	stubRepinFetch(t, map[string][]byte{})
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "config.base.yaml"), []byte(`version: "1"
+agents:
+  - name: triage
+    source: "`+refTestPinned("agents", refTestOldSHA, "harness/triage.yaml", refTestOldHash)+`"
+allowed_remote_resources:
+  - "https://raw.githubusercontent.com/org/agents/"
+`), 0o644))
+	writePerRepoConfig(t, dir, `agents:
+  - name: triage
+    enabled: false
+`)
+	before, err := os.ReadFile(filepath.Join(dir, "config.yaml"))
+	require.NoError(t, err)
+
+	var buf strings.Builder
+	err = runAgentUpdateAll(context.Background(), "v1", dir, refTestClient("agents"), ui.New(&buf))
+	require.NoError(t, err)
+
+	after, err := os.ReadFile(filepath.Join(dir, "config.yaml"))
+	require.NoError(t, err)
+	assert.Equal(t, string(before), string(after))
+	assert.Contains(t, buf.String(), "triage  skipped (disabled)")
+}
+
+func TestRunAgentUpdateAll_SkipsEnableThenDisablePair(t *testing.T) {
+	stubRepinFetch(t, map[string][]byte{})
+	dir := t.TempDir()
+	writePerRepoConfig(t, dir, `agents:
+  - "`+refTestPinned("agents", refTestOldSHA, "harness/triage.yaml", refTestOldHash)+`"
+  - name: triage
+    enabled: false
+allowed_remote_resources:
+  - "https://raw.githubusercontent.com/org/agents/"
+`)
+	before, err := os.ReadFile(filepath.Join(dir, "config.yaml"))
+	require.NoError(t, err)
+
+	var buf strings.Builder
+	err = runAgentUpdateAll(context.Background(), "v1", dir, refTestClient("agents"), ui.New(&buf))
+	require.NoError(t, err)
+
+	after, err := os.ReadFile(filepath.Join(dir, "config.yaml"))
+	require.NoError(t, err)
+	assert.Equal(t, string(before), string(after), "the later enabled: false wins, so the earlier entry is not updated")
+	assert.Contains(t, buf.String(), "triage  skipped (disabled)")
+
+	// Updating the agent by name reports that it is disabled.
+	err = runAgentUpdate(context.Background(), "triage", "v1", dir, refTestClient("agents"), ui.New(&buf))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "is disabled")
+}
+
+func TestFindRegisteredAgent_LastWriterWins(t *testing.T) {
+	off := false
+	pair := []config.AgentEntry{
+		{Name: "triage", Source: "triage.yaml"},
+		{Name: "triage", Enabled: &off},
+	}
+	_, found := findRegisteredAgent(pair, "triage")
+	assert.False(t, found, "a later enabled: false supersedes the earlier entry")
+
+	reenabled := []config.AgentEntry{
+		{Name: "triage", Enabled: &off},
+		{Name: "triage", Source: "triage.yaml"},
+	}
+	idx, found := findRegisteredAgent(reenabled, "TRIAGE")
+	assert.True(t, found)
+	assert.Equal(t, 1, idx)
+}
+
+func TestUpsertAgentPin_NeverMutatesSuppressionEntry(t *testing.T) {
+	off := false
+	agents := []config.AgentEntry{{Name: "triage", Enabled: &off}}
+	got := upsertAgentPin(agents, "triage", "https://example.com/a.yaml", "main")
+	require.Len(t, got, 1)
+	assert.False(t, got[0].IsEnabled())
+	assert.Empty(t, got[0].Source)
+	assert.Empty(t, got[0].Ref)
+}
+
+func TestRunAgentUpdateAll_DisabledAgentDoesNotBlockSharedHarness(t *testing.T) {
+	content := []byte("role: coder\n")
+	hash := fetch.ComputeSHA256(content)
+	stubRepinFetch(t, map[string][]byte{
+		refTestRaw("agents", refTestTagSHA, "harness/shared.yaml"): content,
+	})
+	dir := t.TempDir()
+	// The disabled agent tracks a different ref; if it were counted it
+	// would conflict with the active agent on the shared harness.
+	writePerRepoConfig(t, dir, `agents:
+  - name: code-off
+    source: shared.yaml
+    ref: main
+    enabled: false
+  - name: code-on
+    source: shared.yaml
+    ref: tag:v1
+`)
+	harnessPath := filepath.Join(dir, "shared.yaml")
+	require.NoError(t, os.WriteFile(harnessPath,
+		[]byte("base: "+refTestPinned("agents", refTestOldSHA, "harness/shared.yaml", refTestOldHash)+"\nrole: coder\n"), 0o644))
+
+	var buf strings.Builder
+	err := runAgentUpdateAll(context.Background(), "", dir, refTestClient("agents"), ui.New(&buf))
+	require.NoError(t, err)
+
+	got, err := os.ReadFile(harnessPath)
+	require.NoError(t, err)
+	assert.Contains(t, string(got), "base: "+refTestPinned("agents", refTestTagSHA, "harness/shared.yaml", hash))
+	out := buf.String()
+	assert.Contains(t, out, "code-off  skipped (disabled)")
+	assert.Contains(t, out, "code-on   "+refTestOldSHA[:12]+" -> "+refTestTagSHA[:12])
+}
+
+func TestApplyHarnessGroup_RollbackLeavesUnmodifiedConfigUntouched(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses file permissions")
+	}
+	stubRepinFetch(t, map[string][]byte{
+		refTestRaw("agents", refTestBranchSHA, "harness/shared.yaml"): []byte("role: coder\n"),
+		refTestRaw("agents", refTestBranchSHA, "harness/triage.yaml"): []byte("role: triage\n"),
+	})
+	dir := t.TempDir()
+	harnessPath, harnessYAML := sharedHarnessConfig(t, dir)
+	cfgPath := filepath.Join(dir, "config.yaml")
+	require.NoError(t, os.Chmod(cfgPath, 0o444))
+	t.Cleanup(func() { _ = os.Chmod(cfgPath, 0o644) })
+	infoBefore, err := os.Stat(cfgPath)
+	require.NoError(t, err)
+
+	var buf strings.Builder
+	err = runAgentUpdateAll(context.Background(), "main", dir, refTestClient("agents"), ui.New(&buf))
+	require.Error(t, err)
+
+	// The harness was rewritten and put back; config.yaml was never written,
+	// so the rollback must not have replaced it.
+	got, err := os.ReadFile(harnessPath)
+	require.NoError(t, err)
+	assert.Equal(t, harnessYAML, string(got))
+	infoAfter, err := os.Stat(cfgPath)
+	require.NoError(t, err)
+	assert.True(t, os.SameFile(infoBefore, infoAfter), "config.yaml keeps its inode: the rollback did not rewrite it")
+	assert.Equal(t, os.FileMode(0o444), infoAfter.Mode().Perm())
+
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	for _, e := range entries {
+		assert.False(t, strings.HasPrefix(e.Name(), ".restore-"), "leftover temp file %s", e.Name())
+	}
 }

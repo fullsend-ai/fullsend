@@ -15,6 +15,7 @@ import (
 	"github.com/fullsend-ai/fullsend/internal/harness"
 	"github.com/fullsend-ai/fullsend/internal/harnessdispatch"
 	"github.com/fullsend-ai/fullsend/internal/normevent"
+	"github.com/fullsend-ai/fullsend/internal/triggermode"
 	"github.com/fullsend-ai/fullsend/internal/ui"
 )
 
@@ -118,6 +119,22 @@ func prioritizeRouteAccepts(e *normevent.Event) bool {
 	return e.Entity.Kind == normevent.EntityWorkItem && e.Transition.Kind == normevent.TransitionCommentAdded
 }
 
+// routableOrModeGate reports whether --route accepts the agent. Code and
+// fix have no CEL route; --route only applies their trigger modes and
+// otherwise leaves the decision to bash.
+func routableOrModeGate(agent string) bool {
+	if _, ok := routableAgents[agent]; ok {
+		return true
+	}
+	return agent == "code" || agent == "fix"
+}
+
+// supportedRouteAgents lists every agent --route accepts, including code
+// and fix, which are mode-gate only.
+func supportedRouteAgents() string {
+	return "code, fix, " + routableAgentNames()
+}
+
 // routableAgentNames lists the routable agents for error messages.
 func routableAgentNames() string {
 	names := make([]string, 0, len(routableAgents))
@@ -133,6 +150,9 @@ type routeDecision struct {
 	Agent    string `json:"agent"`
 	Decision string `json:"decision"`
 	Reason   string `json:"reason"`
+	// A vendored CLI predating trigger modes can return a valid decision
+	// while ignoring the block. The workflow checks this before using it.
+	ConfigSchema int `json:"config_schema"`
 	// Harness names the harness the decision used: "config:<source>" for a
 	// config-registered harness, "agents@<sha>" for the agents-repo fallback.
 	Harness string `json:"harness,omitempty"`
@@ -158,9 +178,17 @@ type routeOpts struct {
 // user's own harness writes it or inherits it through base: (the default
 // harnesses' triggers keep bash routing until the cutover, #2902).
 //
+// Trigger modes (ADR 0110) are checked after the kill switch and a disabled
+// entry, and before the missing-trigger bash decision. A disabled mode
+// returns routeSkip even when a CEL trigger would match. Code and fix have
+// no CEL route; --route only applies their modes and otherwise returns
+// routeBash. The check follows the actor who made the change. An event whose
+// source system is not GitHub keeps the existing router.
+//
 // A bot denied by the bot-role lookup (no registered role, or a failed
 // lookup) returns routeSkip first, ahead of every error and bash decision
-// below. Without a config trigger the decision is routeBash, and so it is for
+// below, except when the agent's entry sets trigger_modes without
+// agents[].trigger: that entry keeps bash routing for the bot. Without a config trigger the decision is routeBash, and so it is for
 // the kill switch, a disabled entry and an event outside the agent's CEL
 // route. A bot's comment returns routeSkip. Otherwise the event must pass the
 // dispatch authorization gate, including the threshold for the harness
@@ -177,24 +205,38 @@ func routeBuiltinAgent(ctx context.Context, o routeOpts) (routeDecision, error) 
 	if o.event == nil {
 		return d, fmt.Errorf("event is required")
 	}
+	if o.agent == "code" || o.agent == "fix" {
+		return routeModeGateOnly(o)
+	}
 	agent, ok := routableAgents[o.agent]
 	if !ok {
-		return d, fmt.Errorf("unsupported --route agent %q (supported: %s)", o.agent, routableAgentNames())
+		return d, fmt.Errorf("unsupported --route agent %q (supported: %s)", o.agent, supportedRouteAgents())
 	}
 
 	// A bot the lookup denied is skipped before any config or trigger
 	// validation can return an error or the bash decision, either of which
 	// keeps the route job's bash stage. The permanent label-added exception
 	// skips the denial the same way, as in harnessdispatch.authorizeEvent,
-	// which allows label-added before it reads the lookup fields.
-	if reason := botRoleDenialReason(o.event.Actor); reason != "" &&
-		!isGitHubLabelAdded(o.event) {
-		return withDecision(d, routeSkip, reason), nil
+	// which allows label-added before it reads the lookup fields. An entry
+	// that sets only trigger_modes (no agents[].trigger) is exempt: the
+	// denial gates CEL routing, so such an entry keeps bash routing for the
+	// bot, and bash applies its own bot-role checks.
+	denial := ""
+	if reason := botRoleDenialReason(o.event.Actor); reason != "" && !isGitHubLabelAdded(o.event) {
+		denial = reason
 	}
 
 	cfg, err := config.LoadConfig(o.configDir, config.LoadOpts{MissingOK: true})
 	if err != nil {
+		if denial != "" {
+			return withDecision(d, routeSkip, denial), nil
+		}
 		return d, err
+	}
+	entry := findConfigAgentEntry(cfg.AgentEntries(), o.agent)
+	modeOnly := entry != nil && strings.TrimSpace(entry.Trigger) == "" && entry.TriggerModes.Set()
+	if denial != "" && !modeOnly {
+		return withDecision(d, routeSkip, denial), nil
 	}
 	// The route job's own kill-switch and agent-enabled checks report these
 	// cases loudly, so leave the decision to the bash router.
@@ -204,7 +246,9 @@ func routeBuiltinAgent(ctx context.Context, o routeOpts) (routeDecision, error) 
 	if config.IsAgentExplicitlyDisabled(cfg.AgentEntries(), o.agent) {
 		return withDecision(d, routeBash, "agent disabled in config"), nil
 	}
-	entry := findConfigAgentEntry(cfg.AgentEntries(), o.agent)
+	if skip, reason := triggerModeSkip(o.agent, entry, o.event); skip {
+		return withDecision(d, routeSkip, reason), nil
+	}
 	configTrigger := ""
 	if entry != nil {
 		configTrigger = strings.TrimSpace(entry.Trigger)
@@ -331,9 +375,46 @@ func routeBuiltinAgent(ctx context.Context, o routeOpts) (routeDecision, error) 
 	return withDecision(d, routeRun, "trigger matched"), nil
 }
 
+// routeModeGateOnly applies trigger modes for code and fix, which have no
+// CEL route. An allowed event stays on the bash router. The kill switch and
+// a disabled entry stay on that router too, so its own checks still report them.
+func routeModeGateOnly(o routeOpts) (routeDecision, error) {
+	d := routeDecision{Agent: o.agent}
+	cfg, err := config.LoadConfig(o.configDir, config.LoadOpts{MissingOK: true})
+	if err != nil {
+		return d, err
+	}
+	if cfg.IsKillSwitchActive() {
+		return withDecision(d, routeBash, "kill switch active"), nil
+	}
+	if config.IsAgentExplicitlyDisabled(cfg.AgentEntries(), o.agent) {
+		return withDecision(d, routeBash, "agent disabled in config"), nil
+	}
+	entry := findConfigAgentEntry(cfg.AgentEntries(), o.agent)
+	if skip, reason := triggerModeSkip(o.agent, entry, o.event); skip {
+		return withDecision(d, routeSkip, reason), nil
+	}
+	return withDecision(d, routeBash, "trigger modes allow"), nil
+}
+
+// triggerModeSkip reports whether ADR 0110 blocks this event. A CEL match
+// cannot override it. GitHub is the only forge this route enforces; other
+// systems keep their current routers.
+func triggerModeSkip(agent string, entry *config.AgentEntry, event *normevent.Event) (bool, string) {
+	if event.Source.System != "" && event.Source.System != normevent.SystemGitHub {
+		return false, ""
+	}
+	d := triggermode.Decide(agent, triggermode.FromEntry(entry), event)
+	if d.Allow {
+		return false, ""
+	}
+	return true, d.Reason
+}
+
 func withDecision(d routeDecision, decision, reason string) routeDecision {
 	d.Decision = decision
 	d.Reason = reason
+	d.ConfigSchema = config.ManagedConfigSchemaVersion
 	return d
 }
 

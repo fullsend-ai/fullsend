@@ -199,7 +199,12 @@ func writeManifestAtomic(manifestPath string, data []byte) error {
 	} else if mode, err = newManifestMode(filepath.Dir(target)); err != nil {
 		return err
 	}
+	return replaceManifestAtomic(target, data, mode)
+}
 
+// replaceManifestAtomic sets the final mode before making the file visible
+// at target. Recovery files always need 0600, regardless of the old mode.
+func replaceManifestAtomic(target string, data []byte, mode os.FileMode) error {
 	// The temp file stays private (0600) while it is written; it is given
 	// its final mode only afterwards, so a restrictive manifest is never
 	// readable through a more permissive temp file.

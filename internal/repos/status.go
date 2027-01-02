@@ -165,6 +165,12 @@ type RepoStatus struct {
 	// drift: polling keeps working, but the managed polling schedules run
 	// these jobs on the protected default branch.
 	GitLabUnrelatedCIWork []string `json:"gitlab_unrelated_ci_work,omitempty"`
+
+	// ManifestProtection reports the ADR 0101 privileged apply
+	// prerequisites for a GitHub repository that declares code_owners. It
+	// is informational and adds no drift: an admin establishes the
+	// ruleset, not install.
+	ManifestProtection *ManifestProtectionStatus `json:"manifest_protection,omitempty"`
 }
 
 // StatusSummary provides aggregate counts across all repos.
@@ -426,6 +432,15 @@ func checkRepoStatus(ctx context.Context, cfg ResolvedConfig, dcfg DriftConfig, 
 		return checkJiraAuthorizationEnvSupport(ctx, d, ConvergeConfig{UpstreamRef: dcfg.UpstreamRef, UpstreamTag: dcfg.UpstreamTag}, resolver)
 	}
 	if !anyComponentPresent(components) {
+		// A shared key and inherited WIF identifiers can conflict before
+		// installation. Report the conflict without flagging missing workflows.
+		for _, c := range components {
+			if c.Name == openAIWIFResidualComponent && !c.Match {
+				status.Drifts = append(status.Drifts, Drift{
+					Field: DriftFieldName(c.Name), Expected: c.Expected, Actual: c.Actual,
+				})
+			}
+		}
 		// Leftover credentials of an unselected method are drift even
 		// when none of the selected method's components exist.
 		checkObsoleteInferenceConfig(ctx, client, cfg, &status)
@@ -454,6 +469,9 @@ func checkRepoStatus(ctx context.Context, cfg ResolvedConfig, dcfg DriftConfig, 
 		}
 		// A partial earlier installation can leave vendored assets behind.
 		checkStaleVendoredAssets(ctx, cfg, dcfg, resolver, true, &status)
+		if status.Error == "" {
+			checkCodeOwners(ctx, cfg, &status)
+		}
 		return status
 	}
 	status.Installed = true
@@ -568,6 +586,11 @@ func checkRepoStatus(ctx context.Context, cfg ResolvedConfig, dcfg DriftConfig, 
 	}
 
 	checkStaleVendoredAssets(ctx, cfg, dcfg, resolver, !workflowPresent, &status)
+	if status.Error != "" {
+		return status
+	}
+
+	checkCodeOwners(ctx, cfg, &status)
 	if status.Error != "" {
 		return status
 	}

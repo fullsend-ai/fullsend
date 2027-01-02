@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/fullsend-ai/fullsend/internal/forge"
@@ -1607,6 +1608,102 @@ func TestRunReposInstall_DerivesProjectNumber(t *testing.T) {
 		"inference region should default to global")
 }
 
+type orgLookupCounter struct {
+	*forge.FakeClient
+	calls atomic.Int32
+}
+
+func (c *orgLookupCounter) InheritedRepoSecretExists(ctx context.Context, owner, repo, name string) (bool, error) {
+	c.calls.Add(1)
+	return c.FakeClient.InheritedRepoSecretExists(ctx, owner, repo, name)
+}
+
+func TestRunReposInstall_ExplicitOpenAIKeySkipsOrgLookup(t *testing.T) {
+	path := writeTestManifest(t, `version: 1
+github:
+  inference:
+    auth: openai-api-key
+  repos:
+    - name: acme/api
+`)
+	client := &orgLookupCounter{FakeClient: newInstallFakeClient("acme/api")}
+	client.Errors["InheritedRepoSecretExists"] = forge.ErrForbidden
+	opts := &reposInstallConfig{
+		manifest: path, concurrency: 1, direct: true, dryRun: true,
+		openAIAPIKey: "test-local-override", testClient: client,
+	}
+	before, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.NoError(t, runReposInstallWithReport(context.Background(), opts, nil, io.Discard))
+	assert.Zero(t, client.calls.Load(), "dry run must skip the shared key lookup")
+	assert.Empty(t, client.CreatedSecrets)
+	preview, err := os.ReadFile(path)
+	require.NoError(t, err)
+	assert.Equal(t, before, preview)
+
+	opts.dryRun = false
+	require.NoError(t, runReposInstallWithReport(context.Background(), opts, nil, io.Discard))
+	assert.Zero(t, client.calls.Load(), "install must skip the shared key lookup")
+	assert.True(t, client.Secrets["acme/api/"+forge.SecretOpenAIAPIKey])
+	assert.Empty(t, client.DeletedOrgSecrets)
+	after, err := os.ReadFile(path)
+	require.NoError(t, err)
+	assert.NotContains(t, string(after), opts.openAIAPIKey)
+}
+
+func TestRunReposInstall_ExplicitVertexProjectSkipsOrgLookup(t *testing.T) {
+	path := writeTestManifest(t, `version: 1
+github:
+  inference:
+    auth: vertex-wif
+  repos:
+    - name: acme/api
+`)
+	client := &orgLookupCounter{FakeClient: newInstallFakeClient("acme/api")}
+	client.Errors["InheritedRepoSecretExists"] = forge.ErrForbidden
+	opts := &reposInstallConfig{
+		manifest: path, concurrency: 1, direct: true, dryRun: true,
+		inferenceProject: "inf-proj", inferenceProjectNumber: "123456789", testClient: client,
+	}
+	require.NoError(t, runReposInstallWithReport(context.Background(), opts, nil, io.Discard))
+	assert.Zero(t, client.calls.Load(), "dry run must skip the shared secret lookup")
+	assert.Empty(t, client.CreatedSecrets)
+
+	opts.dryRun = false
+	require.NoError(t, runReposInstallWithReport(context.Background(), opts, nil, io.Discard))
+	assert.Zero(t, client.calls.Load(), "install must skip the shared secret lookup")
+	assert.True(t, client.Secrets["acme/api/"+forge.SecretGCPProjectID])
+	assert.True(t, client.Secrets["acme/api/"+forge.SecretGCPWIFProvider])
+}
+
+func TestRunReposInstall_DeclaredVertexProjectSkipsOrgLookup(t *testing.T) {
+	path := writeTestManifest(t, `version: 1
+github:
+  inference:
+    auth: vertex-wif
+  repos:
+    - name: acme/api
+      config:
+        inference:
+          project: declared-project
+          wif_provider: projects/42/locations/global/workloadIdentityPools/pool/providers/declared
+`)
+	client := &orgLookupCounter{FakeClient: newInstallFakeClient("acme/api")}
+	client.Errors["InheritedRepoSecretExists"] = forge.ErrForbidden
+	opts := &reposInstallConfig{
+		manifest: path, concurrency: 1, direct: true, dryRun: true, testClient: client,
+	}
+	require.NoError(t, runReposInstallWithReport(context.Background(), opts, nil, io.Discard))
+	assert.Zero(t, client.calls.Load(), "dry run must skip the shared secret lookup")
+	assert.Empty(t, client.CreatedSecrets)
+
+	opts.dryRun = false
+	require.NoError(t, runReposInstallWithReport(context.Background(), opts, nil, io.Discard))
+	assert.Zero(t, client.calls.Load(), "install must skip the shared secret lookup")
+	assert.True(t, client.Secrets["acme/api/"+forge.SecretGCPProjectID])
+	assert.True(t, client.Secrets["acme/api/"+forge.SecretGCPWIFProvider])
+}
+
 func TestRunReposInstall_OpenAIOnlySkipsProjectNumberLookup(t *testing.T) {
 	manifestPath := writeTestManifest(t, `version: 1
 github:
@@ -2986,4 +3083,35 @@ gitlab:
 	assert.NotContains(t, output, "GitLab post-install setup", "a containment failure skips post-install work")
 	assert.Contains(t, output, "Install complete: 0 installed, 0 converged, 0 already current, 1 failed")
 	assert.Equal(t, 1, strings.Count(output, "FAILED: group/project"))
+}
+
+// The ADR 0101 privileged apply prerequisites are listed per repository
+// without adding drift.
+func TestPrintStatusTable_ManifestProtection(t *testing.T) {
+	result := &repos.StatusResult{
+		Repos: []repos.RepoStatus{
+			{Owner: "acme", Repo: "plain", Forge: repos.ForgeGitHub, Installed: true},
+			{
+				Owner: "acme", Repo: "open", Forge: repos.ForgeGitHub, Installed: true,
+				ManifestProtection: &repos.ManifestProtectionStatus{Summary: "no active ruleset on main requires a pull request with code owner review\x1b[31m"},
+			},
+			{
+				Owner: "acme", Repo: "closed", Forge: repos.ForgeGitHub, Installed: true,
+				ManifestProtection: &repos.ManifestProtectionStatus{Satisfied: true, Summary: `ruleset "manifest" (id 7) requires code owner review on the default branch`},
+			},
+		},
+		Summary: repos.StatusSummary{Total: 3, Installed: 3},
+	}
+
+	var buf bytes.Buffer
+	cmd := newReposStatusCmd()
+	cmd.SetOut(&buf)
+	printStatusTable(cmd, result)
+
+	output := buf.String()
+	assert.Contains(t, output, "\n3 installed, 0 drifted, 0 not installed\n")
+	assert.Contains(t, output, "acme/open manifest protection requirements not met for the current caller\n  no active ruleset on main requires a pull request with code owner review")
+	assert.Contains(t, output, "acme/closed manifest protection requirements met for the current caller (installer/write requires a separate mint check)\n  ruleset \"manifest\" (id 7) requires code owner review on the default branch\n")
+	assert.NotContains(t, output, "\x1b")
+	assert.NotContains(t, output, "acme/plain manifest protection")
 }

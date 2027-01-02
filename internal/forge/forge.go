@@ -619,6 +619,8 @@ type Repository struct {
 	Private       bool
 	Archived      bool
 	Fork          bool
+	// ParentFullName is the immediate upstream owner/repo for a GitHub fork returned by GetRepo.
+	ParentFullName string
 	// Visibility is the forge's own visibility level. GitLab reports
 	// "private", "internal" or "public", and its adapter sets Private for
 	// internal projects too, so a caller that needs members-only access must
@@ -653,7 +655,8 @@ type ChangeProposal struct {
 	// HeadRepo identifies the repository the head branch lives in, as
 	// "owner/repo" on both GitHub and GitLab (GitLab resolves a fork's
 	// numeric source project ID to its path_with_namespace). Empty when
-	// the forge doesn't report it (e.g. a deleted fork). Used to tell a
+	// the forge doesn't report it (e.g. a deleted fork, or a GitLab fork
+	// the caller cannot read). Used to tell a
 	// same-named branch in an unrelated fork apart from one in the repo
 	// actually being checked, since Head alone is just a bare ref name.
 	HeadRepo string
@@ -1282,6 +1285,12 @@ type Client interface {
 
 	GetFileContent(ctx context.Context, owner, repo, path string) ([]byte, error)
 
+	// ReadFirstRegularFile returns the first existing path on the default branch
+	// and its complete contents at the same commit. A non-regular entry or
+	// an incomplete lookup is an error. An empty path means none exist.
+	// Used for GitHub CODEOWNERS. GitLab returns ErrNotSupported.
+	ReadFirstRegularFile(ctx context.Context, owner, repo string, paths []string) (string, []byte, error)
+
 	// UpdateFileIfMatch writes content to path on the default branch only
 	// if the file's current Git blob SHA equals expectedSHA (GitBlobSHA of
 	// the content the caller read). An empty expectedSHA creates the file
@@ -1503,6 +1512,11 @@ type Client interface {
 	// preserving same-named variables in named environments.
 	DeleteRepoVariable(ctx context.Context, owner, repo, name string) error
 
+	// InheritedRepoSecretExists reports whether workflows can use a named
+	// organization secret shared with this repository. RepoSecretExists
+	// and GetRepoSecretProtection only inspect repository-owned secrets.
+	InheritedRepoSecretExists(ctx context.Context, owner, repo, name string) (bool, error)
+
 	// Org-level secrets (cleanup of legacy dispatch tokens)
 	OrgSecretExists(ctx context.Context, org, name string) (bool, error)
 	DeleteOrgSecret(ctx context.Context, org, name string) error
@@ -1713,6 +1727,23 @@ type Client interface {
 	// rules enabled. Returns ErrNotSupported if the forge does not
 	// expose branch-protection queries.
 	IsProtectedBranch(ctx context.Context, owner, repo, branch string) (bool, error)
+
+	// ListBranchRulesets returns the rulesets whose rules apply to the
+	// given branch, with the pull request rule each one carries. It reads
+	// rulesets only, not classic branch protection, so it needs no
+	// Administration permission. Returns ErrNotSupported if the forge has
+	// no rulesets.
+	ListBranchRulesets(ctx context.Context, owner, repo, branch string) ([]BranchRuleset, error)
+
+	// EligibleCodeOwners returns the subset of owners that the forge
+	// recognizes as eligible to approve a required code owner review in
+	// owner/repo. GitHub counts a user with write, maintain or admin
+	// access. This check cannot verify team owners (#10719) or email
+	// addresses, so both are omitted from the result. An owner
+	// the forge reports as missing is left out of the result; a lookup
+	// failure is returned as an error so callers fail closed. Returns
+	// ErrNotSupported when the forge cannot verify code owner eligibility.
+	EligibleCodeOwners(ctx context.Context, owner, repo string, owners []string) ([]string, error)
 
 	// GetProtectedBranch returns who may push or merge the given branch.
 	// A nil rule with a nil error means the branch is not protected.
@@ -1998,6 +2029,35 @@ type ProtectedBranchRule struct {
 	UnprotectAccessLevels    []ProtectedBranchAccess
 	PushAccessLevelsMissing  bool
 	MergeAccessLevelsMissing bool
+}
+
+// BranchRuleset is a ruleset whose rules apply to a branch.
+type BranchRuleset struct {
+	ID   int64
+	Name string
+	// SourceType is where the ruleset is defined: "Repository",
+	// "Organization" or "Enterprise".
+	SourceType string
+	// Source names the repository, organization or enterprise that
+	// defines the ruleset.
+	Source string
+	// Enforcement is "active", "evaluate" or "disabled".
+	Enforcement string
+	// CurrentUserCanBypass is the ruleset's current_user_can_bypass value
+	// for the identity that read it: "always", "pull_requests_only",
+	// "never" or "exempt". Empty means the forge did not report it.
+	CurrentUserCanBypass string
+	// PullRequest is the ruleset's pull request rule for the branch; nil
+	// when the ruleset has none.
+	PullRequest *PullRequestRule
+}
+
+// PullRequestRule is the pull request rule of a ruleset.
+type PullRequestRule struct {
+	RequiredApprovingReviewCount int
+	RequireCodeOwnerReview       bool
+	DismissStaleReviewsOnPush    bool
+	RequireLastPushApproval      bool
 }
 
 // PipelineSchedule represents a scheduled pipeline trigger.

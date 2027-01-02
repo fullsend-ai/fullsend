@@ -5,7 +5,9 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -152,6 +154,10 @@ type fakeInterpreter struct {
 	// root, as for a directory pip has not created yet; pip itself can still
 	// install there as root.
 	siteMissing bool
+	// slowInstall makes a pip install remove the installed jsonschema a
+	// second before writing the new one, so an import fails while another
+	// job's install is in progress.
+	slowInstall bool
 }
 
 // validationDepsEnv describes the runner a fake "Install validation
@@ -173,6 +179,9 @@ type validationDepsEnv struct {
 	// nonRoot runs the step as a non-root user; hasSudo gives that user
 	// passwordless sudo.
 	nonRoot, hasSudo bool
+	// noFlock leaves flock off PATH, so the step cannot take the install
+	// lock.
+	noFlock bool
 }
 
 // fakePythonScript is a python3 stand-in. It runs `-c` probes with the real
@@ -190,6 +199,7 @@ case "$0" in
 esac
 install_into() {
   rm -rf "$1"/jsonschema "$1"/jsonschema-*.dist-info
+  [ "@SLOW@" = "1" ] && sleep 1
   mkdir -p "$1/jsonschema" "$1/jsonschema-4.26.0.dist-info"
   echo "Draft202012Validator = object" > "$1/jsonschema/__init__.py"
   printf 'Metadata-Version: 2.1\nName: jsonschema\nVersion: 4.26.0\n' > "$1/jsonschema-4.26.0.dist-info/METADATA"
@@ -236,13 +246,25 @@ exit 2
 `
 
 // runInstallValidationDeps runs the "Install validation dependencies" step
-// script with fake python3, id and sudo commands on PATH, and with the
-// step's system_pythons list pointed at the fake system interpreter (or
-// emptied). The fake sudo resets the environment and PATH like real sudo, so
-// only an absolute interpreter path reaches a fake python3. It returns the
-// pip invocations, each "[sudo ]<interpreter> args" with interpreter "path"
-// or "system", the script's output and its error.
+// once on a fake runner set up by setupInstallValidationDeps. It returns the
+// pip invocations, the script's output and its error.
 func runInstallValidationDeps(t *testing.T, script string, env validationDepsEnv) ([]string, string, error) {
+	t.Helper()
+	newCmd, pipCalls := setupInstallValidationDeps(t, script, env)
+	out, err := newCmd().CombinedOutput()
+	return pipCalls(), string(out), err
+}
+
+// setupInstallValidationDeps prepares the "Install validation dependencies"
+// step script with fake python3, id and sudo commands on PATH, with the
+// step's system_pythons list pointed at the fake system interpreter (or
+// emptied) and with its install lock in the test's directory. The fake sudo
+// resets the environment and PATH like real sudo, so only an absolute
+// interpreter path reaches a fake python3. It returns a function that builds
+// a command running the step, which can run several times, at once, against
+// the same fake runner, and a function that returns the pip invocations so
+// far, each "[sudo ]<interpreter> args" with interpreter "path" or "system".
+func setupInstallValidationDeps(t *testing.T, script string, env validationDepsEnv) (func() *exec.Cmd, func() []string) {
 	t.Helper()
 	bash, err := exec.LookPath("bash")
 	require.NoError(t, err)
@@ -293,6 +315,7 @@ func runInstallValidationDeps(t *testing.T, script string, env validationDepsEnv
 			"@EXTERNALLY_MANAGED@", flag(fi.externallyManaged),
 			"@DISTRO@", flag(fi.distroInstalled),
 			"@NO_PIP@", flag(fi.noPip),
+			"@SLOW@", flag(fi.slowInstall),
 		).Replace(fakePythonScript)
 	}
 
@@ -341,8 +364,16 @@ exec env -i PATH="$FAKE_TOOLS_DIR" FAKE_VIA_SUDO=1 FAKE_UID=0 \
 	// (which would run a real pip install on the host).
 	toolsDir := filepath.Join(dir, "tools")
 	require.NoError(t, os.Mkdir(toolsDir, 0o700))
-	for _, tool := range []string{"env", "rm", "mkdir"} {
+	tools := []string{"env", "rm", "mkdir", "sleep"}
+	if !env.noFlock {
+		tools = append(tools, "flock")
+	}
+	for _, tool := range tools {
 		hostTool, err := exec.LookPath(tool)
+		if tool == "flock" && err != nil {
+			// The step falls back to installing without the lock.
+			continue
+		}
 		require.NoError(t, err)
 		require.NoError(t, os.Symlink(hostTool, filepath.Join(toolsDir, tool)))
 	}
@@ -350,6 +381,9 @@ exec env -i PATH="$FAKE_TOOLS_DIR" FAKE_VIA_SUDO=1 FAKE_UID=0 \
 	const systemLine = "system_pythons=(/usr/local/bin/python3 /usr/bin/python3)"
 	require.Contains(t, script, systemLine, "the step must declare the system interpreters it prepares")
 	script = strings.Replace(script, systemLine, "system_pythons=("+strings.Join(systemPythons, " ")+")", 1)
+	const lockLine = "install_lock=/tmp/fullsend-jsonschema-install.lock"
+	require.Contains(t, script, lockLine, "the step must declare its install lock")
+	script = strings.Replace(script, lockLine, "install_lock="+filepath.Join(dir, "install.lock"), 1)
 	scriptPath := filepath.Join(dir, "step.sh")
 	require.NoError(t, os.WriteFile(scriptPath, []byte(script), 0o600))
 
@@ -357,26 +391,30 @@ exec env -i PATH="$FAKE_TOOLS_DIR" FAKE_VIA_SUDO=1 FAKE_UID=0 \
 	if env.nonRoot {
 		uid = "1001"
 	}
-	cmd := exec.Command(bash, scriptPath)
-	cmd.Env = []string{
-		"PATH=" + binDir + ":" + toolsDir,
-		"FAKE_TOOLS_DIR=" + toolsDir,
-		"FAKE_PIP_LOG=" + logPath,
-		"FAKE_REAL_PYTHON=" + realPython,
-		"FAKE_UID=" + uid,
-		"FAKE_HAS_SUDO=" + flag(env.hasSudo),
-	}
-	out, runErr := cmd.CombinedOutput()
-
-	raw, err := os.ReadFile(logPath)
-	require.NoError(t, err)
-	var calls []string
-	for line := range strings.SplitSeq(strings.TrimSpace(string(raw)), "\n") {
-		if line != "" {
-			calls = append(calls, line)
+	newCmd := func() *exec.Cmd {
+		cmd := exec.Command(bash, scriptPath)
+		cmd.Env = []string{
+			"PATH=" + binDir + ":" + toolsDir,
+			"FAKE_TOOLS_DIR=" + toolsDir,
+			"FAKE_PIP_LOG=" + logPath,
+			"FAKE_REAL_PYTHON=" + realPython,
+			"FAKE_UID=" + uid,
+			"FAKE_HAS_SUDO=" + flag(env.hasSudo),
 		}
+		return cmd
 	}
-	return calls, string(out), runErr
+	pipCalls := func() []string {
+		raw, err := os.ReadFile(logPath)
+		require.NoError(t, err)
+		var calls []string
+		for line := range strings.SplitSeq(strings.TrimSpace(string(raw)), "\n") {
+			if line != "" {
+				calls = append(calls, line)
+			}
+		}
+		return calls
+	}
+	return newCmd, pipCalls
 }
 
 func TestActionInstallValidationDependenciesStep(t *testing.T) {
@@ -592,5 +630,108 @@ func TestActionInstallValidationDependenciesStep(t *testing.T) {
 		require.Len(t, calls, 2)
 		allVia(t, calls, "sudo path ")
 		assert.NotContains(t, out, "skipping install", "the PATH python3 must not be probed a second time")
+	})
+
+	t.Run("two jobs installing at once on one machine both succeed", func(t *testing.T) {
+		// Runners on one VM share the system Python. Without the lock both
+		// jobs install, and one job's install removes the jsonschema the
+		// other is checking.
+		if _, err := exec.LookPath("flock"); err != nil {
+			t.Skip("flock is not installed on this host")
+		}
+		newCmd, pipCalls := setupInstallValidationDeps(t, step.Run, validationDepsEnv{
+			pathPython: fakeInterpreter{externallyManaged: true, distroInstalled: true, slowInstall: true},
+			nonRoot:    true,
+			hasSudo:    true,
+		})
+		first, second := newCmd(), newCmd()
+		var firstOut, secondOut strings.Builder
+		first.Stdout, first.Stderr = &firstOut, &firstOut
+		second.Stdout, second.Stderr = &secondOut, &secondOut
+		require.NoError(t, first.Start())
+		require.NoError(t, second.Start())
+		firstErr, secondErr := first.Wait(), second.Wait()
+		require.NoError(t, firstErr, firstOut.String())
+		require.NoError(t, secondErr, secondOut.String())
+		calls := pipCalls()
+		require.Len(t, calls, 3, "only one job installs; the other waits and skips")
+		allVia(t, calls, "sudo path ")
+		assert.Contains(t, firstOut.String()+secondOut.String(), "after waiting for the install lock, skipping install")
+	})
+
+	t.Run("without flock the step installs without the lock", func(t *testing.T) {
+		calls, out, err := runInstallValidationDeps(t, step.Run, validationDepsEnv{pathPython: fakeInterpreter{externallyManaged: true}, noFlock: true})
+		require.NoError(t, err)
+		require.Len(t, calls, 2)
+		assert.Contains(t, out, "flock is not available")
+	})
+
+	t.Run("without flock a pip that always fails still fails the step", func(t *testing.T) {
+		calls, out, err := runInstallValidationDeps(t, step.Run, validationDepsEnv{pathPython: fakeInterpreter{pipBroken: true}, noFlock: true})
+		require.Error(t, err)
+		require.Len(t, calls, 3)
+		assert.Contains(t, out, finalError)
+	})
+
+	t.Run("the lock is a directory opened read-only without creating anything", func(t *testing.T) {
+		// A lock file made by one user cannot be reopened for writing by
+		// another under fs.protected_regular, so the step locks a directory,
+		// which any user can open read-only. Make the directory unwritable
+		// to the opener to show the open does not need write access.
+		if _, err := exec.LookPath("flock"); err != nil {
+			t.Skip("flock is not installed on this host")
+		}
+		lockDir := filepath.Join(t.TempDir(), "install.lock")
+		require.NoError(t, os.Mkdir(lockDir, 0o755))
+		require.NoError(t, os.Chmod(lockDir, 0o555))
+		script := strings.Replace(step.Run, "install_lock=/tmp/fullsend-jsonschema-install.lock",
+			"install_lock=/tmp/fullsend-jsonschema-install.lock\ninstall_lock="+lockDir, 1)
+		calls, out, err := runInstallValidationDeps(t, script, validationDepsEnv{})
+		require.NoError(t, err, out)
+		require.Len(t, calls, 1)
+		assert.NotContains(t, out, "without the install lock")
+		entries, err := os.ReadDir(lockDir)
+		require.NoError(t, err)
+		assert.Empty(t, entries, "taking the lock must not create files in the lock directory")
+	})
+
+	t.Run("an unopenable lock falls back to installing without the lock", func(t *testing.T) {
+		script := strings.Replace(step.Run, "install_lock=/tmp/fullsend-jsonschema-install.lock",
+			"install_lock=/tmp/fullsend-jsonschema-install.lock\ninstall_lock=/nonexistent/dir/install.lock", 1)
+		calls, out, err := runInstallValidationDeps(t, script, validationDepsEnv{})
+		require.NoError(t, err)
+		require.Len(t, calls, 1)
+		assert.Contains(t, out, "installing jsonschema without the install lock")
+	})
+
+	t.Run("a FIFO at the lock path cannot hang the step", func(t *testing.T) {
+		// /tmp is world-writable, so another user can plant a FIFO at the
+		// lock path. A blocking open of it would stall the step before any
+		// lock timeout applies.
+		if _, err := exec.LookPath("flock"); err != nil {
+			t.Skip("flock is not installed on this host")
+		}
+		fifo := filepath.Join(t.TempDir(), "install.lock")
+		require.NoError(t, syscall.Mkfifo(fifo, 0o666))
+		script := strings.Replace(step.Run, "install_lock=/tmp/fullsend-jsonschema-install.lock",
+			"install_lock=/tmp/fullsend-jsonschema-install.lock\ninstall_lock="+fifo, 1)
+		type result struct {
+			calls []string
+			out   string
+			err   error
+		}
+		done := make(chan result, 1)
+		go func() {
+			calls, out, err := runInstallValidationDeps(t, script, validationDepsEnv{})
+			done <- result{calls, out, err}
+		}()
+		select {
+		case r := <-done:
+			require.NoError(t, r.err, r.out)
+			require.Len(t, r.calls, 1)
+			assert.Contains(t, r.out, "as a directory; installing jsonschema without the install lock")
+		case <-time.After(60 * time.Second):
+			t.Fatal("the step hung on a FIFO at the lock path")
+		}
 	})
 }

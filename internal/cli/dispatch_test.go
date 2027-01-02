@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -104,6 +105,16 @@ func TestRunDispatch_JSONOutputDriver(t *testing.T) {
 
 	require.NoError(t, <-errCh)
 	assert.Contains(t, buf.String(), `"agent": "issue-ping"`)
+}
+
+func TestNewDispatchCmd_PrintConfigSchema(t *testing.T) {
+	t.Setenv("GITHUB_EVENT_PATH", "missing-event.json")
+	cmd := newDispatchCmd()
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetArgs([]string{"--print-config-schema"})
+	require.NoError(t, cmd.Execute())
+	assert.Equal(t, strconv.Itoa(config.ManagedConfigSchemaVersion)+"\n", out.String())
 }
 
 func TestNewDispatchCmd_Flags(t *testing.T) {

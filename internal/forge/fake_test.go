@@ -870,8 +870,11 @@ func fakeClientCalls(ctx context.Context) map[string]func(fc *FakeClient) []any 
 			return pack(fc.CreateOrUpdateFile(ctx, "o", "r", "p", "m", []byte("data")))
 		},
 		"GetFileContent": func(fc *FakeClient) []any { return pack(fc.GetFileContent(ctx, "o", "r", "p")) },
-		"DeleteFile":     func(fc *FakeClient) []any { return pack(fc.DeleteFile(ctx, "o", "r", "gone", "m")) },
-		"DeleteFiles":    func(fc *FakeClient) []any { return pack(fc.DeleteFiles(ctx, "o", "r", "m", []string{"gone"})) },
+		"ReadFirstRegularFile": func(fc *FakeClient) []any {
+			return pack(fc.ReadFirstRegularFile(ctx, "o", "r", []string{"p"}))
+		},
+		"DeleteFile":  func(fc *FakeClient) []any { return pack(fc.DeleteFile(ctx, "o", "r", "gone", "m")) },
+		"DeleteFiles": func(fc *FakeClient) []any { return pack(fc.DeleteFiles(ctx, "o", "r", "m", []string{"gone"})) },
 		"UpdateFileIfMatch": func(fc *FakeClient) []any {
 			return pack(fc.UpdateFileIfMatch(ctx, "o", "r", "p", "m", []byte("data"), GitBlobSHA([]byte("content"))))
 		},
@@ -920,6 +923,9 @@ func fakeClientCalls(ctx context.Context) map[string]func(fc *FakeClient) []any 
 		"IsInstallationToken":          func(fc *FakeClient) []any { return pack(fc.IsInstallationToken(ctx)) },
 		"CreateRepoSecret":             func(fc *FakeClient) []any { return pack(fc.CreateRepoSecret(ctx, "o", "r", "n", "v")) },
 		"RepoSecretExists":             func(fc *FakeClient) []any { return pack(fc.RepoSecretExists(ctx, "o", "r", "n")) },
+		"InheritedRepoSecretExists": func(fc *FakeClient) []any {
+			return pack(fc.InheritedRepoSecretExists(ctx, "o", "r", "n"))
+		},
 		"GetRepoSecretProtection": func(fc *FakeClient) []any {
 			return pack(fc.GetRepoSecretProtection(ctx, "o", "r", "n"))
 		},
@@ -1037,7 +1043,11 @@ func fakeClientCalls(ctx context.Context) map[string]func(fc *FakeClient) []any 
 		"GetWorkflowRunAnnotations": func(fc *FakeClient) []any {
 			return pack(fc.GetWorkflowRunAnnotations(ctx, "o", "r", 1))
 		},
-		"IsProtectedBranch":     func(fc *FakeClient) []any { return pack(fc.IsProtectedBranch(ctx, "o", "r", "main")) },
+		"IsProtectedBranch":  func(fc *FakeClient) []any { return pack(fc.IsProtectedBranch(ctx, "o", "r", "main")) },
+		"ListBranchRulesets": func(fc *FakeClient) []any { return pack(fc.ListBranchRulesets(ctx, "o", "r", "main")) },
+		"EligibleCodeOwners": func(fc *FakeClient) []any {
+			return pack(fc.EligibleCodeOwners(ctx, "o", "r", []string{"@u"}))
+		},
 		"GetProtectedBranch":    func(fc *FakeClient) []any { return pack(fc.GetProtectedBranch(ctx, "o", "r", "main")) },
 		"ListProtectedBranches": func(fc *FakeClient) []any { return pack(fc.ListProtectedBranches(ctx, "o", "r")) },
 		"ListProtectedTags":     func(fc *FakeClient) []any { return pack(fc.ListProtectedTags(ctx, "o", "r")) },
@@ -3228,4 +3238,20 @@ func TestFakeClient_CreateIssueCommentIDExceedsExisting(t *testing.T) {
 	c, err = f.CreateIssueComment(ctx, "o", "r", 3, "next")
 	require.NoError(t, err)
 	assert.Equal(t, 207, c.ID)
+}
+
+func TestFakeClient_ListBranchRulesetsReturnsCopies(t *testing.T) {
+	fc := NewFakeClient()
+	fc.BranchRulesets["o/r/main"] = []BranchRuleset{{ID: 1, PullRequest: &PullRequestRule{RequireCodeOwnerReview: true}}}
+
+	got, err := fc.ListBranchRulesets(context.Background(), "o", "r", "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got[0].ID = 2
+	got[0].PullRequest.RequireCodeOwnerReview = false
+	stored := fc.BranchRulesets["o/r/main"][0]
+	if stored.ID != 1 || !stored.PullRequest.RequireCodeOwnerReview {
+		t.Errorf("ListBranchRulesets returned the fake's own storage: %+v", stored)
+	}
 }

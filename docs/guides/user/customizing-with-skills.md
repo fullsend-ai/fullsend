@@ -91,6 +91,15 @@ alongside the built-in skills. This is the primary way to give agents
 domain-specific capabilities — linting rules, deployment checklists,
 architecture constraints — without modifying any fullsend configuration.
 
+"Available" means the agent is offered the skill in its skill catalog. It
+does not mean the agent runs the skill. Each agent's own procedure decides
+which skills it uses. For example, from the agents release that follows
+v0.60.0, the review agent does not call repo skills from its catalog.
+Instead, it reads the description of each skill on the base branch and uses
+up to three that review what the PR changes. Write the skill's
+`description` so the agent can tell when the skill applies. See
+[Repository review skills](../../agents/review.md#repository-review-skills).
+
 Repo skills **extend** the agent's skill set. They do not replace built-in
 skills. If a repo skill has the same name as a built-in skill, the built-in
 version takes precedence and the repo version is ignored. Fullsend warns about

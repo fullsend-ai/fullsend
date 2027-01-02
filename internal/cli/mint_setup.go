@@ -95,6 +95,9 @@ Required IAM roles on the mint project:
 			if err != nil {
 				return err
 			}
+			if err := validateMintAddRoleBrowserSupport(role, mode); err != nil {
+				return err
+			}
 
 			printer := ui.New(os.Stdout)
 			ctx := cmd.Context()
@@ -206,6 +209,18 @@ func validateMintSetupRole(role string) (string, error) {
 		return "", fmt.Errorf("unsupported role %q: must be one of %s", canonical, strings.Join(mintcore.BuiltInRoles(), ", "))
 	}
 	return canonical, nil
+}
+
+// validateMintAddRoleBrowserSupport refuses browser-based app creation for
+// the installer role. The App manifest (forge/github.AgentAppConfig) has no
+// installer case, so it would create an App without the installer
+// permissions that cannot mint an installer token. Register an existing App
+// with --slug instead.
+func validateMintAddRoleBrowserSupport(role string, mode mintAddRoleMode) error {
+	if role == mintcore.RoleInstaller && mode == addRoleModeBrowser {
+		return fmt.Errorf("role %q does not support browser-based app creation (--org): create the App with the installer permissions and register it with --slug and --pem or --use-existing-pem-secret", role)
+	}
+	return nil
 }
 
 var appSlugRE = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$`)

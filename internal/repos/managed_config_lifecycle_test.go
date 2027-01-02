@@ -1180,6 +1180,35 @@ func TestConvergeManagedConfigFiles_SafetyGateRejectsImplicitAgentEnable(t *test
 	assert.Contains(t, actions[0].Detail, "agents.review.enabled")
 }
 
+func TestManagedConfig_TriggerModeSuppression(t *testing.T) {
+	const installed = "agents:\n  - name: review\n    trigger_modes: {bot: false}\n"
+	const key = "agents.review.trigger_modes.bot"
+	for _, tc := range []struct{ name, marker, action string }{
+		{"managed", managedConfigMarker, ActionSafetyRejected},
+		{"adoption", "", ActionAdoptionRequired},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := newConvergeManifest("acme/api")
+			m.Defaults.Config = mustManagedConfig(t, "{}")
+			fc := forge.NewFakeClient()
+			fc.FileContents["acme/api/"+preset.OverlayPath] = []byte(tc.marker + installed)
+			cfg := managedResolved(t, fc, m, "acme", "api")
+			status := RepoStatus{Installed: true}
+			checkManagedConfigDrift(context.Background(), cfg, &status)
+			require.Len(t, status.Drifts, 1)
+			assert.Contains(t, status.Drifts[0].Actual, key)
+
+			desired := mustDesiredManaged(t, m, "acme", "api")
+			files, actions := convergeManagedConfigFiles(context.Background(), cfg, desired, false, noopProgress)
+			assert.Empty(t, files)
+			require.Len(t, actions, 1)
+			assert.Equal(t, tc.action, actions[0].Action)
+			assert.Contains(t, actions[0].Detail, key)
+			assertNoForgeWrites(t, fc)
+		})
+	}
+}
+
 func TestConvergeManagedConfigFiles_SafetyGateAllowsExplicitAgentEnable(t *testing.T) {
 	m := newConvergeManifest("acme/api")
 	m.Defaults.Config = mustManagedConfig(t, "agents:\n  - name: review\n    enabled: true\n    runtime: claude\n")

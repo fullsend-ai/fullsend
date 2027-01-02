@@ -191,6 +191,27 @@ func TestBuildScaffoldPRMetadata_PinnedRepoDeliveredBump(t *testing.T) {
 	assert.Equal(t, "fullsend/bump-v0.56.0", meta.Branch)
 }
 
+func TestBuildScaffoldPRMetadata_LegacyYML(t *testing.T) {
+	for _, tc := range []struct{ name, oldPin, newPin string }{
+		{"SHA with comment", "abc123 # v1.0.0", "def456 # v1.1.0"},
+		{"direct tag", "v1.0.0", "v1.1.0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const uses = "uses: fullsend-ai/fullsend/.github/workflows/reusable-dispatch.yml@"
+			client := forge.NewFakeClient()
+			client.FileContents[installedShim] = []byte(uses + tc.oldPin)
+			installed := true
+			meta := BuildScaffoldPRMetadata(context.Background(), client, "acme", "api", "v2.0.0", ScaffoldMetadataOpts{
+				GuardInstalled: &installed,
+				DeliveredFiles: []forge.TreeFile{{Path: legacyShim, Content: []byte(uses + tc.newPin)}},
+			})
+			assert.Equal(t, "chore: bump fullsend from v1.0.0 to v1.1.0", meta.PRTitle)
+			assert.Equal(t, "fullsend/bump-v1.1.0", meta.Branch)
+			assert.Contains(t, meta.PRBody, "from v1.0.0 to v1.1.0")
+		})
+	}
+}
+
 func TestBuildScaffoldPRMetadata_UpgradeWithNoVersions(t *testing.T) {
 	fc := forge.NewFakeClient()
 	installed := true

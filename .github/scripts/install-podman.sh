@@ -24,7 +24,7 @@
 #   .github/scripts/install-podman.sh
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=retry-with-backoff.sh
 source "${SCRIPT_DIR}/retry-with-backoff.sh"
 
@@ -41,6 +41,36 @@ declare -A EXPECTED_SHA256=(
   [amd64]="a58765fe8be6ab3fb79f892f1a027b4ce4a7e8eb589df1ef960c167cbde08d69"
   [arm64]="a2f6b73cc0f7018e2e8518338a4ec27db70148e1af86e16719235605aefd1df3"
 )
+
+# extract_podman_usr <archive> <arch> [dest-root]
+#
+# Extracts the bundle's usr/ tree into <dest-root> (default /) as root.
+# The archive's entries are owned by a non-root user (uid/gid 1001), and
+# GNU tar run as root restores that owner by default -- including on
+# directories that already exist, such as /usr and /usr/local (#10669).
+# --no-same-owner makes extracted files and new directories root-owned;
+# --no-overwrite-dir leaves the owner, group and mode of existing
+# directories alone (e.g. /usr/local/bin keeps the mode the runner image
+# gave it).
+#
+# The chown repairs /usr on runners an earlier version of this script
+# already changed. It is deliberately not recursive and does not touch
+# /usr/local or below: on a persistent self-hosted runner an admin may
+# have given those to the runner user on purpose, and later job steps
+# write to /usr/local/bin without sudo.
+extract_podman_usr() {
+  local archive="$1" arch="$2" dest="${3:-/}"
+  sudo tar -xzf "${archive}" -C "${dest}" --strip-components=1 \
+    --no-same-owner --no-overwrite-dir \
+    "podman-linux-${arch}/usr"
+  sudo chown root:root "${dest%/}/usr"
+}
+
+# Allow tests to source this file for its functions without running the
+# installer.
+if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
+  return 0
+fi
 
 case "$(uname -m)" in
   x86_64)  arch="amd64" ;;
@@ -83,9 +113,8 @@ echo "SHA-256 checksum verified for podman-linux-${arch}.tar.gz"
 # that follow-up config has already changed upstream once. Skipping
 # etc/ avoids re-chasing that moving target: existing config is left
 # untouched, and podman falls back to sane compiled-in defaults if none
-# is present.
-sudo tar -xzf "${archive_path}" -C / --strip-components=1 \
-  "podman-linux-${arch}/usr"
+# is present. See extract_podman_usr for how ownership is kept.
+extract_podman_usr "${archive_path}" "${arch}"
 
 # Without the bundled etc/containers/containers.conf (intentionally not
 # extracted above), podman falls back to the base OS default at

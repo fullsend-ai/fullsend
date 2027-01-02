@@ -143,6 +143,8 @@ func TestGetRepo_ReportsIDAndDescription(t *testing.T) {
 			"name":        "slot",
 			"full_name":   "myorg/slot",
 			"description": "lease marker",
+			"fork":        true,
+			"parent":      map[string]string{"full_name": "upstream/slot"},
 		})
 	}))
 	defer srv.Close()
@@ -150,8 +152,23 @@ func TestGetRepo_ReportsIDAndDescription(t *testing.T) {
 	repo, err := newTestClient(t, srv).GetRepo(context.Background(), "myorg", "slot")
 	require.NoError(t, err)
 	assert.Equal(t, int64(99), repo.ID)
+	assert.True(t, repo.Fork)
+	assert.Equal(t, "upstream/slot", repo.ParentFullName)
 	assert.Equal(t, "lease marker", repo.Description)
 	assert.True(t, repo.CreatedAt.IsZero(), "created_at absent from the response")
+}
+
+func TestGetRepo_NonFork(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "/repos/myorg/slot", r.URL.Path)
+		fmt.Fprint(w, `{"full_name":"myorg/slot","fork":false}`)
+	}))
+	t.Cleanup(srv.Close)
+
+	repo, err := newTestClient(t, srv).GetRepo(context.Background(), "myorg", "slot")
+	require.NoError(t, err)
+	assert.False(t, repo.Fork)
+	assert.Empty(t, repo.ParentFullName)
 }
 
 func TestGetRepo_Visibility(t *testing.T) {
@@ -1274,6 +1291,7 @@ func TestCreateCrossRepoChangeProposal(t *testing.T) {
 				input, _ := vars["input"].(map[string]any)
 				assert.Equal(t, "NODE_org_repo", input["repositoryId"])
 				assert.Equal(t, "NODE_org_repo-fork", input["headRepositoryId"])
+				assert.NotContains(t, input, "maintainerCanModify", "organization forks cannot grant maintainer edits")
 				assert.Equal(t, "feature-branch", input["headRefName"])
 				assert.Equal(t, "main", input["baseRefName"])
 				assert.Equal(t, "PR title", input["title"])
@@ -2005,18 +2023,27 @@ func TestRepoSecretCreationAndMetadata(t *testing.T) {
 }
 
 func TestRepoSecretMetadataErrors(t *testing.T) {
-	for _, status := range []int{http.StatusNotFound, http.StatusForbidden} {
+	for _, status := range []int{http.StatusNotFound, http.StatusUnauthorized, http.StatusForbidden} {
 		t.Run(http.StatusText(status), func(t *testing.T) {
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			var called atomic.Bool
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, http.MethodGet, r.Method)
+				assert.Equal(t, "/repos/owner/repo/actions/secrets/KEY", r.URL.Path)
+				called.Store(true)
 				w.WriteHeader(status)
 			}))
-			defer srv.Close()
+			t.Cleanup(srv.Close)
 			info, err := newTestClient(t, srv).GetRepoSecretProtection(context.Background(), "owner", "repo", "KEY")
+			require.True(t, called.Load())
 			assert.False(t, info.Exists)
 			if status == http.StatusNotFound {
 				require.NoError(t, err)
-			} else {
-				require.Error(t, err)
+				return
+			}
+			require.ErrorContains(t, err, "Secrets: read")
+			assert.True(t, forge.IsForbidden(err))
+			if status == http.StatusUnauthorized {
+				assert.ErrorContains(t, err, "token is valid")
 			}
 		})
 	}
@@ -2049,6 +2076,25 @@ func TestRepoSecretExists(t *testing.T) {
 		require.NoError(t, err)
 		assert.False(t, exists)
 	})
+}
+
+func TestGetRepoVariableAccess(t *testing.T) {
+	for _, status := range []int{http.StatusForbidden, http.StatusNotFound} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, "/repos/acme/api/actions/variables/VAR", r.URL.Path)
+				w.WriteHeader(status)
+			}))
+			t.Cleanup(srv.Close)
+			_, exists, err := newTestClient(t, srv).GetRepoVariable(context.Background(), "acme", "api", "VAR")
+			assert.False(t, exists)
+			if status == http.StatusForbidden {
+				require.ErrorIs(t, err, forge.ErrForbidden)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
 }
 
 func TestCreateOrUpdateRepoVariable_Patch(t *testing.T) {

@@ -1021,6 +1021,94 @@ func TestListRepoPullRequests_ForkProjectLookupEmptyPath(t *testing.T) {
 	assert.Nil(t, mrs)
 }
 
+func TestListRepoPullRequests_UnreadableForkSource(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		status  int
+		message string
+	}{
+		{name: "not found", status: http.StatusNotFound, message: "404 Project Not Found"},
+		{name: "forbidden", status: http.StatusForbidden, message: "403 Forbidden"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client, mux := setupTest(t)
+			ctx := context.Background()
+
+			mux.HandleFunc("/api/v4/projects/myorg%2Fmyrepo/merge_requests", func(w http.ResponseWriter, r *http.Request) {
+				writeJSON(t, w, http.StatusOK, []map[string]any{
+					{
+						"iid":               1,
+						"title":             "Readable fork",
+						"source_branch":     "branch-1",
+						"target_branch":     "main",
+						"source_project_id": 9,
+						"target_project_id": 5,
+					},
+					{
+						"iid":               2,
+						"title":             "Private fork",
+						"source_branch":     "branch-2",
+						"target_branch":     "main",
+						"source_project_id": 7,
+						"target_project_id": 5,
+					},
+					{
+						"iid":               3,
+						"title":             "Private fork again",
+						"source_branch":     "branch-3",
+						"target_branch":     "main",
+						"source_project_id": 7,
+						"target_project_id": 5,
+					},
+				})
+			})
+			mux.HandleFunc("/api/v4/projects/9", func(w http.ResponseWriter, r *http.Request) {
+				writeJSON(t, w, http.StatusOK, map[string]any{"path_with_namespace": "contributor/myrepo"})
+			})
+			unreadableLookups := 0
+			mux.HandleFunc("/api/v4/projects/7", func(w http.ResponseWriter, r *http.Request) {
+				unreadableLookups++
+				writeJSON(t, w, tc.status, map[string]string{"message": tc.message})
+			})
+
+			mrs, err := client.ListRepoPullRequests(ctx, "myorg", "myrepo")
+			require.NoError(t, err, "one unreadable fork must not fail the whole listing")
+			require.Len(t, mrs, 3)
+			assert.Equal(t, "contributor/myrepo", mrs[0].HeadRepo)
+			assert.Equal(t, 2, mrs[1].Number)
+			assert.Equal(t, "branch-2", mrs[1].Head)
+			assert.Empty(t, mrs[1].HeadRepo, "an unreadable fork's head repo is unknown, so it can't match any project")
+			assert.Empty(t, mrs[2].HeadRepo)
+			assert.Equal(t, 1, unreadableLookups, "the failed lookup is cached per source project")
+		})
+	}
+}
+
+func TestListRepoPullRequests_ForkSourceLookupServerError(t *testing.T) {
+	client, mux := setupTest(t)
+	ctx := context.Background()
+
+	mux.HandleFunc("/api/v4/projects/myorg%2Fmyrepo/merge_requests", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(t, w, http.StatusOK, []map[string]any{
+			{
+				"iid":               2,
+				"source_branch":     "branch-2",
+				"target_branch":     "main",
+				"source_project_id": 7,
+				"target_project_id": 5,
+			},
+		})
+	})
+	mux.HandleFunc("/api/v4/projects/7", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(t, w, http.StatusInternalServerError, map[string]string{"message": "boom"})
+	})
+
+	mrs, err := client.ListRepoPullRequests(ctx, "myorg", "myrepo")
+	require.Error(t, err, "only not-found and forbidden are treated as an unreadable fork")
+	assert.Nil(t, mrs)
+	assert.Contains(t, err.Error(), "resolve source project 7 for merge request !2")
+}
+
 func TestListRepoPullRequests_Author(t *testing.T) {
 	client, mux := setupTest(t)
 	ctx := context.Background()
@@ -3973,6 +4061,11 @@ func TestErrNotSupported_OrgMethods(t *testing.T) {
 	client, _ := setupTest(t)
 	ctx := context.Background()
 
+	t.Run("InheritedRepoSecretExists", func(t *testing.T) {
+		_, err := client.InheritedRepoSecretExists(ctx, "org", "repo", "secret")
+		require.ErrorIs(t, err, forge.ErrNotSupported)
+	})
+
 	t.Run("OrgSecretExists", func(t *testing.T) {
 		_, err := client.OrgSecretExists(ctx, "org", "secret")
 		require.ErrorIs(t, err, forge.ErrNotSupported)
@@ -4002,6 +4095,11 @@ func TestErrNotSupported_OrgMethods(t *testing.T) {
 func TestErrNotSupported_FileMethods(t *testing.T) {
 	client, _ := setupTest(t)
 	ctx := context.Background()
+
+	t.Run("ReadFirstRegularFile", func(t *testing.T) {
+		_, _, err := client.ReadFirstRegularFile(ctx, "org", "repo", []string{"CODEOWNERS"})
+		require.ErrorIs(t, err, forge.ErrNotSupported)
+	})
 
 	t.Run("UpdateFileIfMatch", func(t *testing.T) {
 		err := client.UpdateFileIfMatch(ctx, "org", "repo", "f", "m", []byte("x"), "")
@@ -6593,4 +6691,20 @@ func TestProjectLease(t *testing.T) {
 		})
 		require.NoError(t, client.ReleaseProjectLease(ctx, "myorg", "myrepo", "LEASE", "holder-a"))
 	})
+}
+
+func TestListBranchRulesets_NotSupported(t *testing.T) {
+	client, _ := setupTest(t)
+
+	rulesets, err := client.ListBranchRulesets(context.Background(), "myorg", "myrepo", "main")
+	require.ErrorIs(t, err, forge.ErrNotSupported)
+	require.Nil(t, rulesets)
+}
+
+func TestEligibleCodeOwners_NotSupported(t *testing.T) {
+	client, _ := setupTest(t)
+
+	eligible, err := client.EligibleCodeOwners(context.Background(), "myorg", "myrepo", []string{"@myorg/team"})
+	require.ErrorIs(t, err, forge.ErrNotSupported)
+	require.Nil(t, eligible)
 }

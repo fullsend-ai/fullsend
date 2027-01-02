@@ -1181,3 +1181,62 @@ func TestToNormalizedEvent_GitHubTargetCommandBodyCapped(t *testing.T) {
 			len([]rune(got)), len([]rune(want)))
 	}
 }
+
+func TestLabelNormalizedEventPreservesNativeProvenance(t *testing.T) {
+	p := &Poller{opts: Options{TargetRepo: "acme/platform"}}
+	occurred := time.Date(2026, 12, 21, 12, 30, 1, 123456789, time.FixedZone("offset", 7200))
+	for _, action := range []string{"added", "removed"} {
+		event := JiraEvent{Type: "label_changed", ChangelogID: "10999", UpdatedAt: occurred, IssueID: "10042", IssueKey: "PROJ-123", IssueURL: "https://example.com/PROJ-123", ChangedLabel: "ready", LabelAction: action, Labels: []string{"ready"}}
+		got := p.toNormalizedEvent(event)
+		data, err := json.Marshal(got)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var fields struct {
+			Source map[string]any `json:"source"`
+		}
+		if err := json.Unmarshal(data, &fields); err != nil {
+			t.Fatal(err)
+		}
+		if fields.Source["event_id"] != "10999" {
+			t.Errorf("event_id = %v", fields.Source["event_id"])
+		}
+		if fields.Source["occurred_at"] != occurred.UTC().Format(time.RFC3339Nano) {
+			t.Errorf("occurred_at = %v", fields.Source["occurred_at"])
+		}
+	}
+	// Legacy input carries no invented identity or timestamp.
+	got := p.toNormalizedEvent(JiraEvent{Type: "label_changed", IssueID: "10042", IssueKey: "PROJ-123", ChangedLabel: "ready", LabelAction: "added"})
+	data, _ := json.Marshal(got)
+	if strings.Contains(string(data), `"event_id"`) || strings.Contains(string(data), `"occurred_at"`) {
+		t.Fatalf("invented provenance: %s", data)
+	}
+}
+
+func TestLabelNormalizedEventProvenanceBounds(t *testing.T) {
+	p := &Poller{opts: Options{TargetRepo: "acme/platform"}}
+	occurred := time.Date(2026, 12, 21, 12, 30, 1, 123000000, time.UTC)
+	for _, tc := range []struct {
+		name, changelogID, wantID string
+		updatedAt                 time.Time
+		wantAt                    string
+	}{
+		{"255 runes kept", strings.Repeat("界", 255), strings.Repeat("界", 255), occurred, "2026-12-21T12:30:01.123Z"},
+		{"256 runes dropped", strings.Repeat("界", 256), "", occurred, "2026-12-21T12:30:01.123Z"},
+		{"zero time omitted", "10999", "10999", time.Time{}, ""},
+		{"both absent", "", "", time.Time{}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := p.toNormalizedEvent(JiraEvent{Type: "label_changed", ChangelogID: tc.changelogID, UpdatedAt: tc.updatedAt, ChangeAuthor: jira.User{AccountID: "acct-1", DisplayName: "Dev"}, IssueID: "10042", IssueKey: "PROJ-123", IssueURL: "https://example.com/PROJ-123", ChangedLabel: "ready", LabelAction: "added", Labels: []string{"ready"}})
+			if got.Source.EventID != tc.wantID {
+				t.Errorf("event_id = %q, want %q", got.Source.EventID, tc.wantID)
+			}
+			if got.Source.OccurredAt != tc.wantAt {
+				t.Errorf("occurred_at = %q, want %q", got.Source.OccurredAt, tc.wantAt)
+			}
+			if err := got.Validate(); err != nil {
+				t.Errorf("Validate: %v", err)
+			}
+		})
+	}
+}

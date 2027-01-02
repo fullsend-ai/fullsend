@@ -217,6 +217,56 @@ func TestCheckManagedSafetyGate_CustomAgentRemovalNotFlaggedAsRelaxation(t *test
 		"a disabled custom agent absent from the candidate was removed, not re-enabled")
 }
 
+func TestCheckManagedSafetyGate_TriggerModes(t *testing.T) {
+	const review = "agents:\n  - name: review\n    model: sonnet\n    trigger_modes: "
+	for _, mode := range []string{"manual", "human", "bot"} {
+		off := review + "{" + mode + ": false}\n"
+		on := review + "{" + mode + ": true}\n"
+		inherit := review + "{" + mode + ": null}\n"
+		for _, tc := range []struct {
+			name, current, currentBase, candidate, candidateBase string
+			blocked                                              bool
+		}{
+			{"missing built-in", off, "", "", "", true},
+			{"null inherits default", off, "", inherit, "", true},
+			{"preset drops restriction", "", off, inherit, "", true},
+			{"preset enables mode", "", off, "", on, true},
+			{"explicit declaration", off, "", on, "", false},
+			{"explicit over preset", "", off, on, on, false},
+			{"inherits restriction", off, "", inherit, off, false},
+			{"new restriction", "", "", off, "", false},
+			{"disabled agent", off, "", "agents:\n  - name: review\n    enabled: false\n", "", false},
+		} {
+			t.Run(mode+"/"+tc.name, func(t *testing.T) {
+				current := mustLayer(t, tc.current, tc.currentBase)
+				candidate := mustLayer(t, tc.candidate, tc.candidateBase)
+				got := CheckManagedSafetyGate(current, candidate)
+				if !tc.blocked {
+					assert.Empty(t, got)
+					return
+				}
+				assert.Equal(t, []SafetyRelaxation{{
+					Key: "agents.review.trigger_modes." + mode, Current: "false", Candidate: "true",
+				}}, got)
+			})
+		}
+	}
+}
+
+func TestCheckManagedSafetyGate_TriggerModesRequireIndividualDeclarations(t *testing.T) {
+	current := mustLayer(t, "agents:\n  - name: review\n    enabled: false\n    trigger_modes: {manual: false, human: false, bot: false}\n", "")
+	candidate := mustLayer(t, "agents:\n  - name: Review\n    enabled: true\n    trigger_modes: {human: true}\n", "")
+	assert.Equal(t, []string{"agents.review.trigger_modes.manual", "agents.review.trigger_modes.bot"},
+		SafetyRelaxationKeys(CheckManagedSafetyGate(current, candidate)))
+}
+
+func TestCheckManagedSafetyGate_CustomAgentTriggerModes(t *testing.T) {
+	current := mustLayer(t, "agents:\n  - source: harness/Lint.yaml\n    trigger_modes: {bot: false}\n", "")
+	assert.Empty(t, CheckManagedSafetyGate(current, mustLayer(t, "", "")), "removing the custom agent removes its route")
+	candidate := mustLayer(t, "agents:\n  - name: lint\n    source: harness/new.yaml\n", "")
+	assert.Equal(t, []string{"agents.Lint.trigger_modes.bot"}, SafetyRelaxationKeys(CheckManagedSafetyGate(current, candidate)))
+}
+
 func ghTracking(scopeKey string, values ...string) string {
 	out := "tracker:\n  github:\n    allowed_targets:\n      " + scopeKey + ":\n"
 	for _, v := range values {

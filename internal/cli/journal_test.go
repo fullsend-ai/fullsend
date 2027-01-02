@@ -32,6 +32,9 @@ func journalCommandFixture(t *testing.T) (*journal.Engine, *journal.ForgeBackend
 func runJournal(t *testing.T, opener journalHostOpener, input string, args ...string) (string, error) {
 	t.Helper()
 	cmd := newJournalCmdWithHost(opener)
+	// Match the production root command when testing machine-readable output.
+	cmd.SilenceUsage = true
+	cmd.SilenceErrors = true
 	var output bytes.Buffer
 	cmd.SetOut(&output)
 	cmd.SetErr(io.Discard)
@@ -214,4 +217,104 @@ func TestJournalCLIMissingStorageGuidance(t *testing.T) {
 	}
 	_, err = runJournal(t, opener, "", "initialize")
 	require.EqualError(t, err, "journal control branch missing; provision the protected branch before initialization")
+}
+
+func TestJournalCLIReadMetadata(t *testing.T) {
+	e, b, opener := journalCommandFixture(t)
+	ctx := context.Background()
+	require.NoError(t, b.Initialize(ctx))
+	for i, data := range []string{`{ "z":1e+03,"a":-0,"html":"<&>","escaped":"\u003c" }`, `[1.00,1E-2,null]`} {
+		id := fmt.Sprintf("parent-%d", i)
+		_, err := e.Admit(ctx, id, "manifest", json.RawMessage(data))
+		require.NoError(t, err)
+		ordinary, err := runJournal(t, opener, "", "read", "--id", id)
+		require.NoError(t, err)
+		output, err := runJournal(t, opener, "", "read", "--id", id, "--with-metadata")
+		require.NoError(t, err)
+		var envelope struct {
+			Record     json.RawMessage `json:"record"`
+			DataDigest string          `json:"data_digest"`
+		}
+		require.NoError(t, json.Unmarshal([]byte(output), &envelope))
+		require.JSONEq(t, ordinary, string(envelope.Record))
+		var record journal.Record
+		require.NoError(t, json.Unmarshal(envelope.Record, &record))
+		// These are CLI output bytes, not original storage bytes: the
+		// encoder has already applied the same compact/HTML-escaped form.
+		canonical, err := json.Marshal(record.Data)
+		require.NoError(t, err)
+		require.Equal(t, canonical, []byte(record.Data))
+		sum := sha256.Sum256(record.Data)
+		require.Equal(t, hex.EncodeToString(sum[:]), envelope.DataDigest)
+		_, err = runJournal(t, opener, `{}`, "admit", "--id", fmt.Sprintf("child-%d", i), "--binding", "plan", "--require-record", id, "--require-binding", "manifest", "--require-data-digest", envelope.DataDigest)
+		require.NoError(t, err)
+	}
+	for _, action := range []string{"initialize", "admit", "claim", "renew", "release", "update", "rebind", "intent", "effect", "spend"} {
+		_, err := runJournal(t, opener, "", action, "--id", "parent-0", "--with-metadata")
+		require.EqualError(t, err, "--with-metadata requires read", action)
+	}
+}
+
+// Completion is generated from Cobra's registered flags, without opening the
+// protected journal host or requiring credentials.
+func TestJournalMetadataCompletion(t *testing.T) {
+	root := newRootCmd()
+	registered, _, err := root.Find([]string{"journal"})
+	require.NoError(t, err)
+	flag := registered.Flags().Lookup("with-metadata")
+	require.NotNil(t, flag)
+	require.False(t, flag.Hidden)
+	require.Equal(t, "bool", flag.Value.Type())
+	require.Equal(t, "false", flag.DefValue)
+
+	root.RemoveCommand(registered)
+	root.AddCommand(newJournalCmdWithHost(func(func(string) string) (*journal.Engine, *journal.ForgeBackend, error) {
+		t.Fatal("completion opened protected journal host")
+		return nil, nil, nil
+	}))
+	var output, diagnostics bytes.Buffer
+	root.SetOut(&output)
+	root.SetErr(&diagnostics)
+	root.SetArgs([]string{"__complete", "journal", "read", "--with-"})
+	require.NoError(t, root.Execute())
+	require.Contains(t, output.String(), "--with-metadata")
+
+	var bash bytes.Buffer
+	require.NoError(t, root.GenBashCompletion(&bash))
+	require.Contains(t, bash.String(), "--with-metadata")
+}
+
+type corruptJournalReadBackend struct {
+	writes int
+}
+
+func (b *corruptJournalReadBackend) Load(context.Context) (journal.Document, string, error) {
+	return journal.Document{SchemaVersion: 1, Records: map[string]journal.Record{
+		"parent": {ID: "parent", Binding: "inputs", Data: json.RawMessage(`{`),
+			Counters: map[string]uint64{}, Effects: map[string]journal.Effect{}},
+	}}, "revision", nil
+}
+
+func (b *corruptJournalReadBackend) CompareAndSwap(context.Context, string, journal.Document) (string, error) {
+	b.writes++
+	return "", errors.New("unexpected write")
+}
+
+func TestJournalReadRejectsCorruptDataBeforeMetadata(t *testing.T) {
+	for _, metadata := range []bool{false, true} {
+		t.Run(fmt.Sprintf("metadata=%t", metadata), func(t *testing.T) {
+			backend := &corruptJournalReadBackend{}
+			opener := func(func(string) string) (*journal.Engine, *journal.ForgeBackend, error) {
+				return journal.New(backend, nil), nil, nil
+			}
+			args := []string{"read", "--id", "parent"}
+			if metadata {
+				args = append(args, "--with-metadata")
+			}
+			output, err := runJournal(t, opener, "", args...)
+			require.ErrorIs(t, err, journal.ErrIntegrity)
+			require.Empty(t, output)
+			require.Zero(t, backend.writes)
+		})
+	}
 }

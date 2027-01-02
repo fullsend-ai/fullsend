@@ -37,6 +37,7 @@ fullsend
 ├── inference                                # Inference credentials (GCP Vertex, OpenAI)
 │   ├── provision    <org|owner/repo|group/project> # Create WIF pool/provider for Agent Platform
 │   │   ├── --forge <github|gitlab>          #   Forge whose CI identities the provider trusts (default: github)
+│   │   ├── --forge-qualified-identity[=<etag>] #   Opt in to forge-qualified repo identities (GitHub repo scope only); optional etag guards a new-provider create
 │   │   ├── --gitlab-project-id <id>         #   Numeric GitLab project ID (required with --forge gitlab)
 │   │   └── --gitlab-url <url>               #   GitLab instance URL used as OIDC issuer (--forge gitlab only)
 │   ├── deprovision  <org|owner/repo>        # Remove WIF access for org or repo
@@ -69,8 +70,11 @@ fullsend
 │   │   ├── --json                           #   Write one JSON document describing the outcome per repository to stdout (see docs/cli/repos-install.schema.json); progress goes to stderr
 │   │   ├── --concurrency <int>              #   Max parallel operations (1-32, default: 4)
 │   │   ├── --direct                         #   Push scaffold to default branch (skip PR)
+│   │   ├── --scaffold-only                  #   Propose only workflow updates from a GitHub fork
+│   │   ├── --scaffold-fork <owner/repo>     #   Use an existing fork for one --scaffold-only target
 │   │   ├── --force                          #   Allow scaffold ref downgrades
 │   │   ├── --reactivate-schedules           #   Re-enable disabled GitLab pipeline schedules
+│   │   ├── --require-manifest-protection    #   Refuse a repo whose rulesets the caller can't bypass don't protect repos.yaml with code owner review
 │   │   ├── --vertex-project <id>            #   GCP project ID for Vertex inference (else declared inference.project; never in repos.yaml)
 │   │   ├── --vertex-wif-provider <path>     #   Full WIF provider resource name (else declared inference.wif_provider; skips per-repo derivation)
 │   │   ├── --openai-api-key <key>           #   FULLSEND_OPENAI_API_KEY for openai-api-key repos (CLI-only; never in repos.yaml)
@@ -125,7 +129,8 @@ fullsend
 │   │   ├── --runtime <claude|pi|codex|opencode> # Runtime for this agent
 │   │   ├── --model <alias|id|provider/id>   #   Model for this agent
 │   │   └── --effort <level>                 #   Effort level for this agent
-│   ├── update       <name> [sha]             # Re-pin URL agent or local harness base
+│   ├── update       <name> [sha-or-ref]      # Re-pin URL agent or local harness base
+│   │   └── --all                            #   Update every agent that has something to pin (no name)
 │   └── remove       <name>                   # Unregister agent from config
 ├── lint             [agent-name]              # Lint config.yaml and harness definitions
 │   ├── --fullsend-dir <path>                #   .fullsend configuration directory (default: .fullsend)
@@ -218,13 +223,14 @@ fullsend
 │   │   ├── --from-url <url>                 #     Issue, GitHub pull request or GitLab merge request web URL
 │   │   ├── --marker <string>                #     Marker identifying this agent's comments (HTML comment or Jira property)
 │   │   ├── --only-if-exists                 #     Post only when an earlier marked comment exists
-│   │   └── --fullsend-dir <path>            #     .fullsend config directory
+│   │   ├── --connection <name>              #     Named connection whose allowed_targets and base_url apply (default: the connection named after --tracker)
+│   │   └── --fullsend-dir <path>            #     .fullsend config directory (default --tracker from config.yaml; supplies the connection settings and allowed_targets)
 │   ├── link                                 #   Create a typed link between two issues (Jira only)
 │   │   ├── --tracker <tracker>              #     Tracker backend; github/gitlab return "not supported"
 │   │   ├── --from <key>                     #     Source issue key (e.g. PROJ-123)
 │   │   ├── --to <key>                       #     Target issue key (e.g. PROJ-456)
 │   │   ├── --type <name>                    #     Link type name (e.g. Blocks), passed through verbatim
-│   │   └── --fullsend-dir <path>            #     .fullsend config directory (resolves default --tracker)
+│   │   └── --fullsend-dir <path>            #     .fullsend config directory (default --tracker, Jira connection settings, allowed_targets.projects enforced for --from and --to; HTTP 403 exits 12)
 │   ├── add-label                            #   Add a label, keeping the others (idempotent)
 │   │   ├── --tracker <tracker>              #     Tracker backend: github, gitlab, or jira
 │   │   ├── --project <project>              #     owner/repo or an allowed Jira project key
@@ -276,7 +282,7 @@ fullsend
 │   │   └── (get-fields flags)               #     As get-fields; --field is NAME:TYPE=VALUE (repeatable)
 │   └── transition                           #   Change issue lifecycle state (rejects GitHub PR numbers)
 │       ├── --tracker <tracker>              #     Tracker backend: github, gitlab, or jira
-│       ├── --project <project>              #     owner/repo or an allowed Jira project key
+│       ├── --project <project>              #     owner/repo or Jira project key; checked against allowed_targets on every tracker (the source repository is always allowed)
 │       ├── --number <int>                   #     Issue number
 │       ├── --state started                  #     Jira only: move to an in-progress status; one selector required
 │       ├── --state closed                   #     Portable closure on all trackers; one selector required
@@ -286,8 +292,9 @@ fullsend
 │       ├── --reason <reason>                #     GitHub close reason: completed, not-planned, duplicate
 │       ├── --if-issue-type <name-or-id,...>  #     Jira-only allowlist; a mismatch skips the transition and comment
 │       ├── --comment <text>                 #     Optional Markdown explanation
+│       ├── --connection <name>              #     Named connection whose allowed_targets and base_url apply (default: the connection named after --tracker)
 │       ├── --token <token>                  #     GitHub/GitLab token; Jira uses runner credentials
-│       └── --fullsend-dir <path>            #     Config directory (Jira connection and allowed targets)
+│       └── --fullsend-dir <path>            #     Config directory (default --tracker, connection settings, allowed targets)
 ├── jira                                      # Jira project configuration for the Jira gateway
 │   ├── --jira-url <url>                      #   Jira site URL (persistent on the group, required by every subcommand; no config file is read)
 │   ├── grant                                 #   Manage the fullsend.grants project entity property

@@ -44,6 +44,17 @@ type ConvergeConfig struct {
 	// Force allows downgrades when upgrading refs.
 	Force bool
 
+	// RequireManifestProtection refuses, before convergence writes, a
+	// GitHub repository whose default branch no active ruleset protects
+	// with a required code owner review, at least one approving review and
+	// dismissal of stale approvals, or whose manifest declares no
+	// code_owners (ADR 0101). repos install also runs the same check as a
+	// preflight before its first write, making this per-repository check
+	// defense in depth; the recovery of an interrupted GitLab
+	// trigger-account bootstrap still runs before both (#8437). The
+	// privileged apply workflow sets it.
+	RequireManifestProtection bool
+
 	// ReactivateSchedules opts in to reactivating a required GitLab
 	// pipeline schedule (fullsend slash poll / fullsend event poll) that
 	// exists but is disabled. Defaults to false: operators running
@@ -162,6 +173,11 @@ type ConvergeResult struct {
 	Owner   string
 	Repo    string
 	Actions []ComponentAction
+
+	// ManifestProtection is the ADR 0101 ruleset check, when it ran: for a
+	// GitHub repository that declares code_owners or when
+	// RequireManifestProtection is set.
+	ManifestProtection *ManifestProtection
 
 	// Installed is true when the repo was not previously installed and
 	// received a full install.
@@ -537,7 +553,11 @@ func githubLegacyOpenAIConsumers(ctx context.Context, resolved ResolvedConfig, c
 // workflow and each per-repo thin caller) must forward that secret. A
 // consumer that predates either would leave the job without credentials once
 // the old secrets are deleted.
-func selectedCredentialContractLive(ctx context.Context, resolved ResolvedConfig, client forge.Client) (bool, error) {
+//
+// vertexSupplied reports that the run supplies the GCP project (or the
+// effective configuration declares it), so the GCP pair is written as
+// repository secrets and shared organization secrets are never consulted.
+func selectedCredentialContractLive(ctx context.Context, resolved ResolvedConfig, client forge.Client, vertexSupplied bool) (bool, error) {
 	if inferenceAuthHas(resolved.InferenceAuth, InferenceAuthOpenAIWIF) {
 		// The replacement route is usable only once a complete identifier
 		// set is live on the default branch: configuration still in an
@@ -548,7 +568,7 @@ func selectedCredentialContractLive(ctx context.Context, resolved ResolvedConfig
 		}
 		// Complete identifiers are only consumed by installed workflows
 		// that forward them.
-		gcp, err := liveGCPSecrets(ctx, client, resolved.Owner, resolved.Repo)
+		gcp, err := liveGCPSecrets(ctx, client, resolved.Owner, resolved.Repo, credentialProbe{vertexSupplied: vertexSupplied}.mayInherit(resolved.Forge, resolved.InferenceAuth, forge.SecretGCPProjectID))
 		if err != nil {
 			return false, err
 		}
@@ -615,7 +635,7 @@ func (i obsoleteInferenceItem) component() string {
 // run retries once the change is merged). Pass nil when nothing was
 // delivered. deliveryPending keeps dry-run cleanup conservative when planned
 // changes have not yet been delivered, including action-only collectors.
-func removeObsoleteInferenceSecrets(ctx context.Context, resolved ResolvedConfig, dryRun bool, deliveryPending bool, scaffoldFiles []forge.TreeFile, progress ProgressFunc) []ComponentAction {
+func removeObsoleteInferenceSecrets(ctx context.Context, resolved ResolvedConfig, vertexSupplied, dryRun bool, deliveryPending bool, scaffoldFiles []forge.TreeFile, progress ProgressFunc) []ComponentAction {
 	repoFullName := resolved.Owner + "/" + resolved.Repo
 	client := resolved.ForgeConfig.Client
 	var items []obsoleteInferenceItem
@@ -665,7 +685,7 @@ func removeObsoleteInferenceSecrets(ctx context.Context, resolved ResolvedConfig
 				// Delivering no files proves nothing: an established
 				// installation may already run a script that cannot read
 				// the selected credential.
-				ready, readyErr = selectedCredentialContractLive(ctx, resolved, client)
+				ready, readyErr = selectedCredentialContractLive(ctx, resolved, client, vertexSupplied)
 			}
 			if readyErr == nil && ready && usesOpenAIKeyRoute(resolved.InferenceAuth) {
 				// Inherited OpenAI WIF identifiers that cannot be read
@@ -749,7 +769,7 @@ func shouldWarnRemotePreset(source, hash string, warned map[string]bool) bool {
 // inherited configuration and is not evidence of a Fullsend installation.
 func anyComponentPresent(components []ComponentStatus) bool {
 	for _, c := range components {
-		if c.Present && c.Name != openAIWIFComponent {
+		if c.Present && !c.Inherited && c.Name != openAIWIFComponent && c.Name != openAIWIFResidualComponent {
 			return true
 		}
 	}
@@ -1090,7 +1110,7 @@ func Converge(ctx context.Context, cfg ConvergeConfig,
 				discoveries[idx] = convergeDiscovery{repo: rr, resolved: resolved, err: varValErr}
 				return
 			}
-			probed, probeErr := ProbeComponentsForConfig(ctx, fc.Client, resolved, fc, expectedVars)
+			probed, probeErr := probeComponentsForConfig(ctx, fc.Client, resolved, fc, expectedVars, openAIInputsSupplied(cfg, resolved.InferenceAuth), vertexProject != "")
 			if probeErr != nil {
 				discoveries[idx] = convergeDiscovery{repo: rr, resolved: resolved, err: probeErr}
 				return
@@ -1383,8 +1403,9 @@ func Converge(ctx context.Context, cfg ConvergeConfig,
 		d.credsSupplied = d.openAISupplied || d.vertexSupplied
 		if missing, inputs := missingInferenceCredentials(d.components, repoCfg, auth); len(missing) > 0 {
 			result.Results[i] = ConvergeResult{
-				Owner: d.repo.Owner,
-				Repo:  d.repo.Repo,
+				Owner:   d.repo.Owner,
+				Repo:    d.repo.Repo,
+				Actions: missingSecretActions(cfg.DryRun, missing...),
 				Error: fmt.Errorf("%s/%s uses inference.auth %s: missing %s and no credentials were supplied; supply %s",
 					d.repo.Owner, d.repo.Repo, auth,
 					strings.Join(missing, ", "),
@@ -1399,9 +1420,10 @@ func Converge(ctx context.Context, cfg ConvergeConfig,
 		// without it, so report it before any writes.
 		if d.resolved.requiresGatewayAPIKey() && !hasComponent(d.components, "secret:"+forge.SecretInferenceGatewayAPIKey) {
 			result.Results[i] = ConvergeResult{
-				Owner: d.repo.Owner,
-				Repo:  d.repo.Repo,
-				Error: fmt.Errorf("%s/%s routes inference through inference.gateway with auth %s: missing %s; install does not write it, so set it as a repository secret (a masked CI/CD variable on GitLab)",
+				Owner:   d.repo.Owner,
+				Repo:    d.repo.Repo,
+				Actions: missingSecretActions(cfg.DryRun, forge.SecretInferenceGatewayAPIKey),
+				Error: fmt.Errorf("%s/%s routes inference through inference.gateway with auth %s: missing %s; install does not write it, so set it as a repository secret or, on GitHub, an organization secret shared with the repository (a masked CI/CD variable on GitLab)",
 					d.repo.Owner, d.repo.Repo, config.GatewayAuthAPIKey, forge.SecretInferenceGatewayAPIKey),
 			}
 			continue
@@ -1556,7 +1578,45 @@ func Converge(ctx context.Context, cfg ConvergeConfig,
 	}
 	wg2.Wait()
 
+	if cfg.DryRun {
+		for i, d := range discoveries {
+			pin := d.resolved.FullsendRef
+			if !isSemver(pin) {
+				continue
+			}
+			r := &result.Results[i]
+			switch {
+			case !isSemver(cfg.UpstreamTag):
+				r.Actions = append(r.Actions, ComponentAction{
+					Component: "prerequisite:cli-version-unknown", Action: ActionPending,
+					Detail: fmt.Sprintf("Could not verify the CLI version against fullsend_ref %s", pin),
+				})
+			case compareSemver(cfg.UpstreamTag, pin) < 0:
+				r.Actions = append(r.Actions, ComponentAction{
+					Component: "prerequisite:cli-version", Action: ActionPending,
+					Detail: fmt.Sprintf("CLI %s is older than fullsend_ref %s", cfg.UpstreamTag, pin),
+				})
+			}
+		}
+	}
 	return result, nil
+}
+
+// missingSecretActions exposes confirmed absences to dry-run consumers.
+// A failed lookup is not evidence that a secret is missing. Never parse
+// the human-readable error or include a credential value in the action.
+func missingSecretActions(dryRun bool, names ...string) []ComponentAction {
+	if !dryRun {
+		return nil
+	}
+	actions := make([]ComponentAction, 0, len(names))
+	for _, name := range names {
+		actions = append(actions, ComponentAction{
+			Component: "missing-secret:" + name, Action: "error",
+			Detail: "required inference secret is missing",
+		})
+	}
+	return actions
 }
 
 // blockedFreshInstall reports a fresh install that stopped before any forge
@@ -1660,7 +1720,7 @@ func convergeRepo(ctx context.Context,
 		// installation's scaffold, so its current consumer must already
 		// read the key. A fresh install renders the embedded templates.
 		if workflowPresent(d.components) {
-			if err := checkEstablishedOpenAICredentialContract(ctx, resolved, cfg); err != nil {
+			if err := checkEstablishedOpenAICredentialContract(ctx, resolved, cfg, d.vertexSupplied); err != nil {
 				cr.Error = err
 				return cr
 			}
@@ -1703,6 +1763,17 @@ func convergeRepo(ctx context.Context,
 		return cr
 	}
 	d.staleVendored = staleVendored
+	// ADR 0101: report the ruleset that protects repos.yaml, and refuse
+	// before any write when privileged apply requires it.
+	if prot := convergeManifestProtection(ctx, resolved, cfg, progress); prot != nil {
+		cr.ManifestProtection = prot
+		if cfg.RequireManifestProtection {
+			if err := RequireManifestProtection(repoFullName, *prot); err != nil {
+				cr.Error = err
+				return cr
+			}
+		}
+	}
 	// Treat the repo as new until the workflow file is on the default
 	// branch. Variables and secrets are written before the scaffold
 	// commit (see Install), so anyComponentPresent is true while an
@@ -1817,10 +1888,14 @@ func convergeRepo(ctx context.Context,
 			installRoles = nil
 		}
 
-		// FULLSEND_GCP_REGION is written with the Vertex credentials, or
-		// whenever the effective configuration declares a region.
+		// FULLSEND_GCP_REGION is written with the Vertex credentials,
+		// whenever the effective configuration declares a region, or, for
+		// vertex-wif backed by shared organization secrets, with the
+		// effective default where the variable is missing (an existing
+		// one is preserved).
 		installRegion := ""
-		if d.vertexSupplied || resolved.InferenceRegionDeclared {
+		if d.vertexSupplied || resolved.InferenceRegionDeclared ||
+			(inferenceAuthHas(auth, InferenceAuthVertexWIF) && !d.gcpRegionExists) {
 			installRegion = inferenceRegionForAuth(auth, resolved.InferenceRegion)
 		}
 
@@ -1856,6 +1931,7 @@ func convergeRepo(ctx context.Context,
 			Preset:         d.preset,
 			ManagedConfig:  d.managedConfig,
 			ExistingConfig: existingUnmanagedConfig,
+			CodeOwners:     resolved.CodeOwners,
 		}
 		if d.openAISupplied {
 			installCfg.OpenAIAPIKey = cfg.OpenAIAPIKey
@@ -1890,6 +1966,15 @@ func convergeRepo(ctx context.Context,
 			_, staleVendoredActions = applyStaleVendoredPlan(installFiles, plan, cfg.DryRun, repoFullName, progress)
 		}
 
+		// Code owners planning reads and parses any existing code owners
+		// file. Run it before the first write, so a file install cannot
+		// update stops the repository with nothing written.
+		if err := preflightCodeOwners(ctx, resolved); err != nil {
+			cr.Actions = append(cr.Actions, codeOwnersErrorAction(err))
+			cr.Error = fmt.Errorf("convergence errors: %s", codeOwnersErrorAction(err).Detail)
+			return cr
+		}
+
 		// The trace signing key is written before Install, so the seed never
 		// trails the commit that delivers the config naming its key
 		// (ADR 0154). A dry run reports it; a failure stops the repository
@@ -1921,7 +2006,7 @@ func convergeRepo(ctx context.Context,
 			})
 			cr.Actions = append(cr.Actions, staleVendoredActions...)
 			cr.Actions = append(cr.Actions, plannedInferenceSecretActions(d, progress)...)
-			dryCleanup := removeObsoleteInferenceSecrets(ctx, resolved, true, true, nil, progress)
+			dryCleanup := removeObsoleteInferenceSecrets(ctx, resolved, d.vertexSupplied, true, true, nil, progress)
 			cr.Actions = append(cr.Actions, dryCleanup...)
 			// A lookup failure means the removals cannot be determined, so
 			// the preview must not be reported as successful.
@@ -1954,6 +2039,12 @@ func convergeRepo(ctx context.Context,
 					Action:    "add",
 					Detail:    "would write managed configuration as " + preset.OverlayPath,
 				})
+			}
+			_, ownersActions, ownersErr := convergeCodeOwnersFile(ctx, resolved, true, progress)
+			cr.Actions = append(cr.Actions, ownersActions...)
+			if ownersErr != nil {
+				cr.Error = ownersErr
+				return cr
 			}
 			progress(repoFullName, "dry-run", "Would install (new)")
 			return cr
@@ -2003,7 +2094,7 @@ func convergeRepo(ctx context.Context,
 		// This runs on every successful install, including a retry after an
 		// earlier run wrote the credentials but failed to complete setup or
 		// to delete the obsolete secrets.
-		cleanup := removeObsoleteInferenceSecrets(ctx, resolved, false, false, installResult.ScaffoldFiles, progress)
+		cleanup := removeObsoleteInferenceSecrets(ctx, resolved, d.vertexSupplied, false, false, installResult.ScaffoldFiles, progress)
 		cleanup = append(cleanup, jiraActions...)
 		cr.Actions = append(cr.Actions, cleanup...)
 		var cleanupErrors []string
@@ -2106,7 +2197,7 @@ func convergeRepo(ctx context.Context,
 		if !cfg.DryRun {
 			delivered = allScaffoldFiles
 		}
-		cr.Actions = append(cr.Actions, removeObsoleteInferenceSecrets(ctx, resolved, cfg.DryRun, scaffoldDeliveryPlanned(allScaffoldFiles, scaffoldActions, cfg.DryRun), delivered, progress)...)
+		cr.Actions = append(cr.Actions, removeObsoleteInferenceSecrets(ctx, resolved, d.vertexSupplied, cfg.DryRun, scaffoldDeliveryPlanned(allScaffoldFiles, scaffoldActions, cfg.DryRun), delivered, progress)...)
 	}
 
 	// Determine result state.
@@ -2247,11 +2338,11 @@ func checkPinnedOpenAICredentialContract(ctx context.Context, resolved ResolvedC
 // ref nor a build-time upstream ref): the consumer on the default branch is
 // all there is, so a legacy one must be rejected before any credential is
 // written rather than left unable to read the new key.
-func checkEstablishedOpenAICredentialContract(ctx context.Context, resolved ResolvedConfig, cfg ConvergeConfig) error {
+func checkEstablishedOpenAICredentialContract(ctx context.Context, resolved ResolvedConfig, cfg ConvergeConfig, vertexSupplied bool) error {
 	if resolved.FullsendRef != "" || cfg.UpstreamRef != "" {
 		return nil
 	}
-	live, err := selectedCredentialContractLive(ctx, resolved, resolved.ForgeConfig.Client)
+	live, err := selectedCredentialContractLive(ctx, resolved, resolved.ForgeConfig.Client, vertexSupplied)
 	if err != nil {
 		return err
 	}
@@ -2551,29 +2642,17 @@ func convergeSecrets(ctx context.Context,
 
 	resolved := d.resolved
 	auth := resolved.InferenceAuth
-	if !d.credsSupplied {
-		var actions []ComponentAction
-		for _, c := range d.components {
-			if strings.HasPrefix(c.Name, "secret:") {
-				actions = append(actions, ComponentAction{
-					Component: c.Name,
-					Action:    "none",
-					Detail:    fmt.Sprintf("%s exists", DriftFieldName(c.Name)),
-				})
-			}
-		}
-		return actions
-	}
-
 	repoFullName := resolved.Owner + "/" + resolved.Repo
 	client := resolved.ForgeConfig.Client
 	var actions []ComponentAction
 
 	// FULLSEND_GCP_REGION is probed only when present; establish it with
-	// the Vertex credentials (e.g. after switching from openai-api-key),
-	// using the effective configuration's region.
+	// the Vertex credentials (e.g. after switching from openai-api-key), or
+	// whenever vertex-wif is selected and the variable is missing (credentials
+	// shared as organization secrets supply no inputs), using the effective
+	// configuration's region. An existing region is preserved.
 	region := inferenceRegionForAuth(auth, resolved.InferenceRegion)
-	if region != "" && !d.gcpRegionExists && d.vertexSupplied {
+	if region != "" && !d.gcpRegionExists && (d.vertexSupplied || inferenceAuthHas(auth, InferenceAuthVertexWIF)) {
 		change := ComponentAction{Component: "var:" + forge.VarGCPRegion, Action: "add", New: &region}
 		if cfg.DryRun {
 			change.Detail = fmt.Sprintf("would add %s: %s", forge.VarGCPRegion, region)
@@ -2590,6 +2669,19 @@ func convergeSecrets(ctx context.Context,
 			progress(repoFullName, "sync", fmt.Sprintf("Set variable %s", forge.VarGCPRegion))
 		}
 		actions = append(actions, change)
+	}
+
+	if !d.credsSupplied {
+		for _, c := range d.components {
+			if strings.HasPrefix(c.Name, "secret:") {
+				actions = append(actions, ComponentAction{
+					Component: c.Name,
+					Action:    "none",
+					Detail:    fmt.Sprintf("%s exists", DriftFieldName(c.Name)),
+				})
+			}
+		}
+		return actions
 	}
 
 	if cfg.DryRun {
@@ -4169,6 +4261,15 @@ func collectConvergeScaffoldFiles(ctx context.Context, d convergeDiscovery, cfg 
 		allScaffoldFiles, staleActions = applyStaleVendoredPlan(allScaffoldFiles, plan, cfg.DryRun, resolved.Owner+"/"+resolved.Repo, progress)
 		actions = append(actions, staleActions...)
 	}
+
+	// 2d-vi: Code owners (ADR 0101) — rewrite the managed block of the
+	// code owners file when repos.yaml declares code_owners.
+	ownersFiles, ownersActions, ownersErr := convergeCodeOwnersFile(ctx, resolved, cfg.DryRun, progress)
+	actions = append(actions, ownersActions...)
+	if ownersErr != nil {
+		return allScaffoldFiles, actions, ownersErr
+	}
+	allScaffoldFiles = append(allScaffoldFiles, ownersFiles...)
 	return allScaffoldFiles, actions, nil
 }
 
@@ -4177,10 +4278,19 @@ func collectConvergeScaffoldFiles(ctx context.Context, d convergeDiscovery, cfg 
 // any credential can change: vendored WIF preflight must establish usable
 // delivery, and stale vendored asset cleanup must complete its caller reads,
 // rendering and planning so a failure there leaves variables and secrets
-// untouched. The one plan is then reused for the scaffold commit.
+// untouched. The one plan is then reused for the scaffold commit. Code
+// owners planning always runs before credentials, for the same reason.
 func convergeEstablishedPhases(ctx context.Context, d convergeDiscovery, wifProvider string, cfg ConvergeConfig, refResolver *RefResolver, progress ProgressFunc, vendoredWIFSource bool) ([]forge.TreeFile, []ComponentAction, []ComponentAction, error) {
 	var orderedActions []ComponentAction
 	resolved := d.resolved
+	// Code owners planning reads and parses the live code owners file. Run
+	// it before any credential changes, so a file install cannot update
+	// stops the repository with variables and secrets untouched. The
+	// scaffold phase plans it again and uses that result.
+	if err := preflightCodeOwners(ctx, resolved); err != nil {
+		actions := []ComponentAction{codeOwnersErrorAction(err)}
+		return nil, actions, actions, fmt.Errorf("convergence errors: %s", actions[0].Detail)
+	}
 	planFirst := vendoredWIFSource || (d.staleVendored != nil && len(d.staleVendored.Paths) > 0)
 	if !planFirst {
 		actions, err := convergeRepoCredentials(ctx, d, wifProvider, cfg, progress)

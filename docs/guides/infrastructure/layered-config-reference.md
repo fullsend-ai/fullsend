@@ -175,11 +175,12 @@ repository's concrete `repos.yaml` entry is the only managed layer that may
 declare it, and install renders the whole block into the managed overlay. See
 [Config Reference — `trace_context`](../../reference/config-reference.md#trace_context).
 
-### Per-agent `runtime`, `model`, `effort`, `subagents`, `trigger`, `harness`, `entities` on `agents:` entries
+### Per-agent `runtime`, `model`, `effort`, `subagents`, `trigger`, `trigger_modes`, `harness`, `entities` on `agents:` entries
 
 An `agents:` entry may set `runtime`, `model`, `effort`, `subagents`,
-`trigger`, a `harness:` block and `entities:` bindings for that agent. The `ref` field records the
-branch or tag that was resolved when the agent was adopted via `agent add`;
+`trigger`, a `trigger_modes:` block, a `harness:` block and `entities:` bindings
+for that agent. The `ref` field records the branch or tag that was resolved
+when the agent was adopted via `agent add` or last given to `agent update`.
 `agent update` re-resolves against this ref instead of the default branch
 when it is present (empty for SHA-pinned or legacy entries).
 
@@ -192,6 +193,21 @@ parent's. `subagents` uses
 per-key merge: overlay entries override or tombstone (`~`) individual
 persona keys while unstated keys inherit from the parent. There is no way to
 unset a parent's scalar value from the overlay short of restating the entry.
+
+The `trigger_modes:` block (`AgentEntry.TriggerModes`,
+[ADR 0110](../../ADRs/0110-per-agent-trigger-modes.md)) has three optional
+booleans: `manual`, `human` and `bot`. Each boolean inherits on its own. An
+overlay that sets `bot: false` replaces only the parent's `bot` value, and it
+keeps the parent's `manual` and `human` values. An omitted or `null` switch
+inherits the parent's value and defaults to on if no layer sets it. An empty
+block or one containing only `null` values leaves GitHub routing unchanged.
+Both the repository file and
+the `repos.yaml` managed `config:` block reject unknown keys such as `humans`
+and repeated keys, even if one value is null. A valid `trigger_modes:` block
+needs configuration schema 5 or later only when it sets at least one switch
+to `true` or `false`. See
+[Turning routes on or off](../user/customizing-agents.md#turning-routes-on-or-off)
+for what each switch does.
 
 The `harness:` block does not merge field by field like the other settings.
 Each layer's block stays a layer of the harness chain. The chain is the

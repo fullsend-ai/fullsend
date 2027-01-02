@@ -50,7 +50,13 @@ import (
 // A name is exported when it was in the launch environment or is marked by
 // `export`, as in a POSIX shell. Any other assignment is still set as a shell
 // variable in the launch shell, so later launch lines that expand it see it,
-// as they did when .env was sourced. Assignments to envDataDropNames and to the
+// as they did when .env was sourced. An .env.d file exists only to set the
+// agent's environment, so a plain assignment there whose name is still not
+// exported once every file has been read (not by a later `export` in any
+// file, and not from the launch environment) is reported on stderr by file,
+// line and name, never by value: it is set as a shell variable only, which
+// suits a helper for later `${NAME}` expansion but is usually a missing
+// `export`. Assignments to envDataDropNames and to the
 // caller's extra names are dropped for every runtime: the dynamic-loader
 // variables would load code into the CLI and every dynamically linked tool
 // it starts, and the launch's own pins are read-only, so an assignment to
@@ -297,6 +303,7 @@ exported = set(os.environ)
 readonly = set()
 order = []
 failed = []
+bare = []
 def warn(path, line, why):
 	sys.stderr.write("fullsend: ignored %r line %d: %s\n" % (path, line, why))
 def taken(name):
@@ -304,13 +311,14 @@ def taken(name):
 def assign(path, line, name, value):
 	if not taken(name):
 		warn(path, line, "%s is not taken from .env" % name)
-		return
+		return False
 	if "\0" in value:
 		warn(path, line, "the value of %s contains a NUL byte" % name)
-		return
+		return False
 	values[name] = value
 	if name not in order:
 		order.append(name)
+	return True
 def expand(s, i):
 	if s.startswith("{", i):
 		m = NAME.match(s, i + 1)
@@ -413,7 +421,7 @@ def skip_statement(s, i, eol):
 				return len(s) if i < 0 else i
 		i += 1
 	return eol if stack else len(s)
-def statement(path, line, s, i, eol):
+def statement(path, line, s, i, eol, dropin):
 	j = i
 	export = False
 	if s.startswith("export", j) and j + 6 < len(s) and s[j + 6] in " \t":
@@ -429,7 +437,8 @@ def statement(path, line, s, i, eol):
 	if j < len(s) and s[j] == "=":
 		v, j = value(s, j + 1)
 		j = end_of_statement(s, j)
-		assign(path, line, name, v)
+		if assign(path, line, name, v) and not export and dropin:
+			bare.append((path, line, name))
 		if export and taken(name):
 			exported.add(name)
 		return j
@@ -452,11 +461,11 @@ def is_file(p):
 	except OSError:
 		pass
 	return False
-def read_included(p):
-	e = read_file(p, False)
+def read_included(p, dropin=False):
+	e = read_file(p, False, dropin)
 	if e is not None:
 		failed.append((p, e))
-def read_file(path, control):
+def read_file(path, control, dropin=False):
 	try:
 		with open(path, encoding=sys.getfilesystemencoding(), errors="surrogateescape", newline="") as f:
 			s = f.read()
@@ -489,7 +498,7 @@ def read_file(path, control):
 			for n in names:
 				p = os.path.join(envd_dir, n)
 				if n.endswith(".env") and not n.startswith(".") and is_file(p):
-					read_included(p)
+					read_included(p, True)
 		elif control and text == restore_line:
 			now = values.get("PATH", "")
 			assign(path, line, "PATH", values.get(RUNNER_PATH, "") + (":" + now if now else ""))
@@ -499,7 +508,7 @@ def read_file(path, control):
 				read_included(iter_file)
 		else:
 			try:
-				eol = statement(path, line, s, i, eol)
+				eol = statement(path, line, s, i, eol, dropin)
 			except ValueError as e:
 				warn(path, line, str(e))
 				eol = skip_statement(s, i, eol)
@@ -512,6 +521,9 @@ for path, e in failed:
 	sys.stderr.write("fullsend: cannot read %r: %s\n" % (path, e.strerror))
 if failed:
 	sys.exit(1)
+for path, line, name in bare:
+	if name not in exported:
+		sys.stderr.write("fullsend: %s line %d: %s is set without export, so it is not exported to the agent\n" % (repr(path).replace("##[", "#\\#["), line, name))
 for n in order:
 	if n in values and "\0" not in values[n]:
 		sys.stdout.buffer.write(os.fsencode("%s%s='%s'\n" % ("export " if n in exported else "", n, values[n].replace("'", "'\\''"))))

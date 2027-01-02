@@ -227,6 +227,7 @@ func finalizeEnv(bashStage, configOutcome, routeOutcome, decision string) map[st
 		"CEL_ROUTE_DECISION":  decision,
 		"CEL_ROUTE_REASON":    "test reason",
 		"CEL_ROUTE_HARNESS":   "agents@abc",
+		"MODE_GATE":           "false",
 	}
 }
 
@@ -397,6 +398,138 @@ func TestCELRouteOptIn(t *testing.T) {
 	}
 }
 
+// An updater without a Fullsend role can still open a same-repo PR. An
+// inherited mode must not send that Bash route through CEL's bot-role gate.
+func TestTriggerModeNullOnlyKeepsUpdaterReview(t *testing.T) {
+	requireBash4(t)
+	requireYQ(t)
+	event := map[string]string{
+		"EVENT_NAME": "pull_request", "EVENT_ACTION": "opened",
+		"PR_HEAD_REPO": "acme/widgets", "PR_BASE_REPO": "acme/widgets",
+		"PR_USER_LOGIN": "updater[bot]", "EVENT_ACTOR": "updater[bot]", "ORG_NAME": "acme",
+	}
+	files := map[string]string{".fullsend/config.yaml": "agents:\n  - name: review\n    model: sonnet\n    trigger_modes: {human: null}\n"}
+	bash := runRouteStep(t, "Determine stage", event, files)
+	require.Equal(t, "review", bash.outputs["stage"])
+	opt := runRouteStep(t, "Detect CEL route opt-in", optInEnv("pull_request", "false", bash.outputs["stage"]), files)
+	require.Equal(t, "false", opt.outputs["opt_in"], opt.stdout)
+	require.Equal(t, "false", opt.outputs["mode_gate"])
+	env := finalizeEnv(bash.outputs["stage"], "skipped", "skipped", "")
+	env["MODE_GATE"] = opt.outputs["mode_gate"]
+	env["ROUTE_AGENT"] = opt.outputs["agent"]
+	got := runRouteStep(t, "Finalize stage", env, nil)
+	assert.Equal(t, "review", got.outputs["stage"], got.stdout)
+}
+
+func TestTriggerModeOptInAndFallback(t *testing.T) {
+	requireYQ(t)
+	const review = "agents:\n  - name: review\n    trigger_modes: {bot: false}\n"
+	const modes = "agents:\n  - name: review\n    model: sonnet\n    trigger_modes: "
+	const inherited = modes + "{human: null}\n"
+	const cel = "agents:\n  - name: review\n    trigger: 'true'\n"
+	const invalid = "agents: [unterminated\n"
+	for _, tc := range []struct {
+		name, event, agent, overlay, base, mode, optIn string
+	}{
+		{"explicit false", "pull_request", "review", review, "", "true", "true"},
+		{"explicit true", "pull_request", "review", modes + "{human: true}", "", "true", "true"},
+		{"only nulls", "pull_request", "review", modes + "{manual: null, human: ~, bot: }", "", "false", "false"},
+		{"null alias", "pull_request", "review", "modes: &m {bot: null}\n" + modes + "*m", "", "false", "false"},
+		{"null base", "pull_request", "review", "", inherited, "false", "false"},
+		{"null over mode", "pull_request", "review", inherited, review, "true", "true"},
+		{"null over CEL", "pull_request", "review", inherited, cel, "false", "true"},
+		{"mixed null and false", "pull_request", "review", modes + "{human: null, bot: false}", "", "true", "true"},
+		{"unknown null key", "pull_request", "review", modes + "{humans: null}", "", "true", "true"},
+		{"duplicate null key", "pull_request", "review", modes + "{human: null, human: null}", "", "true", "true"},
+		{"merge key", "pull_request", "review", modes + "{<<: {human: null}}", "", "true", "true"},
+		{"quoted null", "pull_request", "review", modes + "{human: 'null'}", "", "true", "true"},
+		{"scalar", "pull_request", "review", modes + "false", "", "true", "true"},
+		{"base after overlay trigger", "pull_request", "review", cel, review, "true", "true"},
+		{"base before read failure", "pull_request", "review", invalid, review, "unknown", "true"},
+		{"unreadable base", "pull_request", "review", cel, invalid, "unknown", "true"},
+		{"alias", "pull_request", "review", "modes: &m {bot: false}\nagents:\n  - name: review\n    trigger_modes: *m\n", "", "true", "true"},
+		{"typed wrong", "pull_request", "review", "agents:\n  - name: review\n    trigger_modes: {bots: false}\n", "", "true", "true"},
+		{"other agent", "issues", "code", review, "", "false", "false"},
+		{"code label", "issues", "code", "agents:\n  - name: code\n    trigger_modes: {human: false}\n", "", "true", "true"},
+		{"fix review", "pull_request_review", "fix", "", "agents:\n  - name: fix\n    trigger_modes: {bot: false}\n", "true", "true"},
+		{"code CEL alone is inert", "issues", "code", "agents:\n  - name: code\n    trigger: 'false'\n", "", "false", "false"},
+		{"empty block", "pull_request", "review", "agents:\n  - name: review\n    trigger_modes: {}\n", "", "false", "false"},
+		{"ordinary CEL", "pull_request", "review", cel, "", "false", "true"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			files := map[string]string{".fullsend/config.yaml": tc.overlay, ".fullsend/config.base.yaml": tc.base}
+			opt := runRouteStep(t, "Detect CEL route opt-in", optInEnv(tc.event, "false", tc.agent), files)
+			require.Equal(t, tc.mode, opt.outputs["mode_gate"], opt.stdout)
+			require.Equal(t, tc.optIn, opt.outputs["opt_in"], opt.stdout)
+			if tc.mode == "unknown" {
+				assert.Contains(t, opt.stdout, "::warning::")
+			}
+			env := finalizeEnv(tc.agent, "success", "failure", "")
+			env["ROUTE_AGENT"] = opt.outputs["agent"]
+			env["MODE_GATE"] = opt.outputs["mode_gate"]
+			env["BASH_TRIGGER_SOURCE"] = "review[bot]"
+			result := runRouteStep(t, "Finalize stage", env, nil)
+			if tc.mode == "false" {
+				assert.Equal(t, tc.agent, result.outputs["stage"])
+				return
+			}
+			assert.Empty(t, result.outputs["stage"])
+			assert.Empty(t, result.outputs["trigger_source"])
+			assert.Contains(t, result.stdout, "Trigger mode check failed")
+		})
+	}
+}
+
+// Keep the shell side of TestTriggerModeManualCommandCarriageReturn in
+// internal/cli in sync with the workflow that chooses the candidate stage.
+func TestTriggerModeCommandCarriageReturn(t *testing.T) {
+	requireBash4(t)
+	for _, agent := range []string{"review", "code", "fix"} {
+		t.Run(agent, func(t *testing.T) {
+			env := map[string]string{
+				"EVENT_NAME": "issue_comment", "EVENT_ACTION": "created",
+				"COMMENT_BODY":      "/fs-\r" + agent + "! please\r\nsecond line",
+				"COMMENT_USER_TYPE": "User", "COMMENT_USER_LOGIN": "writer",
+				"ISSUE_IS_PR": strconv.FormatBool(agent != "code"), "GITHUB_REPOSITORY": "acme/widgets",
+			}
+			got := runRouteStep(t, "Determine stage", env, map[string]string{"bin/gh": "#!/bin/sh\necho write\n"})
+			require.Equal(t, agent, got.outputs["stage"])
+		})
+	}
+}
+
+func TestTriggerModeFinalize(t *testing.T) {
+	for _, tc := range []struct {
+		name, gate, config, route, decision, want string
+	}{
+		{"allowed by CLI", "true", "success", "success", "bash", "fix"},
+		{"CLI resolves unreadable config", "unknown", "success", "success", "bash", "fix"},
+		{"denied by CLI", "true", "success", "success", "skip", ""},
+		{"no checkout", "true", "skipped", "skipped", "", ""},
+		{"failed checkout", "unknown", "failure", "skipped", "", ""},
+		{"missing decision", "true", "success", "success", "", ""},
+		{"missing opt-in outputs", "", "", "", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := finalizeEnv("fix", tc.config, tc.route, tc.decision)
+			env["BASH_TRIGGER_SOURCE"] = "review[bot]"
+			env["ROUTE_AGENT"] = "fix"
+			env["MODE_GATE"] = tc.gate
+			if tc.gate == "" {
+				env["CEL_OPT_IN_OUTCOME"] = "failure"
+				env["ROUTE_AGENT"] = ""
+			}
+			result := runRouteStep(t, "Finalize stage", env, nil)
+			assert.Equal(t, tc.want, result.outputs["stage"], result.stdout)
+			if tc.want == "" {
+				assert.Empty(t, result.outputs["trigger_source"])
+			} else {
+				assert.Equal(t, "review[bot]", result.outputs["trigger_source"])
+			}
+		})
+	}
+}
+
 func TestCELRouteOptIn_EventGate(t *testing.T) {
 	requireYQ(t)
 	files := map[string]string{".fullsend/config.yaml": "agents:\n" +
@@ -410,7 +543,7 @@ func TestCELRouteOptIn_EventGate(t *testing.T) {
 		{"PR event with no bash stage", "pull_request_target", "false", "", "opened", "", "review"},
 		{"PR event routed to review", "pull_request_target", "false", "review", "synchronize", "", "review"},
 		{"PR comment", "issue_comment", "true", "", "created", "thanks", "review"},
-		{"PR event routed to another stage", "pull_request_target", "false", "fix", "opened", "", ""},
+		{"PR event routed to fix", "pull_request_target", "false", "fix", "opened", "", "fix"},
 		{"PR closed routed to retro", "pull_request_target", "false", "retro", "closed", "", "retro"},
 		{"PR closed with no bash stage", "pull_request_target", "false", "", "closed", "", "retro"},
 		{"/fs-retro on a PR routed to retro", "issue_comment", "true", "retro", "created", "/fs-retro", "retro"},
@@ -420,22 +553,22 @@ func TestCELRouteOptIn_EventGate(t *testing.T) {
 		{"/fs-review on a PR", "issue_comment", "true", "review", "created", "/fs-review", "review"},
 		{"issue event with no bash stage", "issues", "false", "", "opened", "", "triage"},
 		{"issue event routed to triage", "issues", "false", "triage", "labeled", "", "triage"},
-		{"issue event routed to code", "issues", "false", "code", "labeled", "", ""},
+		{"issue event routed to code", "issues", "false", "code", "labeled", "", "code"},
 		{"issue comment", "issue_comment", "false", "", "created", "thanks", "triage"},
 		{"/fs-triage on an issue routed to triage", "issue_comment", "false", "triage", "created", "/fs-triage", "triage"},
 		{"/fs-triage on a PR with no bash stage", "issue_comment", "true", "", "created", "/fs-triage", "triage"},
 		{"/fs-triage on a PR routed to triage", "issue_comment", "true", "triage", "created", "/fs-triage", "triage"},
 		{"/fs-prioritize on an issue with no bash stage", "issue_comment", "false", "", "created", "/fs-prioritize now", "prioritize"},
 		{"/fs-prioritize on a PR routed to prioritize", "issue_comment", "true", "prioritize", "created", "/fs-prioritize", "prioritize"},
-		{"/fs-code on an issue routed to code", "issue_comment", "false", "code", "created", "/fs-code", ""},
-		{"/fs-fix on a PR routed to fix", "issue_comment", "true", "fix", "created", "/fs-fix", ""},
+		{"/fs-code on an issue routed to code", "issue_comment", "false", "code", "created", "/fs-code", "code"},
+		{"/fs-fix on a PR routed to fix", "issue_comment", "true", "fix", "created", "/fs-fix", "fix"},
 		{"review stage on an issue comment does not fit", "issue_comment", "false", "review", "created", "/fs-review", ""},
 		{"retro stage on an open PR event does not fit", "pull_request_target", "false", "retro", "opened", "", ""},
 		{"review stage on a closed PR does not fit", "pull_request_target", "false", "review", "closed", "", ""},
 		// pull_request (the shim trigger since #9221) selects like pull_request_target.
 		{"pull_request event with no bash stage", "pull_request", "false", "", "opened", "", "review"},
 		{"pull_request event routed to review", "pull_request", "false", "review", "synchronize", "", "review"},
-		{"pull_request event routed to another stage", "pull_request", "false", "fix", "opened", "", ""},
+		{"pull_request event routed to fix", "pull_request", "false", "fix", "opened", "", "fix"},
 		{"pull_request closed routed to retro", "pull_request", "false", "retro", "closed", "", "retro"},
 		{"pull_request closed with no bash stage", "pull_request", "false", "", "closed", "", "retro"},
 		{"retro stage on an open pull_request does not fit", "pull_request", "false", "retro", "opened", "", ""},
@@ -448,7 +581,10 @@ func TestCELRouteOptIn_EventGate(t *testing.T) {
 			env["COMMENT_BODY"] = tc.comment
 			got := runRouteStep(t, "Detect CEL route opt-in", env, files)
 			assert.Equal(t, tc.wantAgent, got.outputs["agent"])
-			assert.Equal(t, map[bool]string{true: "true", false: "false"}[tc.wantAgent != ""], got.outputs["opt_in"])
+			// Code and fix have no entry in files, so they do not opt in;
+			// the agent output alone sends them to the mode gate.
+			optsIn := tc.wantAgent != "" && tc.wantAgent != "code" && tc.wantAgent != "fix"
+			assert.Equal(t, map[bool]string{true: "true", false: "false"}[optsIn], got.outputs["opt_in"])
 		})
 	}
 }
@@ -618,8 +754,8 @@ func TestFinalizeStage_CELRoute(t *testing.T) {
 			env:  finalizeEnv("review", "failure", "", ""), wantStage: "review", wantLog: "::error::CEL route failed",
 		},
 		{
-			name: "a failed review opt-in check keeps the bash stage and reports an error",
-			env:  withOptIn("failure"), wantStage: "review", wantLog: "::error::CEL route opt-in check failed",
+			name: "a failed opt-in step cannot establish the modes",
+			env:  withOptIn("failure"), wantStage: "", wantLog: "::error::Trigger mode check failed",
 		},
 		{
 			name: "dynamic values cannot inject workflow commands",
@@ -765,7 +901,7 @@ func TestCELRouteStepsGatedAndIsolated(t *testing.T) {
 		assert.True(t, step.ContinueOnError, "step %q must continue on error", step.Name)
 		switch step.ID {
 		case "cel-opt-in":
-			assert.Equal(t, "${{ github.event_name == 'pull_request_target' || (github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name == github.event.pull_request.base.repo.full_name && github.actor != 'dependabot[bot]')) || github.event_name == 'issue_comment' || github.event_name == 'issues' || (github.event_name == 'workflow_run' && steps.bash-route.outputs.event_action != '') }}", step.If,
+			assert.Equal(t, "${{ github.event_name == 'pull_request_target' || (github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name == github.event.pull_request.base.repo.full_name && github.actor != 'dependabot[bot]')) || github.event_name == 'pull_request_review' || github.event_name == 'issue_comment' || github.event_name == 'issues' || (github.event_name == 'workflow_run' && steps.bash-route.outputs.event_action != '') }}", step.If,
 				"CEL routing covers same-repo pull_request events and never a fork or Dependabot PR on pull_request (#9221); a fork PR comes in as the shim's workflow_run once Determine stage rebuilt its event")
 		case "cel-config":
 			assert.Equal(t, "steps.cel-opt-in.outputs.opt_in == 'true'", step.If)
@@ -789,6 +925,7 @@ func TestEvaluateCELRouteStep(t *testing.T) {
 		name       string
 		cliOutput  string
 		cliExit    int
+		modeGate   string
 		wantErr    bool
 		wantOutput string
 		wantLog    string
@@ -804,6 +941,21 @@ func TestEvaluateCELRouteStep(t *testing.T) {
 			wantOutput: "decision=bash\nreason=resolved harness has no trigger\nharness=\n",
 		},
 		{name: "unknown decision fails the step", cliOutput: `{"decision":"maybe"}`, wantErr: true},
+		{
+			name: "older CLI can silently ignore a mode on review", modeGate: "true",
+			cliOutput: `{"agent":"review","decision":"bash"}`, wantErr: true,
+			wantLog: "Trigger modes require a dispatch CLI with config schema 5",
+		},
+		{
+			name: "unreadable config requires a compatible CLI", modeGate: "unknown",
+			cliOutput: `{"agent":"review","decision":"run","config_schema":4}`, wantErr: true,
+			wantLog: "Trigger modes require a dispatch CLI with config schema 5",
+		},
+		{
+			name: "current CLI can keep the bash stage after checking modes", modeGate: "true",
+			cliOutput:  `{"agent":"review","decision":"bash","config_schema":5}`,
+			wantOutput: "decision=bash\nreason=\nharness=\n",
+		},
 		{
 			name:      "an unknown decision is escaped in the error",
 			cliOutput: `{"decision":"x\n::error::pwned %0A"}`, wantErr: true,
@@ -830,6 +982,7 @@ func TestEvaluateCELRouteStep(t *testing.T) {
 				"GITHUB_OUTPUT=" + outPath,
 				"EVENT_ACTION=opened",
 				"ROUTE_AGENT=review",
+				"MODE_GATE=" + tc.modeGate,
 			}
 			out, err := cmd.CombinedOutput()
 			if tc.wantErr {
@@ -888,6 +1041,77 @@ func runReviewDedupWorkflowStep(t *testing.T, stepName, decision string, exitCod
 		}
 	}
 	return routeStepRun{outputs: outputs, stdout: string(out)}
+}
+
+func TestHarnessDispatchTriggerModeSchema(t *testing.T) {
+	requireYQ(t)
+	script := extractReusableDispatchStepScript(t, "harness-dispatch", "Run fullsend dispatch")
+	script = strings.ReplaceAll(script, "${{ steps.triggers.outputs.has_triggers }}", "true")
+	const agent = "agents:\n  - name: Lint\n    source: harness/lint.yaml\n"
+	const restricted = agent + "    trigger_modes: {manual: false}\n"
+	const matrix = `{"include":[{"agent":"Lint"}]}`
+	const upgrade = "config schema 5"
+	const failedYQ = "#!/bin/sh\nprintf 'cannot parse\\n::warning::100%%\\r\\n' >&2\nexit 1\n"
+	for _, tc := range []struct {
+		name, overlay, base, schema, yqStub, wantErr string
+	}{
+		{"old CLI returns a matrix", restricted, "", matrix, "", upgrade},
+		{"unknown flag", restricted, "", "", "", upgrade},
+		{"old schema in base", agent, restricted, "4", "", upgrade},
+		{"malformed response", restricted, "", "5x", "", upgrade},
+		{"unreadable base", agent, "agents: [", "4", "", "could not read .fullsend/config.base.yaml with yq"},
+		{"yq diagnostic", agent, "", "4", failedYQ, "could not read .fullsend/config.yaml with yq (cannot parse: :warning: :100%25)"},
+		{"no count", agent, "", "4", "#!/bin/sh\nexit 0\n", "invalid yq result for .fullsend/config.yaml"},
+		{"multiple counts", agent, "", "4", "#!/bin/sh\nprintf '0\\n1\\n'\n", "invalid yq result for .fullsend/config.yaml"},
+		{"aliased suppression", "modes: &m {bot: false}\n" + agent + "    trigger_modes: *m\n", "", "4", "", upgrade},
+		{"no modes", agent, "", "", "", ""},
+		{"inherited defaults", agent + "    trigger_modes: {human: null}\n", "", "", "", ""},
+		{"current CLI", restricted, "", "5", failedYQ, ""},
+		{"newer CLI", agent, restricted, "10", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			cfg := filepath.Join(dir, ".fullsend")
+			require.NoError(t, os.Mkdir(cfg, 0o755))
+			require.NoError(t, os.WriteFile(filepath.Join(cfg, "config.yaml"), []byte(tc.overlay), 0o644))
+			if tc.base != "" {
+				require.NoError(t, os.WriteFile(filepath.Join(cfg, "config.base.yaml"), []byte(tc.base), 0o644))
+			}
+			const stub = `#!/bin/sh
+if [ "$2" = "--print-config-schema" ]; then
+  [ -n "$SCHEMA" ] || exit 1
+  echo "$SCHEMA"
+else
+  echo '` + matrix + `'
+fi
+`
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "fullsend"), []byte(stub), 0o755))
+			if tc.yqStub != "" {
+				require.NoError(t, os.WriteFile(filepath.Join(dir, "yq"), []byte(tc.yqStub), 0o755))
+			}
+			outPath := filepath.Join(dir, "output")
+			require.NoError(t, os.WriteFile(outPath, nil, 0o644))
+			cmd := exec.Command("bash", "-c", script)
+			cmd.Dir = dir
+			cmd.Env = []string{"PATH=" + dir + ":" + os.Getenv("PATH"), "EVENT_ACTION=created",
+				"GITHUB_OUTPUT=" + outPath, "SCHEMA=" + tc.schema}
+			log, err := cmd.CombinedOutput()
+			out, readErr := os.ReadFile(outPath)
+			require.NoError(t, readErr)
+			if tc.wantErr != "" {
+				require.Error(t, err)
+				assert.Contains(t, string(log), tc.wantErr)
+				if tc.wantErr != upgrade {
+					assert.NotContains(t, string(log), upgrade)
+					assert.NotContains(t, string(log), "::warning::")
+				}
+				assert.Empty(t, out, "never publish a matrix from an incompatible CLI")
+				return
+			}
+			require.NoError(t, err, "%s", log)
+			assert.Contains(t, string(out), matrix)
+		})
+	}
 }
 
 func TestReviewDedupWorkflowGlue(t *testing.T) {
@@ -951,6 +1175,9 @@ func TestValidateAgentsConfigStep_AcceptsOverrideOnlySettings(t *testing.T) {
 		wantErr bool
 	}{
 		{"trigger only", "agents:\n  - name: review\n    trigger: >-\n      event.transition.kind == \"comment_added\"\n", false},
+		{"modes only", "agents:\n  - name: review\n    trigger_modes: {bot: false}\n", false},
+		{"empty modes", "agents:\n  - name: review\n    trigger_modes: {}\n", true},
+		{"null modes", "agents:\n  - name: review\n    trigger_modes: {human: null}\n", true},
 		{"subagents only", "agents:\n  - name: review\n    subagents:\n      default: sonnet\n", false},
 		{"entities only", "agents:\n  - name: code\n    entities:\n      source: [jira]\n      target: [native]\n", false},
 		{"model only", "agents:\n  - name: triage\n    model: opus\n", false},
@@ -986,7 +1213,7 @@ func TestValidateAgentsConfigStep_AcceptsOverrideOnlySettings(t *testing.T) {
 			if tc.wantErr {
 				require.Error(t, err, "%s", out)
 				assert.Contains(t, out, "without a source field")
-				assert.Contains(t, out, "trigger, harness or entities")
+				assert.Contains(t, out, "trigger, trigger_modes, harness or entities")
 				return
 			}
 			require.NoError(t, err, "%s", out)
@@ -1002,6 +1229,8 @@ func TestValidateAgentsConfigStep_AcceptsOverrideOnlySettings(t *testing.T) {
 		wantErr bool
 	}{
 		{"base block", "agents:\n  - name: lint\n    harness:\n      timeout_minutes: 30\n", nameOnly, false},
+		{"base modes", "agents:\n  - name: lint\n    trigger_modes: {manual: false}\n", nameOnly, false},
+		{"base empty modes", "agents:\n  - name: lint\n    trigger_modes: {}\n", nameOnly, true},
 		{"base entities", "agents:\n  - name: lint\n    entities:\n      source: [jira]\n      target: [native]\n", nameOnly, false},
 		{"base empty entities block", "agents:\n  - name: lint\n    entities: {}\n", nameOnly, true},
 		{"base null entities block", "agents:\n  - name: lint\n    entities: ~\n", nameOnly, true},
@@ -1017,7 +1246,7 @@ func TestValidateAgentsConfigStep_AcceptsOverrideOnlySettings(t *testing.T) {
 			if tc.wantErr {
 				require.Error(t, err, "%s", out)
 				assert.Contains(t, out, "without a source field")
-				assert.Contains(t, out, "trigger, harness or entities")
+				assert.Contains(t, out, "trigger, trigger_modes, harness or entities")
 				return
 			}
 			require.NoError(t, err, "%s", out)
@@ -1123,18 +1352,19 @@ func TestValidateAgentsConfigStepTracksHasSettingsFields(t *testing.T) {
 	}
 }
 
-// TestCELRouteSanitizerCopiesMatch keeps the gha_text copies in the CEL
-// route steps identical.
+// Keep the gha_text copies in the route and harness steps identical.
 func TestCELRouteSanitizerCopiesMatch(t *testing.T) {
-	var defs []string
-	for _, step := range []string{"Detect CEL route opt-in", "Evaluate CEL route", "Finalize stage"} {
-		script := extractReusableDispatchStepScript(t, "route", step)
+	definition := func(job, step string) string {
+		t.Helper()
+		script := extractReusableDispatchStepScript(t, job, step)
 		start := strings.Index(script, "gha_text() {")
 		require.GreaterOrEqual(t, start, 0, "step %q must define gha_text", step)
 		end := strings.Index(script[start:], "\n}\n")
 		require.Greater(t, end, 0)
-		defs = append(defs, script[start:start+end])
+		return script[start : start+end]
 	}
-	assert.Equal(t, defs[0], defs[1])
-	assert.Equal(t, defs[0], defs[2])
+	want := definition("route", "Detect CEL route opt-in")
+	assert.Equal(t, want, definition("route", "Evaluate CEL route"))
+	assert.Equal(t, want, definition("route", "Finalize stage"))
+	assert.Equal(t, want, definition("harness-dispatch", "Run fullsend dispatch"))
 }

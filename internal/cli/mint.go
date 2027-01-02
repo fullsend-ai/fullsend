@@ -47,6 +47,23 @@ var mintCFWranglerFactory = func(accountID string) cf.WranglerRunner {
 	return cf.NewLiveWranglerRunner(accountID)
 }
 
+// mintCFAPIFn creates the Cloudflare API client used by CF mint deploy
+// for custom domains and DNS. Override in tests to return a fake client.
+var mintCFAPIFn = func() cf.CloudflareAPIClient {
+	return cf.NewLiveCloudflareAPIClient()
+}
+
+// mintWAFAPIFn creates the Rulesets client for --waf/--no-waf. It
+// always runs the cf CLI, whichever credential cf uses. Override in tests
+// to return a fake Rulesets client instead of running cf.
+var mintWAFAPIFn = func() cf.WAFRulesetsAPI {
+	return cf.NewWAFClient()
+}
+
+// mintCFWAFAuthCheckFn verifies WAF credentials before a deploy.
+// Override in tests to avoid depending on CLOUDFLARE_API_TOKEN.
+var mintCFWAFAuthCheckFn = cf.CheckWAFAuth
+
 // defaultMintRoles returns the default roles for mint enrollment.
 // The "fix" role is an alias for "coder" (same app, same PEM) and is
 // not a separate enrollment target.
@@ -98,6 +115,65 @@ func parseRolesFlag(rolesStr string) ([]string, error) {
 	}
 	sort.Strings(roles)
 	return roles, nil
+}
+
+// parseMintAppIDFlags parses repeatable --app-id role=id values. Role aliases
+// are resolved so explicit IDs use the same canonical keys as PEM files.
+func parseMintAppIDFlags(values []string) (map[string]int, error) {
+	appIDs := make(map[string]int, len(values))
+	for _, value := range values {
+		role, rawID, ok := strings.Cut(value, "=")
+		role = strings.TrimSpace(role)
+		rawID = strings.TrimSpace(rawID)
+		if !ok || role == "" || rawID == "" {
+			return nil, fmt.Errorf("invalid --app-id %q: expected role=id", value)
+		}
+
+		role = resolveRole(role)
+		if err := mintcore.ValidateRoleName(role); err != nil {
+			return nil, fmt.Errorf("invalid role in --app-id %q: %w", value, err)
+		}
+		if _, exists := appIDs[role]; exists {
+			return nil, fmt.Errorf("duplicate --app-id for role %q", role)
+		}
+		appID, err := strconv.Atoi(rawID)
+		if err != nil || appID <= 0 {
+			return nil, fmt.Errorf("invalid app ID %q for role %q: expected a positive integer", rawID, role)
+		}
+		appIDs[role] = appID
+	}
+	return appIDs, nil
+}
+
+// validateMintAppIDsForRoles requires each supplied ID to belong to a role
+// being bootstrapped. Roles without supplied IDs use the existing slug lookup.
+func validateMintAppIDsForRoles(appIDs map[string]int, roles []string) error {
+	if len(appIDs) == 0 {
+		return nil
+	}
+	if len(roles) == 0 {
+		roles = defaultMintRoles()
+	}
+
+	roleSet := make(map[string]struct{}, len(roles))
+	for _, role := range roles {
+		roleSet[resolveRole(role)] = struct{}{}
+	}
+	appIDRoles := make([]string, 0, len(appIDs))
+	for role := range appIDs {
+		appIDRoles = append(appIDRoles, role)
+	}
+	sort.Strings(appIDRoles)
+	for _, role := range appIDRoles {
+		appID := appIDs[role]
+		if appID <= 0 {
+			return fmt.Errorf("app ID for role %q must be a positive integer", role)
+		}
+		if _, ok := roleSet[role]; !ok {
+			return fmt.Errorf("--app-id role %q is not included in the PEM bootstrap roles", role)
+		}
+	}
+	return nil
 }
 
 // rolesFromAppIDs returns unique role names from role-only ROLE_APP_IDS keys.
@@ -449,6 +525,17 @@ func lookupAppIDOnce(ctx context.Context, slug, token string) (int, *appIDRateLi
 // verifyPEMMatchesApp confirms a PEM private key belongs to the given GitHub
 // App by generating a JWT and calling GET /app with it. Returns nil on success.
 func verifyPEMMatchesApp(ctx context.Context, pemData []byte, appID int, slug string) error {
+	return verifyPEMMatchesAppIdentity(ctx, pemData, appID, slug, false)
+}
+
+// verifyPEMMatchesAppWithExpectedSlug verifies the PEM's GitHub App identity.
+// Directly supplied IDs also require the response slug to match the role's
+// expected slug because they bypass the preceding GET /apps/{slug} lookup.
+func verifyPEMMatchesAppWithExpectedSlug(ctx context.Context, pemData []byte, appID int, slug string) error {
+	return verifyPEMMatchesAppIdentity(ctx, pemData, appID, slug, true)
+}
+
+func verifyPEMMatchesAppIdentity(ctx context.Context, pemData []byte, appID int, slug string, checkSlug bool) error {
 	block, _ := pem.Decode(pemData)
 	if block == nil {
 		return fmt.Errorf("failed to decode PEM block")
@@ -507,13 +594,17 @@ func verifyPEMMatchesApp(ctx context.Context, pemData []byte, appID int, slug st
 	}
 
 	var respApp struct {
-		ID int `json:"id"`
+		ID   int    `json:"id"`
+		Slug string `json:"slug"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&respApp); err != nil {
 		return fmt.Errorf("decoding verify response for app %s: %w", slug, err)
 	}
 	if respApp.ID != appID {
 		return fmt.Errorf("PEM authenticated as app %d but expected app %d (%s)", respApp.ID, appID, slug)
+	}
+	if checkSlug && respApp.Slug != slug {
+		return fmt.Errorf("PEM authenticated as app %q (ID %d) but expected app %q", respApp.Slug, respApp.ID, slug)
 	}
 	return nil
 }
@@ -578,15 +669,26 @@ func validatePEMDir(pemDir string, roles []string) (map[string][]byte, error) {
 	return pemsByRole, nil
 }
 
-// loadAppSetPEMs reads PEM files from pemDir and discovers app IDs from the
-// GitHub API, returning maps ready for gcf.Config. When roles is non-empty,
-// only those roles are loaded; otherwise defaultMintRoles() is used.
-func loadAppSetPEMs(ctx context.Context, pemDir, appSet string, roles []string) (map[string][]byte, map[string]string, error) {
-	if err := appsetup.ValidateAppSet(appSet); err != nil {
+// mintPEMOptions groups the inputs for PEM bootstrap across platform runners.
+type mintPEMOptions struct {
+	Dir    string
+	AppSet string
+	Roles  []string
+	AppIDs map[string]int
+}
+
+// loadAppSetPEMs reads PEM files and resolves their app IDs, returning maps
+// ready for platform configuration. Explicit IDs skip slug discovery but are
+// still verified against each PEM using the GitHub App API.
+func loadAppSetPEMs(ctx context.Context, options mintPEMOptions) (map[string][]byte, map[string]string, error) {
+	if err := appsetup.ValidateAppSet(options.AppSet); err != nil {
 		return nil, nil, fmt.Errorf("invalid app set: %w", err)
 	}
+	if err := validateMintAppIDsForRoles(options.AppIDs, options.Roles); err != nil {
+		return nil, nil, err
+	}
 
-	pemsByRole, err := validatePEMDir(pemDir, roles)
+	pemsByRole, err := validatePEMDir(options.Dir, options.Roles)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -595,14 +697,23 @@ func loadAppSetPEMs(ctx context.Context, pemDir, appSet string, roles []string) 
 	agentAppIDs := make(map[string]string, len(pemsByRole))
 
 	for role, pemData := range pemsByRole {
-		slug := appsetup.AppSlug(appSet, role)
-		appID, err := lookupAppID(ctx, slug)
-		if err != nil {
-			return nil, nil, fmt.Errorf("looking up app ID for %s: %w", slug, err)
+		slug := appsetup.AppSlug(options.AppSet, role)
+		appID, ok := options.AppIDs[role]
+		if !ok {
+			appID, err = lookupAppID(ctx, slug)
+			if err != nil {
+				return nil, nil, fmt.Errorf("looking up app ID for %s: %w", slug, err)
+			}
 		}
 
-		if err := verifyPEMMatchesApp(ctx, pemData, appID, slug); err != nil {
-			return nil, nil, fmt.Errorf("verifying PEM for role %q: %w", role, err)
+		var verifyErr error
+		if ok {
+			verifyErr = verifyPEMMatchesAppWithExpectedSlug(ctx, pemData, appID, slug)
+		} else {
+			verifyErr = verifyPEMMatchesApp(ctx, pemData, appID, slug)
+		}
+		if verifyErr != nil {
+			return nil, nil, fmt.Errorf("verifying PEM for role %q: %w", role, verifyErr)
 		}
 
 		agentPEMs[role] = pemData
@@ -647,6 +758,7 @@ func newMintDeployCmd() *cobra.Command {
 	var pemDir string
 	var appSet string
 	var rolesFlag string
+	var appIDFlags []string
 	var public bool
 
 	// Status auth flags (shared between platforms).
@@ -660,6 +772,9 @@ func newMintDeployCmd() *cobra.Command {
 	var workflowHostRepos string
 	var allowedWorkflowFiles string
 	var customDomain string
+	var replaceConflictingDNS bool
+	var waf bool
+	var noWAF bool
 
 	// Tracing flags.
 	var otlpTracesEndpoint string
@@ -681,7 +796,7 @@ GCP mode (--platform=gcp):
 
   Required flags: --project
   Optional: --region, --source-dir, --skip-deploy, --pem-dir, --app-set,
-            --roles, --public
+            --roles, --app-id, --public
 
   Required GCP APIs (gcloud services enable):
     - iam.googleapis.com
@@ -708,8 +823,9 @@ Cloudflare mode (--platform=cloudflare):
 
   Required flags: none (Worker name defaults to "fullsend-mint")
   Optional: --worker-name, --preview=<alias>, --source-dir, --pem-dir,
-            --app-set, --roles, --per-repo-wif-repos,
-            --workflow-host-repos, --public, --custom-domain
+            --app-set, --roles, --app-id, --per-repo-wif-repos,
+            --workflow-host-repos, --public, --custom-domain,
+            --waf, --no-waf
 
   Authentication (one of):
     - CLOUDFLARE_API_TOKEN env var (+ CLOUDFLARE_ACCOUNT_ID)
@@ -748,7 +864,10 @@ Cloudflare mode (--platform=cloudflare):
   must contain {role}.pem files (e.g. coder.pem, triage.pem, review.pem).
   Each PEM is verified against the GitHub App API, then stored as a Worker
   secret (e.g. CODER_APP_PEM). ROLE_APP_IDS is set as a Worker variable
-  mapping roles to their numeric GitHub App IDs.
+  mapping roles to their numeric GitHub App IDs. By default, the CLI looks
+  up app IDs by slug. Repeat --app-id role=id for roles with known IDs to
+  skip their slug lookup; roles without an explicit ID use automatic lookup.
+  The CLI still verifies each supplied ID against its PEM and expected slug.
   Use --app-set to target a non-default app set (default: fullsend-ai).
 
   By default, --pem-dir bootstraps exactly the default agent roles
@@ -762,6 +881,31 @@ Cloudflare mode (--platform=cloudflare):
   automatically from the domain name via the Cloudflare API.
   Custom domains are only supported for durable deploys — preview
   deploys use bare workers.dev hostnames.
+
+  Attachment fails when the hostname already has externally managed
+  DNS records. Add --replace-conflicting-dns-records to delete the A,
+  AAAA and CNAME records named exactly the custom domain and retry,
+  only on Cloudflare's DNS-conflict response (409, code 100117). The
+  Cloudflare token then needs the Zone > DNS > Edit permission for
+  the zone. Without the flag, DNS records are never deleted.
+
+  Use --waf to create or reconcile the mint's zone WAF custom rules for
+  the --custom-domain hostname, or --no-waf to remove them. The rules
+  block requests the mint never serves (methods and paths outside its
+  routes, POSTs without a JSON Content-Type) and use only Free-plan
+  features. Only rules marked as mint-owned for that hostname are
+  changed; other zone rules are preserved, and repeat runs converge.
+  With neither flag, WAF rules are left unchanged. The flags are
+  mutually exclusive, require --custom-domain and are rejected for
+  preview deploys. WAF calls need the Zone > Zone WAF > Edit permission,
+  which wrangler login tokens do not include, so they never use the
+  wrangler session. They always run through the cf CLI: install cf
+  ('npm install -g cf'). cf uses CLOUDFLARE_API_TOKEN when set (an explicit
+  override, which takes precedence over the saved profile); otherwise run
+  'cf auth login', granting Zone WAF Edit. The CLI checks this before
+  deploying anything. Operations for different hostnames in the same zone
+  must not run at the same time (see the mint administration guide).
+  Ordinary Worker deployment still uses the wrangler flow above.
 
   Use --preview=<alias> for ephemeral preview deploys. This runs
   'wrangler versions upload --preview-alias=<alias>' instead of
@@ -825,6 +969,16 @@ Tracing (GCP and Cloudflare):
 					return err
 				}
 			}
+			appIDs, err := parseMintAppIDFlags(appIDFlags)
+			if err != nil {
+				return err
+			}
+			if len(appIDs) > 0 && pemDir == "" {
+				return fmt.Errorf("--app-id requires --pem-dir")
+			}
+			if err := validateMintAppIDsForRoles(appIDs, roles); err != nil {
+				return err
+			}
 
 			// Parse --status-auth modes and validate co-requisite flags.
 			statusGitHubEnabled := false
@@ -868,7 +1022,7 @@ Tracing (GCP and Cloudflare):
 
 			switch platform {
 			case "gcp":
-				return runMintDeployGCP(cmd.Context(), project, region, sourceDir, skipDeploy, dryRun, pemDir, appSet, roles, public, statusGitHub, tracing)
+				return runMintDeployGCP(cmd.Context(), project, region, sourceDir, skipDeploy, dryRun, mintPEMOptions{Dir: pemDir, AppSet: appSet, Roles: roles, AppIDs: appIDs}, public, statusGitHub, tracing)
 			case "cloudflare":
 				// Reject conflicting flags: --public widens auth to all repos,
 				// so combining it with an explicit --per-repo-wif-repos list
@@ -879,7 +1033,16 @@ Tracing (GCP and Cloudflare):
 				cfStatusGitHub := cf.StatusGitHubAuth{
 					Group: statusGitHubGroup,
 				}
-				return runMintDeployCloudflare(cmd.Context(), workerName, sourceDir, preview, dryRun, pemDir, appSet, roles, perRepoWIFRepos, workflowHostRepos, allowedWorkflowFiles, public, customDomain, cfStatusGitHub, cmd.Flags().Changed("per-repo-wif-repos"), cmd.Flags().Changed("workflow-host-repos"), cmd.Flags().Changed("allowed-workflow-files"), tracing)
+				if waf && noWAF {
+					return fmt.Errorf("--waf and --no-waf are mutually exclusive; use one or the other")
+				}
+				wafMode := cf.WAFUnchanged
+				if waf {
+					wafMode = cf.WAFEnable
+				} else if noWAF {
+					wafMode = cf.WAFDisable
+				}
+				return runMintDeployCloudflare(cmd.Context(), workerName, sourceDir, preview, dryRun, mintPEMOptions{Dir: pemDir, AppSet: appSet, Roles: roles, AppIDs: appIDs}, perRepoWIFRepos, workflowHostRepos, allowedWorkflowFiles, public, customDomain, replaceConflictingDNS, wafMode, cfStatusGitHub, cmd.Flags().Changed("per-repo-wif-repos"), cmd.Flags().Changed("workflow-host-repos"), cmd.Flags().Changed("allowed-workflow-files"), tracing)
 			default:
 				return fmt.Errorf("unsupported platform %q: must be \"gcp\" or \"cloudflare\"", platform)
 			}
@@ -892,6 +1055,7 @@ Tracing (GCP and Cloudflare):
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "preview changes without making them")
 	cmd.Flags().StringVar(&pemDir, "pem-dir", "", "optional: directory containing {role}.pem files for PEM bootstrap")
 	cmd.Flags().StringVar(&appSet, "app-set", "", "app set name for PEM bootstrap (default: fullsend-ai)")
+	cmd.Flags().StringArrayVar(&appIDFlags, "app-id", nil, "known GitHub App ID as role=id (repeat for roles to skip slug lookup)")
 	cmd.Flags().StringVar(&rolesFlag, "roles", "", `comma-separated role names to bootstrap with --pem-dir
 Overrides the default set (fullsend,triage,coder,review,retro,prioritize).
 Example: --roles=fullsend,triage,coder,review,retro,prioritize,e2e`)
@@ -929,6 +1093,19 @@ Use --allowed-workflow-files=dispatch.yml,fullsend.yml to restrict.`)
 When set for durable deploys, the CLI attaches the domain.
 The zone ID is resolved automatically. Not supported for preview deploys.
 Example: --custom-domain=mint.fullsend.sh`)
+	cmd.Flags().BoolVar(&replaceConflictingDNS, "replace-conflicting-dns-records", false, `on Cloudflare's DNS-conflict response when attaching --custom-domain,
+delete the A, AAAA and CNAME records named exactly that hostname and retry
+(Cloudflare only; requires --custom-domain and a token with Zone > DNS > Edit)`)
+	cmd.Flags().BoolVar(&waf, "waf", false, `create or reconcile the mint's zone WAF custom rules for --custom-domain
+(Cloudflare only; durable deploys only; runs the cf CLI, which uses
+CLOUDFLARE_API_TOKEN if set, else its profile from 'cf auth login', with
+Zone > Zone WAF > Edit)
+Mutually exclusive with --no-waf. Omit both to leave WAF rules unchanged`)
+	cmd.Flags().BoolVar(&noWAF, "no-waf", false, `remove the mint's zone WAF custom rules for --custom-domain
+(Cloudflare only; durable deploys only; runs the cf CLI, which uses
+CLOUDFLARE_API_TOKEN if set, else its profile from 'cf auth login', with
+Zone > Zone WAF > Edit)
+Mutually exclusive with --waf. Other zone rules are preserved`)
 
 	// Tracing flags.
 	cmd.Flags().StringVar(&otlpTracesEndpoint, "otlp-traces-endpoint", "", `OTLP/HTTP traces URL stamped into the mint, used verbatim
@@ -959,6 +1136,9 @@ func warnIrrelevantFlags(cmd *cobra.Command, platform string) {
 			{"workflow-host-repos", "Cloudflare"},
 			{"allowed-workflow-files", "Cloudflare"},
 			{"custom-domain", "Cloudflare"},
+			{"replace-conflicting-dns-records", "Cloudflare"},
+			{"waf", "Cloudflare"},
+			{"no-waf", "Cloudflare"},
 		},
 		"cloudflare": {
 			{"project", "GCP"},
@@ -974,13 +1154,18 @@ func warnIrrelevantFlags(cmd *cobra.Command, platform string) {
 	}
 }
 
-func runMintDeployGCP(ctx context.Context, project, region, sourceDir string, skipDeploy, dryRun bool, pemDir, appSet string, roles []string, public bool, statusGitHub gcf.StatusGitHubAuth, tracing mintTracingConfig) error {
+func runMintDeployGCP(ctx context.Context, project, region, sourceDir string, skipDeploy, dryRun bool, pemOptions mintPEMOptions, public bool, statusGitHub gcf.StatusGitHubAuth, tracing mintTracingConfig) error {
+	pemDir, appSet, roles, appIDs := pemOptions.Dir, pemOptions.AppSet, pemOptions.Roles, pemOptions.AppIDs
+	if err := validateMintAppIDsForRoles(appIDs, roles); err != nil {
+		return err
+	}
 	if appSet == "" {
 		appSet = appsetup.DefaultAppSet
 	}
 	if err := appsetup.ValidateAppSet(appSet); err != nil {
 		return fmt.Errorf("invalid --app-set: %w", err)
 	}
+	pemOptions.AppSet = appSet
 	if tracing.enabled() {
 		if skipDeploy {
 			return fmt.Errorf("--skip-deploy cannot be combined with an OTLP endpoint: the endpoint is stamped into the function source, which --skip-deploy does not redeploy")
@@ -1041,7 +1226,11 @@ func runMintDeployGCP(ctx context.Context, project, region, sourceDir string, sk
 			if _, err := validatePEMDir(pemDir, roles); err != nil {
 				return err
 			}
-			printer.StepInfo(fmt.Sprintf("Would bootstrap app set %q with PEMs from %s (app ID lookup and PEM verification skipped in dry-run)", appSet, pemDir))
+			if len(appIDs) > 0 {
+				printer.StepInfo(fmt.Sprintf("Would bootstrap app set %q with PEMs from %s and supplied app IDs (PEM verification skipped in dry-run)", appSet, pemDir))
+			} else {
+				printer.StepInfo(fmt.Sprintf("Would bootstrap app set %q with PEMs from %s (app ID lookup and PEM verification skipped in dry-run)", appSet, pemDir))
+			}
 		}
 		return nil
 	}
@@ -1068,8 +1257,12 @@ func runMintDeployGCP(ctx context.Context, project, region, sourceDir string, sk
 	}
 
 	if pemDir != "" {
-		printer.StepStart(fmt.Sprintf("Loading PEMs and discovering app IDs for app set %q", appSet))
-		agentPEMs, agentAppIDs, err := loadAppSetPEMs(ctx, pemDir, appSet, roles)
+		appIDSource := "discovering app IDs"
+		if len(appIDs) > 0 {
+			appIDSource = "using supplied app IDs"
+		}
+		printer.StepStart(fmt.Sprintf("Loading PEMs and %s for app set %q", appIDSource, appSet))
+		agentPEMs, agentAppIDs, err := loadAppSetPEMs(ctx, pemOptions)
 		if err != nil {
 			printer.StepFail("Failed to load app set PEMs")
 			return fmt.Errorf("loading app set PEMs: %w", err)
@@ -1129,13 +1322,18 @@ func runMintDeployGCP(ctx context.Context, project, region, sourceDir string, sk
 	return nil
 }
 
-func runMintDeployCloudflare(ctx context.Context, workerName, sourceDir, previewAlias string, dryRun bool, pemDir, appSet string, roles []string, perRepoWIFRepos, workflowHostRepos, allowedWorkflowFiles string, public bool, customDomain string, statusGitHub cf.StatusGitHubAuth, perRepoWIFReposExplicit, workflowHostReposExplicit, allowedWorkflowFilesExplicit bool, tracing mintTracingConfig) error {
+func runMintDeployCloudflare(ctx context.Context, workerName, sourceDir, previewAlias string, dryRun bool, pemOptions mintPEMOptions, perRepoWIFRepos, workflowHostRepos, allowedWorkflowFiles string, public bool, customDomain string, replaceConflictingDNS bool, wafMode cf.WAFMode, statusGitHub cf.StatusGitHubAuth, perRepoWIFReposExplicit, workflowHostReposExplicit, allowedWorkflowFilesExplicit bool, tracing mintTracingConfig) error {
+	pemDir, appSet, roles, appIDs := pemOptions.Dir, pemOptions.AppSet, pemOptions.Roles, pemOptions.AppIDs
+	if err := validateMintAppIDsForRoles(appIDs, roles); err != nil {
+		return err
+	}
 	if appSet == "" {
 		appSet = appsetup.DefaultAppSet
 	}
 	if err := appsetup.ValidateAppSet(appSet); err != nil {
 		return fmt.Errorf("invalid --app-set: %w", err)
 	}
+	pemOptions.AppSet = appSet
 
 	// A durable deploy must state its collector authentication choice
 	// explicitly: headers are stored under a per-deploy secret name, so a
@@ -1143,6 +1341,24 @@ func runMintDeployCloudflare(ctx context.Context, workerName, sourceDir, preview
 	// authentication rather than keep the previous collector's headers.
 	if tracing.enabled() && previewAlias == "" && tracing.headers == nil && !tracing.noHeaders {
 		return fmt.Errorf("durable deploys with an OTLP endpoint require --otlp-headers-file or --otlp-no-headers, so the collector authentication is stated explicitly")
+	}
+
+	// WAF rules are zone-scoped and keyed to the custom domain. Reject
+	// invalid combinations before any Cloudflare call.
+	if wafMode != cf.WAFUnchanged {
+		wafFlag := "--waf"
+		if wafMode == cf.WAFDisable {
+			wafFlag = "--no-waf"
+		}
+		if previewAlias != "" {
+			return fmt.Errorf("%s is not supported for preview deploys (WAF rules apply only to a durable Worker's custom domain)", wafFlag)
+		}
+		if customDomain == "" {
+			return fmt.Errorf("%s requires --custom-domain", wafFlag)
+		}
+		if cf.IsWorkersDevHostname(customDomain) {
+			return fmt.Errorf("%s is not supported for workers.dev hostnames (%s)", wafFlag, customDomain)
+		}
 	}
 
 	accountID, err := cf.ResolveCloudflareAuth(ctx)
@@ -1177,6 +1393,9 @@ func runMintDeployCloudflare(ctx context.Context, workerName, sourceDir, preview
 	// validation behavior (the provisioner's validate() also rejects it).
 	if customDomain != "" && previewAlias != "" {
 		return fmt.Errorf("--custom-domain is not supported for preview deploys (custom domains apply only to durable Workers)")
+	}
+	if replaceConflictingDNS && customDomain == "" {
+		return fmt.Errorf("--replace-conflicting-dns-records requires --custom-domain")
 	}
 
 	printer := ui.New(os.Stdout)
@@ -1287,6 +1506,18 @@ func runMintDeployCloudflare(ctx context.Context, workerName, sourceDir, preview
 		}
 		if customDomain != "" && previewAlias == "" {
 			printer.StepInfo(fmt.Sprintf("Would attach custom domain %s (zone ID resolved at deploy time)", customDomain))
+			if replaceConflictingDNS {
+				printer.StepInfo(fmt.Sprintf("On a DNS conflict, would delete A, AAAA and CNAME records named %s and retry the attachment", customDomain))
+			}
+		}
+		switch wafMode {
+		case cf.WAFEnable:
+			printer.StepInfo(fmt.Sprintf("Would create or reconcile these mint-owned WAF custom rules for %s (other zone rules unchanged):", customDomain))
+			for _, r := range cf.MintWAFRules(customDomain) {
+				printer.StepInfo(fmt.Sprintf("  %s %s: %s", r.Action, r.Description, r.Expression))
+			}
+		case cf.WAFDisable:
+			printer.StepInfo(fmt.Sprintf("Would remove the mint-owned WAF custom rules for %s (other zone rules unchanged)", customDomain))
 		}
 		if tracing.enabled() {
 			printer.StepInfo(fmt.Sprintf("Would stamp OTLP traces endpoint %s into the WASM binary (deployment %s)", tracing.endpointOrigin(), cf.TraceDeploymentName(workerName, previewAlias)))
@@ -1302,20 +1533,44 @@ func runMintDeployCloudflare(ctx context.Context, workerName, sourceDir, preview
 			if _, err := validatePEMDir(pemDir, roles); err != nil {
 				return err
 			}
-			printer.StepInfo(fmt.Sprintf("Would bootstrap app set %q with PEMs from %s (app ID lookup and PEM verification skipped in dry-run)", appSet, pemDir))
+			if len(appIDs) > 0 {
+				printer.StepInfo(fmt.Sprintf("Would bootstrap app set %q with PEMs from %s and supplied app IDs (PEM verification skipped in dry-run)", appSet, pemDir))
+			} else {
+				printer.StepInfo(fmt.Sprintf("Would bootstrap app set %q with PEMs from %s (app ID lookup and PEM verification skipped in dry-run)", appSet, pemDir))
+			}
 		}
 		return nil
 	}
 
+	// WAF calls always run through the cf CLI, which uses
+	// CLOUDFLARE_API_TOKEN or its own profile, never wrangler's OAuth
+	// token. Fail before anything is deployed when cf is unusable.
+	if wafMode != cf.WAFUnchanged {
+		printer.StepStart("Checking Cloudflare WAF credentials")
+		if err := mintCFWAFAuthCheckFn(ctx); err != nil {
+			printer.StepFail("WAF credentials unavailable")
+			return err
+		}
+		if cf.WAFTokenOverride() {
+			printer.StepDone("Using the cf CLI with CLOUDFLARE_API_TOKEN for WAF rules")
+		} else {
+			printer.StepDone("Using the cf CLI's authenticated profile for WAF rules")
+		}
+	}
+
 	deployCommit := resolveAndReportMintDeployCommit(printer, commitSHA, sourceDir)
 
-	// Load PEMs and discover app IDs before building config so
-	// ROLE_APP_IDS can be passed as a Worker env var during deploy.
+	// Load PEMs and resolve app IDs before building config so ROLE_APP_IDS
+	// can be passed as a Worker env var during deploy.
 	var agentPEMs map[string][]byte
 	if pemDir != "" {
-		printer.StepStart(fmt.Sprintf("Loading PEMs and discovering app IDs for app set %q", appSet))
+		appIDSource := "discovering app IDs"
+		if len(appIDs) > 0 {
+			appIDSource = "using supplied app IDs"
+		}
+		printer.StepStart(fmt.Sprintf("Loading PEMs and %s for app set %q", appIDSource, appSet))
 		var agentAppIDs map[string]string
-		agentPEMs, agentAppIDs, err = loadAppSetPEMs(ctx, pemDir, appSet, roles)
+		agentPEMs, agentAppIDs, err = loadAppSetPEMs(ctx, pemOptions)
 		if err != nil {
 			printer.StepFail("Failed to load app set PEMs")
 			return fmt.Errorf("loading app set PEMs: %w", err)
@@ -1406,10 +1661,15 @@ func runMintDeployCloudflare(ctx context.Context, workerName, sourceDir, preview
 		CustomDomain: customDomain,
 		StatusGitHub: statusGitHub,
 		Tracing:      tracingStamp,
+
+		ReplaceConflictingDNS: replaceConflictingDNS,
+		WAF:                   wafMode,
 	}
 
 	wrangler := mintCFWranglerFactory(accountID)
 	provisioner := cf.NewProvisioner(cfg, wrangler)
+	provisioner.SetCloudflareAPI(mintCFAPIFn())
+	provisioner.SetWAFAPI(mintWAFAPIFn())
 
 	modeLabel := "durable"
 	if previewAlias != "" {
@@ -1417,6 +1677,23 @@ func runMintDeployCloudflare(ctx context.Context, workerName, sourceDir, preview
 	}
 	printer.StepStart(fmt.Sprintf("Deploying %s Worker", modeLabel))
 	result, err := provisioner.Provision(ctx)
+	// Report deleted DNS records even when the deploy failed later
+	// (e.g. the retried attachment), so the operator knows what changed.
+	for _, r := range provisioner.ReplacedDNSRecords() {
+		printer.StepInfo(fmt.Sprintf("Deleted conflicting DNS record %s %s -> %s", r.Type, r.Name, r.Content))
+	}
+	// Report WAF rule changes even when the deploy failed part way.
+	wafSummary := ""
+	if wafMode != cf.WAFUnchanged {
+		w := provisioner.WAFResult()
+		wafSummary = fmt.Sprintf("%d created, %d updated, %d deleted, %d unchanged", w.Created, w.Updated, w.Deleted, w.Unchanged)
+		if w.Indeterminate {
+			// The write failed without a confirmed rejection, so the
+			// counts are planned changes that may have been applied.
+			wafSummary = fmt.Sprintf("outcome unknown, up to %d created, %d updated, %d deleted may have been applied", w.Created, w.Updated, w.Deleted)
+		}
+		printer.StepInfo(fmt.Sprintf("WAF custom rules for %s: %s", customDomain, wafSummary))
+	}
 	if err != nil {
 		printer.StepFail("Worker deployment failed")
 		return fmt.Errorf("deploying worker: %w", err)
@@ -1493,6 +1770,12 @@ func runMintDeployCloudflare(ctx context.Context, workerName, sourceDir, preview
 		} else if ev.explicit {
 			summaryLines = append(summaryLines, fmt.Sprintf("%s: (cleared)", ev.key))
 		}
+	}
+	switch wafMode {
+	case cf.WAFEnable:
+		summaryLines = append(summaryLines, fmt.Sprintf("WAF: enabled for %s (%s)", customDomain, wafSummary))
+	case cf.WAFDisable:
+		summaryLines = append(summaryLines, fmt.Sprintf("WAF: removed for %s (%s)", customDomain, wafSummary))
 	}
 	if tracing.enabled() {
 		summaryLines = append(summaryLines, fmt.Sprintf("Tracing: exporting to %s", tracing.endpointOrigin()))
@@ -1611,13 +1894,12 @@ func runMintEnrollRepo(ctx context.Context, printer *ui.Printer, repoFullName, p
 	}
 	printer.StepDone(fmt.Sprintf("Found mint at %s", discovery.URL))
 
-	if len(mintcore.RoleOnlyAppIDs(discovery.RoleAppIDs)) == 0 {
-		return fmt.Errorf("mint has no role app IDs configured — bootstrap with 'mint deploy --pem-dir' or 'admin install' first")
-	}
-
 	trafficEnv, err := provisioner.GetServiceTrafficEnvVars(ctx)
 	if err != nil {
 		return fmt.Errorf("reading mint env vars: %w", err)
+	}
+	if len(mintcore.RoleOnlyAppIDs(discovery.RoleAppIDs)) == 0 {
+		return fmt.Errorf("mint has no role app IDs configured — bootstrap with 'mint deploy --pem-dir' or 'admin install' first")
 	}
 	if isPublicMintRepos(trafficEnv["PER_REPO_WIF_REPOS"]) {
 		printer.Blank()

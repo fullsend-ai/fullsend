@@ -240,6 +240,37 @@ func TestReviewRouteParity(t *testing.T) {
 	}
 }
 
+// The workflow strips carriage returns from the first line before choosing
+// a stage. The same webhook must not reach that stage through human mode.
+func TestTriggerModeManualCommandCarriageReturn(t *testing.T) {
+	for _, agent := range []string{"review", "code", "fix"} {
+		t.Run(agent, func(t *testing.T) {
+			off, on := false, true
+			dir := writeRouteFixture(t, routeFixture{agents: []config.AgentEntry{{
+				Name: agent, TriggerModes: config.TriggerModes{Manual: &off, Human: &on},
+			}}})
+			payload := commentPayload(agent != "code", "writer", "User", `/fs-\r`+agent+`! please\r\nsecond line`)
+			path := filepath.Join(t.TempDir(), "event.json")
+			require.NoError(t, os.WriteFile(path, []byte(payload), 0o644))
+			client := forge.NewFakeClient()
+			client.CollaboratorPermissions = map[string]string{"acme/widgets/writer": "write"}
+			ev, err := input.LoadGHAEvent(context.Background(), input.GHAEventOptions{
+				EventPath: path, EventName: "issue_comment", Repository: "acme/widgets", Forge: client,
+			})
+			require.NoError(t, err)
+			assert.Equal(t, "/fs-"+agent, ev.Transition.Comment.Command)
+			assert.Equal(t, "please", ev.Transition.Comment.Instruction)
+			assert.Equal(t, "/fs-\r"+agent+"! please\r\nsecond line", ev.Transition.Comment.Body)
+			got, err := routeBuiltinAgent(context.Background(), routeOpts{
+				agent: agent, configDir: dir, event: ev, forgeClient: client, printer: ui.New(io.Discard),
+			})
+			require.NoError(t, err)
+			assert.Equal(t, routeSkip, got.Decision, got.Reason)
+			assert.Equal(t, "manual trigger mode is off", got.Reason)
+		})
+	}
+}
+
 func prPayload(action, author, sender, label string) string {
 	labelField := ""
 	if label != "" {

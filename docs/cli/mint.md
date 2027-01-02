@@ -100,7 +100,35 @@ fullsend mint deploy \
 
 When a custom domain is configured, the mint URL (`FULLSEND_MINT_URL`) uses the custom domain hostname instead of the `workers.dev` URL.
 
+Cloudflare rejects the attachment (HTTP 409, error code 100117) when the hostname already has externally managed DNS records. By default the deploy fails and no DNS records are changed. Add `--replace-conflicting-dns-records` to let the CLI resolve that conflict in the same invocation:
+
+```bash
+fullsend mint deploy \
+  --platform cloudflare \
+  --custom-domain "mint.fullsend.sh" \
+  --replace-conflicting-dns-records
+```
+
+The CLI acts only on that DNS-conflict response. It lists the records in the custom domain's zone whose name is exactly the custom domain, deletes the `A`, `AAAA` and `CNAME` records among them, and retries the attachment once. Records for other hostnames (including subdomains) and other record types such as `TXT`, `MX` and `CAA` are left unchanged. The CLI deletes nothing and fails when the lookup fails, when no `A`, `AAAA` or `CNAME` record exists at that exact name, or when the record list is ambiguous (more than one page, or a record without an ID). Each deleted record is printed. The Cloudflare token needs the **Zone → DNS → Edit** permission for the custom domain's zone, in addition to the permissions the deploy already uses. See [Replacing conflicting DNS records](../guides/infrastructure/mint-administration.md#replacing-conflicting-dns-records).
+
 To tear down a durable Worker with a custom domain, pass `--custom-domain` to `mint delete` so the CLI removes the domain binding before deleting the Worker.
+
+#### WAF custom rules
+
+Use `--waf` to create or reconcile the mint's zone [WAF custom rules](https://developers.cloudflare.com/waf/custom-rules/) for the `--custom-domain` hostname, and `--no-waf` to remove them. With neither flag, the deploy makes no WAF API call and leaves the zone's rules unchanged.
+
+```bash
+fullsend mint deploy \
+  --platform cloudflare \
+  --custom-domain "mint.fullsend.sh" \
+  --waf
+```
+
+The flags are mutually exclusive, require `--custom-domain`, and are rejected for preview deploys and `workers.dev` hostnames. The CLI checks these combinations before any Cloudflare call. `--dry-run` prints the rules `--waf` would apply, or that `--no-waf` would remove them, without calling the Rulesets API. The CLI reconciles the rules before it deploys the Worker, uploads PEMs or attaches the custom domain. A failed reconcile, such as a missing permission, fails the deploy before anything else changes.
+
+**Concurrent deploys.** Run `--waf` and `--no-waf` for different hostnames in the same zone one after another, never at the same time, and do not edit the zone's custom rules in the dashboard during a reconcile. See [Concurrent edits](../guides/infrastructure/mint-administration.md#zone-waf-custom-rules).
+
+**Authentication.** WAF calls need the **Zone → Zone WAF → Edit** permission, which Wrangler login tokens do not carry, so they never use the Wrangler session. Both credential choices go through the Cloudflare [`cf` CLI](https://developers.cloudflare.com/cf/get-started/), so install it with `npm install -g cf`. The CLI uses `cf` rather than calling the API directly because `cf`'s OAuth login is how you get a Zone WAF Edit token without creating one by hand, and `cf`, unlike Wrangler, does not expose that token for direct API use. If `CLOUDFLARE_API_TOKEN` is set, `cf` uses that token, and it takes precedence over the saved profile. Otherwise `cf` uses its authenticated profile: run `cf auth login` and grant Zone WAF Edit. With `--waf` or `--no-waf`, the CLI checks that `cf` is installed, and that it is logged in when the token is not set, before deploying, and prints this guidance if not. An explicit token is validated by the first WAF read or write, which also happens before any Worker deploy, PEM upload, DNS change or domain attachment. The token is never passed on the command line. Ordinary Worker deployment keeps using the Wrangler flow. See [Zone WAF custom rules](../guides/infrastructure/mint-administration.md#zone-waf-custom-rules) for the rules, ownership and Free-plan limits.
 
 #### Tracing
 
@@ -151,18 +179,22 @@ Example: `--per-repo-wif-repos=` clears `PER_REPO_WIF_REPOS` without requiring `
 | `--pem-dir` | | Directory containing `{role}.pem` files for PEM bootstrap |
 | `--app-set` | `fullsend-ai` | App set name for PEM bootstrap |
 | `--roles` | _(default roles)_ | Comma-separated role names to bootstrap with `--pem-dir`. Overrides the default set. Example: `--roles=fullsend,triage,coder,review,retro,prioritize`. The `e2e` role is internal-only and not intended for user configuration |
+| `--app-id` | | For `mint deploy`, known GitHub App ID as `role=id`. Repeat for each role whose slug lookup you want to skip. Requires `--pem-dir`; roles without an explicit ID use lookup. Each supplied ID is verified against its PEM and expected app slug |
 | `--public` | `false` | Deploy public mint (`PER_REPO_WIF_REPOS=*`). Mutually exclusive with `--per-repo-wif-repos` on Cloudflare |
 | `--status-auth` | `oidc` | Comma-separated status auth modes. Each non-oidc mode selects a Go build tag. Modes: `oidc`, `github`. `oidc` is always compiled in; `github` requires `--status-github-group` |
 | `--status-github-group` | | `ORG/TEAM` slug for GitHub status auth (required when `github` mode enabled). Example: `--status-github-group=acme/platform-team` |
 | `--source-dir` | | Path to local mint source (default: checkout path when present, embedded otherwise) |
 | `--dry-run` | `false` | Preview changes without making them |
-| `--skip-deploy` | `false` | Skip code upload, reuse existing function (GCP only) |
+| `--skip-deploy` | `false` | Skip code upload, reuse existing function; supplied PEM-bootstrap App IDs are still reconciled (GCP only) |
 | `--worker-name` | `fullsend-mint` | Cloudflare Worker script name (Cloudflare only) |
 | `--preview` | `""` | Preview alias for `wrangler versions upload` (Cloudflare only). Example: `--preview=bt-run-42` |
 | `--per-repo-wif-repos` | | Comma-separated per-repo WIF repos (Cloudflare only, sets `PER_REPO_WIF_REPOS`). Mutually exclusive with `--public` |
 | `--workflow-host-repos` | | Comma-separated workflow host repos (Cloudflare only, sets `WORKFLOW_HOST_REPOS`). Omit to preserve existing; set to `""` to clear |
 | `--allowed-workflow-files` | | Comma-separated workflow file basenames (Cloudflare only, sets `ALLOWED_WORKFLOW_FILES`). Durable: omit to preserve existing binding; set to `""` to clear. Preview: defaults to `*` when omitted (all basenames allowed) |
 | `--custom-domain` | | Hostname to attach as a Workers Custom Domain (Cloudflare only, durable deploys only). Zone ID is resolved automatically. Example: `--custom-domain=mint.fullsend.sh` |
+| `--replace-conflicting-dns-records` | `false` | On Cloudflare's DNS-conflict response (409, code 100117) to the `--custom-domain` attachment, delete the `A`, `AAAA` and `CNAME` records named exactly that hostname and retry once. Requires `--custom-domain` and a token with Zone → DNS → Edit on the zone. Omit to never delete DNS records (Cloudflare only, durable deploys only) |
+| `--waf` | `false` | Create or reconcile the mint-owned zone WAF custom rules for the `--custom-domain` hostname. Requires `--custom-domain` and Zone → Zone WAF → Edit, through the `cf` CLI (using `CLOUDFLARE_API_TOKEN` if set, otherwise the profile from `cf auth login`). Mutually exclusive with `--no-waf`; omit both to leave WAF rules unchanged (Cloudflare only, durable deploys only) |
+| `--no-waf` | `false` | Remove the mint-owned zone WAF custom rules for the `--custom-domain` hostname; other zone rules are preserved. Requires `--custom-domain` and Zone → Zone WAF → Edit, through the `cf` CLI (using `CLOUDFLARE_API_TOKEN` if set, otherwise the profile from `cf auth login`). Mutually exclusive with `--waf` (Cloudflare only, durable deploys only) |
 | `--otlp-traces-endpoint` | | OTLP/HTTP traces URL stamped into the function source (GCP) or compiled into the Worker (Cloudflare), used verbatim. See [Tracing (GCP)](#tracing-gcp) and [Tracing](#tracing). GCP: not allowed with `--skip-deploy` |
 | `--otlp-endpoint` | | OTLP/HTTP base URL; `/v1/traces` is appended. Ignored when `--otlp-traces-endpoint` is set |
 | `--otlp-headers-file` | | `chmod 600` file with collector auth headers in `OTEL_EXPORTER_OTLP_HEADERS` syntax. GCP: stored in a per-deploy Secret Manager secret (`fullsend-mint-otlp-headers-<random>`). Cloudflare: stored as a Worker secret (`MINT_OTLP_HEADERS` for previews, `MINT_OTLP_HEADERS_<random>` for durable deploys). Requires an endpoint flag. Required with an endpoint on GCP and Cloudflare durable deploys unless `--otlp-no-headers` is set |
@@ -250,7 +282,7 @@ fullsend mint delete --platform cloudflare --preview bt-run-42
 
 ## `mint add-role`
 
-Registers a GitHub App role on the mint by uploading its PEM key and recording the app ID.
+Registers a GitHub App role on the mint by uploading its PEM key and recording the app ID. Here `--app-id` is a single numeric ID; it is distinct from `mint deploy`'s repeatable `--app-id role=id` option.
 
 ```bash
 fullsend mint add-role <role> \

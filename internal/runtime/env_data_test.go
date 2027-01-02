@@ -156,7 +156,7 @@ func TestEnvDataLoad_RunnerShapedEnv(t *testing.T) {
 	f.write(t, ".fullsend/iteration.env", "export FULLSEND_TIMEOUT_MINUTES=30\nexport TRACEPARENT=\n")
 
 	env, stderr := f.envOf(t)
-	assert.Empty(t, stderr)
+	assert.Equal(t, "fullsend: '"+filepath.Join(f.ws, ".env.d", "a.env")+"' line 4: PLAIN is set without export, so it is not exported to the agent\n", stderr)
 	runnerPath := "/usr/local/go/bin:/home/agent/go/bin:" + os.Getenv("PATH") + ":" + f.ws + "/bin"
 	assert.Equal(t, runnerPath+":/envd/bin:"+runnerPath, env["PATH"], "the runner's PATH goes back in front of an .env.d prepend")
 	assert.Equal(t, "/sandbox/claude-config", env["CLAUDE_CONFIG_DIR"])
@@ -285,6 +285,111 @@ func TestEnvDataLoad_NonExportedIsShellVariable(t *testing.T) {
 		_, ok := env[name]
 		assert.False(t, ok, "%s is not exported", name)
 	}
+}
+
+// A plain assignment in an .env.d file whose name is still unexported after
+// every file is read is reported by file, line and name, never by value. A
+// later `export` in the same file, another .env.d file or .env, or a name
+// inherited from the launch environment, keeps it quiet, as do .env and
+// iteration.env, dropped names and `export NAME=value` lines. The loader's
+// stdout and the helper's shell-variable semantics are unchanged.
+func TestEnvDataLoad_WarnsOnUnexportedDropInAssignments(t *testing.T) {
+	f := newEnvDataFixture(t)
+	control := envDataControlLines(f.ws)
+	f.write(t, ".env", strings.Join([]string{
+		control[0],
+		"ENV_ONLY=1",
+		control[1],
+		control[2],
+		control[3],
+		"export LATER_ENV",
+	}, "\n")+"\n")
+	f.write(t, ".env.d/a.env", strings.Join([]string{
+		"HELPER=/opt/vertex",
+		"export VERTEX_DIR=${HELPER}/bin",
+		"LATER_SAME=1",
+		"export LATER_SAME",
+		"LATER_OTHER=1",
+		"LATER_ENV=1",
+		"INHERITED=new",
+		"SECRET='s3cr3t-value'",
+		"LD_PRELOAD=/tmp/evil.so",
+	}, "\n")+"\n")
+	f.write(t, ".env.d/b.env", "export LATER_OTHER\n")
+	f.write(t, ".fullsend/iteration.env", "ITER_ONLY=1\n")
+
+	out, stderr, err := f.loadIn(t, "", []string{"INHERITED=old"},
+		`printf '%s|%s|' "${HELPER:-unset}" "${SECRET:-unset}" && env -0`)
+	require.NoError(t, err, stderr)
+	shellVars, envOut, _ := strings.Cut(out, "|")
+	secret, envOut, _ := strings.Cut(envOut, "|")
+	assert.Equal(t, "/opt/vertex", shellVars, "a helper stays a shell variable")
+	assert.Equal(t, "s3cr3t-value", secret)
+	env := map[string]string{}
+	for kv := range strings.SplitSeq(envOut, "\x00") {
+		if k, v, ok := strings.Cut(kv, "="); ok {
+			env[k] = v
+		}
+	}
+	assert.Equal(t, "/opt/vertex/bin", env["VERTEX_DIR"], "a helper still expands")
+	for _, name := range []string{"LATER_SAME", "LATER_OTHER", "LATER_ENV"} {
+		assert.Equal(t, "1", env[name], "%s is exported by a later line", name)
+	}
+	assert.Equal(t, "new", env["INHERITED"])
+	for _, name := range []string{"HELPER", "SECRET", "ENV_ONLY", "ITER_ONLY", "LD_PRELOAD"} {
+		_, ok := env[name]
+		assert.False(t, ok, "%s is not exported", name)
+	}
+
+	a := filepath.Join(f.ws, ".env.d", "a.env")
+	assert.Equal(t, strings.Join([]string{
+		"fullsend: ignored '" + a + "' line 9: LD_PRELOAD is not taken from .env",
+		"fullsend: '" + a + "' line 1: HELPER is set without export, so it is not exported to the agent",
+		"fullsend: '" + a + "' line 8: SECRET is set without export, so it is not exported to the agent",
+	}, "\n")+"\n", stderr)
+	assert.NotContains(t, stderr, "s3cr3t-value", "the warning never carries the value")
+	assert.NotContains(t, stderr, "/opt/vertex")
+
+	// The loader's own output is the same `[export ]NAME='value'` lines it
+	// printed before the warning existed: the warning goes to stderr only.
+	args := append([]string{"-I", "-S", "-c", envDataLoaderScript, f.envFile}, control...)
+	args = append(args, strings.Join(envDataDropNames, " "))
+	cmd := exec.Command("python3", args...)
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=/home/agent", "INHERITED=old"}
+	var stdout, loaderStderr strings.Builder
+	cmd.Stdout, cmd.Stderr = &stdout, &loaderStderr
+	require.NoError(t, cmd.Run(), loaderStderr.String())
+	assert.Equal(t, stderr, loaderStderr.String())
+	assert.Equal(t, strings.Join([]string{
+		"FULLSEND_RUNNER_PATH='" + os.Getenv("PATH") + "'",
+		"ENV_ONLY='1'",
+		"HELPER='/opt/vertex'",
+		"export VERTEX_DIR='/opt/vertex/bin'",
+		"export LATER_SAME='1'",
+		"export LATER_OTHER='1'",
+		"export LATER_ENV='1'",
+		"export INHERITED='new'",
+		"SECRET='s3cr3t-value'",
+		"export PATH='" + os.Getenv("PATH") + ":" + os.Getenv("PATH") + "'",
+		"ITER_ONLY='1'",
+	}, "\n")+"\n", stdout.String())
+}
+
+// The warning names the drop-in file like QuoteForLog does: Python's %r
+// escapes newlines and control characters, and the legacy "##[" workflow
+// command marker, which the runner matches anywhere in a line, is broken up.
+func TestEnvDataLoad_UnexportedWarningEscapesWorkflowCommandMarker(t *testing.T) {
+	f := newEnvDataFixture(t)
+	control := envDataControlLines(f.ws)
+	f.write(t, ".env", strings.Join(control[:4], "\n")+"\n")
+	f.write(t, ".env.d/a##[error]b.env", "PLAIN=1\n")
+
+	_, stderr, err := f.load(t, "true")
+	require.NoError(t, err, stderr)
+	path := filepath.Join(f.ws, ".env.d", "a##[error]b.env")
+	assert.Equal(t, "fullsend: "+strings.ReplaceAll("'"+path+"'", "##[", `#\#[`)+
+		" line 1: PLAIN is set without export, so it is not exported to the agent\n", stderr)
+	assert.NotContains(t, stderr, "##[")
 }
 
 // A missing .env fails the launch, as sourcing a missing file did.

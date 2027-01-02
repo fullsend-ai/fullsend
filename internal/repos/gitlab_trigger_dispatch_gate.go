@@ -482,7 +482,11 @@ func gitlabManagedSourceAdmissionProblem(ctx context.Context, client forge.Clien
 		return "the committed " + fullsendPollTemplatePath + " changes the shipped schedule-name input contract; merge the scaffold repair first"
 	}
 	for _, path := range []string{".gitlab-ci.yml", fullsendPipelineInclude, fullsendAgentTemplatePath} {
-		if !gitlabDispatchInputContractMatches(committed[path], shipped[path]) {
+		matches := gitlabDispatchInputContractMatches(committed[path], shipped[path])
+		if path == ".gitlab-ci.yml" {
+			matches = gitlabDispatchInputsMatch(committed[path], shipped[path], true)
+		}
+		if !matches {
 			return "the committed " + path + " changes the shipped dispatch input constraints; merge the scaffold repair first"
 		}
 	}
@@ -549,9 +553,15 @@ func gitlabFirstDocument(content []byte) *yaml.Node {
 }
 
 // gitlabDispatchInputContractMatches compares every managed input's schema
-// and rejects extras: the root already uses GitLab's 20-input pipeline limit.
+// and rejects extras in managed wrappers.
 // Each layer validates values before expand_vars job-name interpolation.
 func gitlabDispatchInputContractMatches(committed, shipped []byte) bool {
+	return gitlabDispatchInputsMatch(committed, shipped, false)
+}
+
+// Root extensions must have defaults: Fullsend dispatch sends only owned inputs.
+// The GitLab server remains authoritative on the permitted total input count.
+func gitlabDispatchInputsMatch(committed, shipped []byte, allowRootExtensions bool) bool {
 	inputs := func(content []byte) *yaml.Node {
 		first := gitlabFirstDocument(content)
 		if first == nil || first.Kind != yaml.MappingNode || duplicateMappingKeyProblem(first) != "" {
@@ -571,7 +581,7 @@ func gitlabDispatchInputContractMatches(committed, shipped []byte) bool {
 	if got == nil || want == nil {
 		return false
 	}
-	if len(got.Content) != len(want.Content) || len(got.Content)/2 != len(gitlabDispatchInputNames) {
+	if len(want.Content)/2 != len(gitlabDispatchInputNames) || (!allowRootExtensions && len(got.Content) != len(want.Content)) {
 		return false
 	}
 	for _, name := range gitlabDispatchInputNames {
@@ -579,6 +589,20 @@ func gitlabDispatchInputContractMatches(committed, shipped []byte) bool {
 		wantEntry, wantOK := effectiveMappingValue(want, name)
 		if !gotOK || !wantOK || !gitlabSameYAMLNode(gotEntry, wantEntry) {
 			return false
+		}
+	}
+	if allowRootExtensions {
+		for i := 0; i+1 < len(got.Content); i += 2 {
+			if owned, ok := effectiveMappingValue(want, got.Content[i].Value); ok && owned != nil {
+				continue
+			}
+			definition := resolveAlias(got.Content[i+1])
+			if definition == nil || definition.Kind != yaml.MappingNode || duplicateMappingKeyProblem(definition) != "" {
+				return false
+			}
+			if fallback, ok := effectiveMappingValue(definition, "default"); !ok || fallback == nil {
+				return false
+			}
 		}
 	}
 	return true

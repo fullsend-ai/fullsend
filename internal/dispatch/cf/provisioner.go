@@ -129,6 +129,21 @@ type Config struct {
 	// (which use bare workers.dev hostnames).
 	CustomDomain string
 
+	// ReplaceConflictingDNS opts in to deleting the DNS records that
+	// block CustomDomain attachment. When false (the default), the
+	// provisioner never deletes DNS records. When true and Cloudflare
+	// rejects the attachment with its DNS-conflict response (HTTP 409,
+	// code 100117), the provisioner deletes the A, AAAA and CNAME
+	// records named exactly CustomDomain and retries the attachment
+	// once. Requires CustomDomain.
+	ReplaceConflictingDNS bool
+
+	// WAF selects what the deploy does with the mint-owned zone WAF
+	// custom rules for CustomDomain (see MintWAFRules). WAFUnchanged
+	// (the default) makes no Rulesets API call. WAFEnable and
+	// WAFDisable require CustomDomain and a durable deploy.
+	WAF WAFMode
+
 	// StatusGitHub holds the GitHub status auth config stamped into
 	// the WASM binary via ldflags (same mechanism as Version/Commit).
 	StatusGitHub StatusGitHubAuth
@@ -250,6 +265,17 @@ type Provisioner struct {
 	cfg      Config
 	wrangler WranglerRunner
 	cfAPI    CloudflareAPIClient
+
+	// replacedDNSRecords holds the DNS records deleted to resolve a
+	// custom-domain DNS conflict during Provision.
+	replacedDNSRecords []DNSRecord
+
+	// wafAPI is the Rulesets client for WAF operations (see SetWAFAPI).
+	wafAPI WAFRulesetsAPI
+
+	// wafResult counts the WAF custom rule changes made during
+	// Provision.
+	wafResult WAFResult
 }
 
 // NewProvisioner creates a new CF Provisioner with defaults applied.
@@ -278,6 +304,37 @@ func (p *Provisioner) ensureCFAPI() CloudflareAPIClient {
 	}
 	p.cfAPI = NewLiveCloudflareAPIClient()
 	return p.cfAPI
+}
+
+// SetWAFAPI sets the client used for zone WAF custom rule calls. When
+// nil (the default), NewWAFClient creates the cf CLI client, which uses
+// CLOUDFLARE_API_TOKEN when set and its own profile otherwise. WAF calls
+// never use the wrangler token.
+func (p *Provisioner) SetWAFAPI(client WAFRulesetsAPI) {
+	p.wafAPI = client
+}
+
+// ensureWAFAPI returns the WAF Rulesets client, creating one if none
+// was set.
+func (p *Provisioner) ensureWAFAPI() WAFRulesetsAPI {
+	if p.wafAPI == nil {
+		p.wafAPI = NewWAFClient()
+	}
+	return p.wafAPI
+}
+
+// resolveZoneID returns the zone ID for the custom domain, looking it
+// up when Config.ZoneID is not set.
+func (p *Provisioner) resolveZoneID(ctx context.Context, cfAPI CloudflareAPIClient) (string, error) {
+	if p.cfg.ZoneID != "" {
+		return p.cfg.ZoneID, nil
+	}
+	zoneID, err := cfAPI.LookupZoneID(ctx, p.cfg.CustomDomain)
+	if err != nil {
+		return "", fmt.Errorf("looking up zone ID for custom domain %s: %w", p.cfg.CustomDomain, err)
+	}
+	p.cfg.ZoneID = zoneID
+	return zoneID, nil
 }
 
 // Name returns the dispatcher identifier.
@@ -325,6 +382,25 @@ func (p *Provisioner) Provision(ctx context.Context) (map[string]string, error) 
 	// the version is compiled into mintcore.Version / mintcore.Commit,
 	// matching how writeVersionGoToZip works for GCF deploys.
 
+	// Reconcile the WAF rules before anything else changes in
+	// Cloudflare (Worker deploy, secret upload, custom domain). The WAF
+	// credential (CLOUDFLARE_API_TOKEN or the cf CLI profile) can lack
+	// the Zone WAF Edit permission, which only a write reveals; running
+	// the reconcile first means that failure cannot leave a partial
+	// deployment. The rules only match the custom domain hostname, so
+	// they are harmless before the hostname is attached.
+	if p.cfg.WAF != WAFUnchanged {
+		zoneID, err := p.resolveZoneID(ctx, p.ensureCFAPI())
+		if err != nil {
+			return nil, err
+		}
+		res, err := reconcileMintWAF(ctx, p.ensureWAFAPI(), zoneID, p.cfg.CustomDomain, p.cfg.WAF)
+		p.wafResult = res
+		if err != nil {
+			return nil, fmt.Errorf("reconciling WAF custom rules for %s: %w", p.cfg.CustomDomain, err)
+		}
+	}
+
 	// For preview deploys, check whether the Worker script exists. If it
 	// does not, perform a one-time minimal durable deploy so that the
 	// subsequent preview `wrangler versions upload` can succeed.
@@ -360,19 +436,13 @@ func (p *Provisioner) Provision(ctx context.Context) (map[string]string, error) 
 	if p.cfg.CustomDomain != "" && p.cfg.DeployMode == DeployDurable {
 		cfAPI := p.ensureCFAPI()
 
-		// Resolve zone ID from custom domain if not explicitly provided.
-		zoneID := p.cfg.ZoneID
-		if zoneID == "" {
-			var lookupErr error
-			zoneID, lookupErr = cfAPI.LookupZoneID(ctx, p.cfg.CustomDomain)
-			if lookupErr != nil {
-				return nil, fmt.Errorf("looking up zone ID for custom domain %s: %w", p.cfg.CustomDomain, lookupErr)
-			}
-			p.cfg.ZoneID = zoneID
+		zoneID, err := p.resolveZoneID(ctx, cfAPI)
+		if err != nil {
+			return nil, err
 		}
 
-		if err := cfAPI.AttachCustomDomain(ctx, p.cfg.AccountID, p.cfg.WorkerName, zoneID, p.cfg.CustomDomain); err != nil {
-			return nil, fmt.Errorf("attaching custom domain: %w", err)
+		if err := p.attachCustomDomain(ctx, cfAPI, zoneID); err != nil {
+			return nil, err
 		}
 
 		// When a custom domain is configured, use it as the mint URL
@@ -383,6 +453,88 @@ func (p *Provisioner) Provision(ctx context.Context) (map[string]string, error) 
 	return map[string]string{
 		"FULLSEND_MINT_URL": url,
 	}, nil
+}
+
+// ReplacedDNSRecords returns the DNS records Provision deleted to
+// resolve a custom-domain DNS conflict. It is empty unless
+// Config.ReplaceConflictingDNS was set and a conflict was resolved.
+func (p *Provisioner) ReplacedDNSRecords() []DNSRecord {
+	return p.replacedDNSRecords
+}
+
+// WAFResult returns the WAF custom rule changes Provision made. It is
+// zero unless Config.WAF was WAFEnable or WAFDisable; on a failed
+// reconcile it counts the changes made before the failure.
+func (p *Provisioner) WAFResult() WAFResult {
+	return p.wafResult
+}
+
+// customDomainBlockingRecordTypes are the DNS record types that occupy
+// a hostname's address and so block a Workers Custom Domain, which
+// creates its own proxied record for the hostname. Other types (TXT,
+// MX, CAA, ...) are never deleted.
+var customDomainBlockingRecordTypes = map[string]bool{
+	"A":     true,
+	"AAAA":  true,
+	"CNAME": true,
+}
+
+// attachCustomDomain attaches CustomDomain to the Worker. When
+// ReplaceConflictingDNS is set and Cloudflare reports a DNS conflict,
+// it deletes the conflicting records and retries the attachment once.
+func (p *Provisioner) attachCustomDomain(ctx context.Context, cfAPI CloudflareAPIClient, zoneID string) error {
+	err := cfAPI.AttachCustomDomain(ctx, p.cfg.AccountID, p.cfg.WorkerName, zoneID, p.cfg.CustomDomain)
+	if err == nil {
+		return nil
+	}
+	if !p.cfg.ReplaceConflictingDNS || !IsCustomDomainDNSConflict(err) {
+		return fmt.Errorf("attaching custom domain: %w", err)
+	}
+
+	if replaceErr := p.replaceConflictingDNSRecords(ctx, cfAPI, zoneID); replaceErr != nil {
+		return fmt.Errorf("attaching custom domain: %w; replacing conflicting DNS records failed: %w", err, replaceErr)
+	}
+
+	if err := cfAPI.AttachCustomDomain(ctx, p.cfg.AccountID, p.cfg.WorkerName, zoneID, p.cfg.CustomDomain); err != nil {
+		return fmt.Errorf("attaching custom domain after replacing conflicting DNS records: %w", err)
+	}
+	return nil
+}
+
+// replaceConflictingDNSRecords deletes the A, AAAA and CNAME records
+// named exactly CustomDomain. It deletes nothing and returns an error
+// when the state is not the expected one: the lookup fails, a
+// candidate record has no ID, or no blocking record exists (so the
+// reported conflict has a cause this code does not handle).
+func (p *Provisioner) replaceConflictingDNSRecords(ctx context.Context, cfAPI CloudflareAPIClient, zoneID string) error {
+	hostname := p.cfg.CustomDomain
+	p.replacedDNSRecords = nil
+	records, err := cfAPI.ListDNSRecords(ctx, zoneID, hostname)
+	if err != nil {
+		return err
+	}
+
+	var conflicting []DNSRecord
+	for _, r := range records {
+		if !sameHostname(r.Name, hostname) || !customDomainBlockingRecordTypes[strings.ToUpper(r.Type)] {
+			continue
+		}
+		if r.ID == "" {
+			return fmt.Errorf("%s record for %s has no ID; refusing to delete DNS records", r.Type, hostname)
+		}
+		conflicting = append(conflicting, r)
+	}
+	if len(conflicting) == 0 {
+		return fmt.Errorf("no A, AAAA or CNAME record named %s found; refusing to delete DNS records for an unrecognized conflict", hostname)
+	}
+
+	for _, r := range conflicting {
+		if err := cfAPI.DeleteDNSRecord(ctx, zoneID, r.ID); err != nil {
+			return fmt.Errorf("deleting %s record for %s (%d of %d records deleted): %w", r.Type, hostname, len(p.replacedDNSRecords), len(conflicting), err)
+		}
+		p.replacedDNSRecords = append(p.replacedDNSRecords, r)
+	}
+	return nil
 }
 
 // StoreAgentPEM stores a role's PEM key as a Cloudflare Worker secret
@@ -497,6 +649,22 @@ func (p *Provisioner) validate() error {
 	// alone has no effect and likely indicates a config error.
 	if p.cfg.ZoneID != "" && p.cfg.CustomDomain == "" {
 		return fmt.Errorf("CustomDomain is required when ZoneID is set")
+	}
+	// ReplaceConflictingDNS only acts on a custom-domain attachment.
+	if p.cfg.ReplaceConflictingDNS && p.cfg.CustomDomain == "" {
+		return fmt.Errorf("CustomDomain is required when ReplaceConflictingDNS is set")
+	}
+	// WAF rules are zone-scoped and keyed to the custom domain.
+	if p.cfg.WAF != WAFUnchanged {
+		if p.cfg.DeployMode != DeployDurable {
+			return fmt.Errorf("WAF changes are not supported for preview deploys (use durable deploy mode)")
+		}
+		if p.cfg.CustomDomain == "" {
+			return fmt.Errorf("CustomDomain is required when WAF is set")
+		}
+		if IsWorkersDevHostname(p.cfg.CustomDomain) {
+			return fmt.Errorf("WAF changes are not supported for workers.dev hostnames (%s)", p.cfg.CustomDomain)
+		}
 	}
 	// Validate custom domain hostname syntax when provided.
 	if p.cfg.CustomDomain != "" && !ValidateHostname(p.cfg.CustomDomain) {

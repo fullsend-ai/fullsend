@@ -50,7 +50,11 @@ agents:                              # Registered agent sources and per-agent tu
     subagents:                       # Per-agent sub-agent model map (pi, codex and Claude Code)
       default: sonnet                # Fallback model for personas without an explicit entry
       code-reviewer: opus            # Model for a specific persona
-    # trigger: <CEL expression>      # When the built-in review agent runs (review entry only)
+    # trigger: <CEL expression>      # Routes review, retro, triage, and prioritize only
+    # trigger_modes:                 # Turns existing GitHub routes on or off
+    #   manual: true                 # Commands such as /fs-review. Default true
+    #   human: true                  # Events from a human account. Default true
+    #   bot: true                    # Events from a bot account. Default true
     # harness:                       # Changes harness settings without a base: harness
     #   timeout_minutes: 90
 
@@ -286,8 +290,10 @@ effort, sub-agent models, the trigger, harness settings and entity bindings.
   (e.g., `triage.yaml` → `triage`). Must start with an alphanumeric character
   and contain only `[a-zA-Z0-9_-]`.
 - **`ref`** — Branch or tag resolved when the agent was adopted via
-  `fullsend agent add`. When present, `fullsend agent update` re-resolves
-  against this ref. Empty for SHA-pinned or legacy entries.
+  `fullsend agent add`, or last given to `fullsend agent update`. A branch
+  uses its name (`ref: main`). A tag uses `tag:<name>` (`ref: tag:v1.0.0`).
+  `fullsend agent update` without an argument resolves only that branch or
+  tag. Empty for SHA-pinned or legacy entries.
 - **`enabled`** — Toggle the agent without removing its entry. A
   suppression-only entry (`enabled: false`, no source) disables a built-in or
   parent-layer agent by name. The Jira poller evaluates the enabled,
@@ -332,6 +338,18 @@ effort, sub-agent models, the trigger, harness settings and entity bindings.
   invalid `model` or `effort`, an invalid `trigger` makes every agent run in
   the repository fail with `invalid agent config`, not only built-in routing, so
   check the expression before you merge the change.
+- **`trigger_modes`** — Turns existing routes on or off without writing a
+  CEL expression ([ADR 0110](../ADRs/0110-per-agent-trigger-modes.md)).
+  `manual`, `human` and `bot` each inherit independently. Each switch defaults
+  to on when no layer sets it. Unknown and duplicate keys are errors.
+  On GitHub, dispatch
+  checks the modes for built-in jobs and for custom harnesses. GitLab,
+  Forgejo and Jira keep their existing routers. A command that asks that
+  agent to run counts only as `manual`. `/fs-fix-stop`, a direct
+  `fullsend run`, and a scheduled evaluation with no event stay outside
+  these switches. A block that sets at least one switch makes a valid
+  override-only entry.
+  See [Turning routes on or off](../guides/user/customizing-agents.md#turning-routes-on-or-off).
 - **`harness`** — A partial harness composed on the agent's harness as a
   child layer, as if it named that harness in `base:`, with nothing pinned
   ([ADR 0162](../ADRs/0162-agent-entries-may-carry-harness-overrides.md)).
@@ -749,10 +767,11 @@ Jira connection only from these settings, with no flag or environment
 fallback: `base_url` and `project` must be set, and Jira API calls fail
 without them. `project` is the default `--project` of the issues commands.
 `fullsend issues create`, `fullsend issues transition`,
-`fullsend issues add-label`, `fullsend issues remove-label`,
-`fullsend issues add-component`, `fullsend issues remove-component`, and
-`fullsend issues set-fields` refuse any other Jira project unless it is listed
-in `allowed_targets.projects`. See
+`fullsend issues post-comment`, `fullsend issues add-label`,
+`fullsend issues remove-label`,
+`fullsend issues add-component`, `fullsend issues remove-component`,
+`fullsend issues set-fields`, and `fullsend issues link` refuse any other Jira
+project unless it is listed in `allowed_targets.projects`. See
 [Issue commands](../guides/user/issues-commands.md#jira-connection-settings).
 
 For GitHub and GitLab the scopes are additive: a destination is allowed if it
@@ -1349,13 +1368,16 @@ of the `vault_*` fields:
   `orgs` and `repos` for GitHub, `groups` and `repos` for GitLab, or
   `projects` for Jira. If you omit it, the connection grants no extra
   destinations. `fullsend issues create`, `fullsend issues move`,
-  `fullsend issues add-label`, and `fullsend issues remove-label` enforce
+  `fullsend issues transition`, `fullsend issues post-comment`,
+  `fullsend issues add-label`, and
+  `fullsend issues remove-label` enforce
   it for the selected connection (`--connection`, or the connection named
   after `--tracker`) before any request is sent. `fullsend issues
   set-fields --tracker github` enforces the `github` connection's `repos`
   and `orgs` the same way. `fullsend issues add-component`,
-  `fullsend issues remove-component`, and `fullsend issues set-fields`
-  enforce the `jira` connection's `projects` the same way. `fullsend
+  `fullsend issues remove-component`, `fullsend issues set-fields`, and
+  `fullsend issues link` enforce the `jira` connection's `projects` the same
+  way. `fullsend
   issues set-fields --tracker gitlab` enforces the `gitlab` connection's
   `groups` and `repos`. See
   [Issue commands](../guides/user/issues-commands.md#allowed-destinations).

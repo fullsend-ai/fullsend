@@ -61,6 +61,18 @@ type fakeGCFClient struct {
 
 	// Captured project IAM binding arguments.
 	projectIAMBindings []projectIAMBinding
+
+	// projectIAMRoleBindings is returned by GetProjectIAMRoleBindings.
+	projectIAMRoleBindings []ProjectIAMRoleBinding
+	// iamWriteBindings, when non-nil, is the policy snapshot a validated
+	// write sees instead of projectIAMRoleBindings, to simulate a change
+	// between the preflight read and the write.
+	iamWriteBindings []ProjectIAMRoleBinding
+	// projectIAMEtag is the policy etag GetProjectIAMRoleBindings returns.
+	projectIAMEtag string
+	// iamWriteEtag, when non-empty, is the etag a validated write sees
+	// instead of projectIAMEtag.
+	iamWriteEtag string
 }
 
 type projectIAMBinding struct {
@@ -178,6 +190,40 @@ func (f *fakeGCFClient) SetProjectIAMBinding(_ context.Context, projectID, membe
 	f.projectIAMBindings = append(f.projectIAMBindings, projectIAMBinding{projectID, member, role})
 	return f.record("SetProjectIAMBinding")
 }
+func (f *fakeGCFClient) GetProjectIAMRoleBindings(_ context.Context, _, _ string) ([]ProjectIAMRoleBinding, string, error) {
+	if err := f.record("GetProjectIAMRoleBindings"); err != nil {
+		return nil, "", err
+	}
+	return f.projectIAMRoleBindings, f.projectIAMEtag, nil
+}
+func (f *fakeGCFClient) SetProjectIAMBindingValidated(_ context.Context, projectID, member, role string, validate ProjectIAMBindingValidator, opts ...IAMWriteOption) (bool, error) {
+	if err := f.record("SetProjectIAMBindingValidated"); err != nil {
+		return false, err
+	}
+	var o iamWriteOptions
+	for _, opt := range opts {
+		opt(&o)
+	}
+	if o.expectedEtag != "" {
+		etag := f.projectIAMEtag
+		if f.iamWriteEtag != "" {
+			etag = f.iamWriteEtag
+		}
+		if etag != o.expectedEtag {
+			return false, fmt.Errorf("IAM policy etag is %q, expected %q: %w", etag, o.expectedEtag, ErrIAMPolicyChanged)
+		}
+	}
+	bindings := f.projectIAMRoleBindings
+	if f.iamWriteBindings != nil {
+		bindings = f.iamWriteBindings
+	}
+	granted, err := validate(bindings)
+	if err != nil || granted {
+		return false, err
+	}
+	f.projectIAMBindings = append(f.projectIAMBindings, projectIAMBinding{projectID, member, role})
+	return true, nil
+}
 func (f *fakeGCFClient) SetCloudRunInvoker(_ context.Context, _, _, _ string) error {
 	return f.record("SetCloudRunInvoker")
 }
@@ -274,6 +320,8 @@ func (f *fakeGCFClient) GetServiceRevisionInfo(_ context.Context, _, _, _ string
 		TrafficRevisionShort:   "fullsend-mint-00001-abc",
 		TrafficAllocType:       "TRAFFIC_TARGET_ALLOCATION_TYPE_LATEST",
 		TemplateMatchesTraffic: true,
+		TemplateImage:          "gcr.io/project/mint@sha256:abc",
+		TrafficImage:           "gcr.io/project/mint@sha256:abc",
 	}, nil
 }
 func (f *fakeGCFClient) WaitForOperation(_ context.Context, _ string) error {
@@ -328,6 +376,18 @@ func WithFakeErrors(errs map[string]error) FakeGCFOption {
 
 func WithFakeWIFProvider(p *WIFProviderInfo) FakeGCFOption {
 	return func(f *fakeGCFClient) { f.wifProvider = p }
+}
+
+// WithFakeProjectIAMRoleBindings sets the bindings GetProjectIAMRoleBindings
+// returns.
+func WithFakeProjectIAMRoleBindings(bindings []ProjectIAMRoleBinding) FakeGCFOption {
+	return func(f *fakeGCFClient) { f.projectIAMRoleBindings = bindings }
+}
+
+// WithFakeProjectIAMEtag sets the policy etag GetProjectIAMRoleBindings
+// returns.
+func WithFakeProjectIAMEtag(etag string) FakeGCFOption {
+	return func(f *fakeGCFClient) { f.projectIAMEtag = etag }
 }
 
 // LastWIFProviderCondition returns the AttributeCondition passed to the most

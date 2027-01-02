@@ -48,14 +48,14 @@ func fromURLHelpFor(allowPullRequests, allowMergeRequests bool) string {
 
 --from-url addresses the issue by its web URL instead of --tracker,
 --project and --number: a GitHub issue (https://host/owner/repo/issues/N),
-a GitLab issue (https://host/group[/subgroup...]/project/-/issues/N) or a
-Jira browse URL ({base_url}/browse/PROJ-N). The URL must be on the
-configured instance: for Jira the site in connections.jira.base_url (or
-tracker.jira.base_url), while requests still go through the configured
-api_url; for GitHub and GitLab the instance the command's client talks to.
-A URL on any other instance sends no request and exits with status 12.
---tracker, --project and --number may still be passed, but must agree with
-the URL. ` + kinds
+a GitLab issue (https://host/group[/subgroup...]/project/-/issues/N or
+-/work_items/N) or a Jira browse URL ({base_url}/browse/PROJ-N). The URL
+must be on the configured instance: for Jira the site in
+connections.jira.base_url (or tracker.jira.base_url), while requests still
+go through the configured api_url; for GitHub and GitLab the instance the
+command's client talks to. A URL on any other instance sends no request and
+exits with status 12. --tracker, --project and --number may still be
+passed, but must agree with the URL. ` + kinds
 }
 
 // issueURLOptions describes how one issues subcommand resolves --from-url.
@@ -129,7 +129,7 @@ func addFromURLFlag(cmd *cobra.Command, target *string) {
 // unchanged, so the command behaves exactly as without the flag.
 //
 // The URL's shape selects the tracker: /browse/KEY-N is Jira,
-// .../-/issues/N (or -/merge_requests/N) is GitLab and
+// .../-/issues/N (or -/work_items/N or -/merge_requests/N) is GitLab and
 // /owner/repo/issues/N (or /pull/N) is GitHub; --tracker, when set, must
 // agree. The URL must then belong to the instance the command's client
 // talks to: the Jira connection's base_url (requests still go through its
@@ -410,9 +410,10 @@ func resolveGitHubIssueURL(opts issueURLOptions, u *url.URL, segments []string, 
 	return issueTargetFlags{tracker: trackerGitHub, project: project, number: number}, kind, nil
 }
 
-// resolveGitLabIssueURL resolves {instance}/group[/subgroup...]/project/-/issues/N
-// or -/merge_requests/N against the GitLab instance the command's client
-// talks to.
+// resolveGitLabIssueURL resolves {instance}/group[/subgroup...]/project/-/issues/N,
+// -/work_items/N or -/merge_requests/N against the GitLab instance the
+// command's client talks to. GitLab now shows issues, and returns their API
+// web_url, as -/work_items/N, which names the same issue as -/issues/N.
 func resolveGitLabIssueURL(opts issueURLOptions, u *url.URL, raw string) (issueTargetFlags, string, error) {
 	baseURL, setting, err := issueURLConnectionBaseURL(opts, trackerGitLab)
 	if err != nil {
@@ -431,8 +432,8 @@ func resolveGitLabIssueURL(opts issueURLOptions, u *url.URL, raw string) (issueT
 		return issueTargetFlags{}, "", instanceMismatch(trackerGitLab, raw, instance, setting)
 	}
 	sep := gitLabSeparatorIndex(rest)
-	if sep < 2 || len(rest) != sep+3 || (rest[sep+1] != "issues" && rest[sep+1] != "merge_requests") {
-		return issueTargetFlags{}, "", fmt.Errorf("--from-url %q is not a GitLab issue or merge request URL (https://host/group/project/-/issues/123)", raw)
+	if sep < 2 || len(rest) != sep+3 || (rest[sep+1] != "issues" && rest[sep+1] != "work_items" && rest[sep+1] != "merge_requests") {
+		return issueTargetFlags{}, "", fmt.Errorf("--from-url %q is not a GitLab issue or merge request URL (https://host/group/project/-/issues/123 or -/work_items/123)", raw)
 	}
 	number, ok := parseURLNumber(rest[sep+2])
 	if !ok {

@@ -9,6 +9,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/fullsend-ai/fullsend/internal/config"
 	"github.com/fullsend-ai/fullsend/internal/fetch"
 	"github.com/fullsend-ai/fullsend/internal/forge"
 	"github.com/fullsend-ai/fullsend/internal/harnessdispatch"
@@ -29,12 +30,17 @@ func newDispatchCmd() *cobra.Command {
 		eventAction  string
 		forgeToken   string
 		route        string
+		printSchema  bool
 	)
 
 	cmd := &cobra.Command{
 		Use:   "dispatch",
 		Short: "Evaluate harness CEL triggers and produce dispatch matrix",
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if printSchema {
+				_, err := fmt.Fprintln(cmd.OutOrStdout(), config.ManagedConfigSchemaVersion)
+				return err
+			}
 			return runDispatch(cmd.Context(), dispatchOpts{
 				inputDriver:  inputDriver,
 				outputDriver: outputDriver,
@@ -50,6 +56,7 @@ func newDispatchCmd() *cobra.Command {
 	}
 
 	cmd.Flags().StringVar(&inputDriver, "input-driver", "", "Input driver: gha-event, forgejo-event, json (default: forgejo-event on a Forgejo Actions runner, else gha-event when GITHUB_EVENT_PATH is set)")
+	cmd.Flags().BoolVar(&printSchema, "print-config-schema", false, "Print the supported configuration schema number and exit without reading an event")
 	cmd.Flags().StringVar(&outputDriver, "output-driver", "gha-matrix", "Output driver: gha-matrix, json")
 	cmd.Flags().StringVar(&inputFile, "input-file", "", "JSON input file for json driver (use - for stdin)")
 	cmd.Flags().StringVar(&configDir, "config-dir", ".fullsend", "Fullsend config directory")
@@ -57,7 +64,7 @@ func newDispatchCmd() *cobra.Command {
 	cmd.Flags().StringVar(&eventName, "event-name", "", "GitHub event name (default: GITHUB_EVENT_NAME)")
 	cmd.Flags().StringVar(&eventAction, "event-action", "", "GitHub event action")
 	cmd.Flags().StringVar(&forgeToken, "forge-token", "", "Forge API token (default: GH_TOKEN, GITHUB_TOKEN, or gh auth token)")
-	cmd.Flags().StringVar(&route, "route", "", "Decide routing for one built-in agent with a CEL route (prioritize, retro, review or triage) and print one JSON line with decision run, skip or bash; --output-driver is ignored")
+	cmd.Flags().StringVar(&route, "route", "", "Decide routing for one built-in agent (prioritize, retro, review or triage with a CEL route; code or fix apply trigger_modes only) and print one JSON line with decision run, skip or bash (skip when trigger_modes turn the event off, even without agents[].trigger); --output-driver is ignored")
 
 	return cmd
 }
@@ -128,8 +135,8 @@ func isForgejoActionsRunner() bool {
 
 func runDispatch(ctx context.Context, opts dispatchOpts) error {
 	route := strings.ToLower(strings.TrimSpace(opts.route))
-	if _, ok := routableAgents[route]; opts.route != "" && !ok {
-		return fmt.Errorf("unsupported --route agent %q (supported: %s)", opts.route, routableAgentNames())
+	if opts.route != "" && !routableOrModeGate(route) {
+		return fmt.Errorf("unsupported --route agent %q (supported: %s)", opts.route, supportedRouteAgents())
 	}
 
 	inDriver := opts.inputDriver

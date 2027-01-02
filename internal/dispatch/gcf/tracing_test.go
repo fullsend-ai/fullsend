@@ -270,7 +270,10 @@ func TestProvisioner_Provision_TracingMultiRegionSecretsIsolated(t *testing.T) {
 	fake := newFakeGCFClient()
 	fake.secrets = map[string]bool{"fullsend-coder-app-pem": true}
 	fake.secretData = map[string][]byte{}
-	fake.functionInfoAfterCreate = &FunctionInfo{URI: "https://mint.run.app"}
+	fake.functionInfoAfterCreate = &FunctionInfo{
+		URI:     "https://mint.run.app",
+		EnvVars: map[string]string{"ALLOWED_ORGS": PlaceholderOrg},
+	}
 	srcDir := fakeFunctionSourceDir(t)
 
 	deploy := func(region, endpoint, headers string) string {

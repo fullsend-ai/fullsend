@@ -91,7 +91,7 @@ lint-all: ensure-hooks
 
 check:
 	uvx ruff@0.15.7 check .
-	uvx ty@0.0.109 check hack/
+	uvx ty@0.0.115 check hack/
 
 fmt:
 	uvx ruff@0.15.7 format .
@@ -201,6 +201,7 @@ script-test:
 	$(call run-timed,bash scripts/redact-behaviour-artifacts-test.sh)
 	$(call run-timed,bash scripts/run-with-infra-retry-test.sh)
 	$(call run-timed,bash .github/scripts/check-fix-eligibility-test.sh)
+	$(call run-timed,bash .github/scripts/configure-podman-dns-test.sh)
 	$(call run-timed,bash .github/scripts/count-fix-commits-test.sh)
 	$(call run-timed,bash .github/scripts/jira-poll-record-digest-test.sh)
 	$(call run-timed,bash .github/scripts/pre-fetch-review-body-test.sh)

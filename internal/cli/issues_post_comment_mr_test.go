@@ -35,7 +35,10 @@ type mrNoteServer struct {
 
 // newMRNoteServer starts the server for project, sets the GitLab token
 // and points FULLSEND_GITLAB_URL at it, so the instance is a self-managed
-// host on a non-default port.
+// host on a non-default port. project is the runner's source project on
+// that instance (CI_PROJECT_PATH and CI_SERVER_URL), which post-comment's
+// allowed_targets check always admits. Reading an issue or merge request
+// reports its web URL in project.
 func newMRNoteServer(t *testing.T, project string) *mrNoteServer {
 	t.Helper()
 	clearForgeURLEnv(t)
@@ -53,6 +56,11 @@ func newMRNoteServer(t *testing.T, project string) *mrNoteServer {
 		}
 		rest, ok := strings.CutPrefix(path, prefix)
 		key, isNotes := strings.CutSuffix(rest, "/notes")
+		if ok && !isNotes && r.Method == http.MethodGet && (strings.HasPrefix(rest, "issues/") || strings.HasPrefix(rest, "merge_requests/")) {
+			kind, iid, _ := strings.Cut(rest, "/")
+			fmt.Fprintf(w, `{"iid":%s,"web_url":%q}`, iid, s.srv.URL+"/"+project+"/-/"+kind+"/"+iid)
+			return
+		}
 		if !ok || !isNotes {
 			http.NotFound(w, r)
 			return
@@ -78,6 +86,8 @@ func newMRNoteServer(t *testing.T, project string) *mrNoteServer {
 	}))
 	t.Cleanup(s.srv.Close)
 	t.Setenv("FULLSEND_GITLAB_URL", s.srv.URL)
+	t.Setenv("CI_PROJECT_PATH", project)
+	t.Setenv("CI_SERVER_URL", s.srv.URL)
 	return s
 }
 
@@ -223,6 +233,8 @@ func TestRunIssuesPostComment_MergeRequestDryRun(t *testing.T) {
 func TestRunIssuesPostComment_GitLabComMergeRequestURL(t *testing.T) {
 	clearForgeURLEnv(t)
 	t.Setenv("GITLAB_TOKEN", "glpat-test-token")
+	t.Setenv("CI_PROJECT_PATH", "grp/sub/proj")
+	t.Setenv("CI_SERVER_URL", "https://gitlab.com")
 	cfg := mrPostCommentCfg()
 	cfg.fromURL = "https://gitlab.com/grp/sub/proj/-/merge_requests/4"
 	// A dry run without --only-if-exists builds the merge request client
