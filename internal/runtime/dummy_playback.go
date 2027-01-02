@@ -48,7 +48,9 @@ type gitCommitFunc func(playlistPath string, playlist *Playlist) error
 // DummyPlaybackRuntime replays canned agent results from an ordered playlist.
 // Each invocation serves the result at the current index, writes result.json to
 // output/agent-result.json, copies any companion files into the workspace, and
-// advances the index via a git commit+push.
+// advances the index via a git commit+push. A repeat of a run already served
+// through the tracking comment (same agent, same pull request head) is served
+// the same entry again without advancing; see playbackState.
 //
 // ExecFn, UploadFn, and GitCommitFn are optional test overrides; production
 // uses sandbox.Exec, sandbox.UploadFile, and a real git commit+push. Forge API
@@ -113,8 +115,10 @@ func (r DummyPlaybackRuntime) Run(ctx context.Context, params RunParams, printer
 	}
 
 	var commentRef playbackCommentRef
-	if current, ref, ok := readPlaybackComment(ctx, params.FullsendDir, params.ForgeClient); ok {
-		playlist.Current = current
+	var state playbackState
+	if st, ref, ok := readPlaybackComment(ctx, params.FullsendDir, params.ForgeClient); ok {
+		playlist.Current = st.current
+		state = st
 		commentRef = ref
 	} else if _, statErr := os.Stat(filepath.Join(params.FullsendDir, playbackCommentFile)); statErr == nil {
 		printer.StepWarn("dummy-playback: playback-comment-url file exists but could not read tracking comment; using local playlist position")
@@ -124,17 +128,33 @@ func (r DummyPlaybackRuntime) Run(ctx context.Context, params RunParams, printer
 		return 1, fmt.Errorf("dummy-playback cancelled: %w", err)
 	}
 
-	idx := playlist.Current - 1
+	// A run that repeats one already served — a duplicate or overlapping
+	// trigger, a re-run after cancellation, or a validation retry for the
+	// same agent on the same pull request head — gets the entry served
+	// the first time and leaves the shared position alone, so it cannot
+	// use up the entry meant for a later agent (#10787).
+	position := playlist.Current
+	var claimKey string
+	replay := false
+	if !commentRef.isZero() {
+		claimKey = playbackClaimKey(params.AgentBaseName, os.Getenv("PR_HEAD_SHA"))
+		if served, ok := state.servedPosition(claimKey); ok {
+			position = served
+			replay = true
+		}
+	}
+
+	idx := position - 1
 	if idx < 0 || idx >= len(playlist.Results) {
 		if !commentRef.isZero() {
-			return 1, fmt.Errorf("tracking comment returned invalid position: current=%d, results=%d", playlist.Current, len(playlist.Results))
+			return 1, fmt.Errorf("tracking comment returned invalid position: current=%d, results=%d", position, len(playlist.Results))
 		}
-		return 1, fmt.Errorf("playlist exhausted: current=%d, results=%d", playlist.Current, len(playlist.Results))
+		return 1, fmt.Errorf("playlist exhausted: current=%d, results=%d", position, len(playlist.Results))
 	}
 
 	entryName := strings.TrimSpace(playlist.Results[idx])
 	if entryName == "" {
-		return 1, fmt.Errorf("playlist entry %d is empty", playlist.Current)
+		return 1, fmt.Errorf("playlist entry %d is empty", position)
 	}
 
 	entryDir := filepath.Join(params.FullsendDir, "results", entryName)
@@ -178,14 +198,23 @@ func (r DummyPlaybackRuntime) Run(ctx context.Context, params RunParams, printer
 		}
 	}
 
-	printer.StepInfo(fmt.Sprintf("dummy-playback: served result %d/%d (%s)", playlist.Current, len(playlist.Results), entryName))
+	if replay {
+		printer.StepInfo(fmt.Sprintf("dummy-playback: served result %d/%d (%s) again for %s; position unchanged", position, len(playlist.Results), entryName, claimKey))
+		return 0, nil
+	}
+
+	printer.StepInfo(fmt.Sprintf("dummy-playback: served result %d/%d (%s)", position, len(playlist.Results), entryName))
 
 	playlist.Current++
 	if err := r.advancePlaylist(playlistPath, playlist); err != nil {
 		printer.StepWarn(fmt.Sprintf("dummy-playback: failed to advance playlist: %v", err))
 	}
 	if !commentRef.isZero() {
-		if err := updatePlaybackComment(ctx, params.ForgeClient, commentRef, playlist.Current); err != nil {
+		state.current = playlist.Current
+		if claimKey != "" {
+			state.served = append(state.served, playbackServed{key: claimKey, position: position})
+		}
+		if err := updatePlaybackComment(ctx, params.ForgeClient, commentRef, state); err != nil {
 			printer.StepWarn(fmt.Sprintf("dummy-playback: failed to update tracking comment: %v", err))
 		}
 	}
@@ -580,42 +609,149 @@ func (ref playbackCommentRef) isZero() bool {
 	return ref == playbackCommentRef{}
 }
 
-func readPlaybackComment(ctx context.Context, fullsendDir string, client forge.Client) (int, playbackCommentRef, bool) {
+const (
+	playbackCurrentPrefix = "playback-current: "
+	playbackServedPrefix  = "playback-served: "
+)
+
+// playbackState is the content of the tracking comment. The first line,
+// "playback-current: N", is the next playlist position to serve. Each
+// following "playback-served: <key> <position>" line records the
+// position already served to the run identified by key (see
+// playbackClaimKey), so a repeat of that run is served the same entry
+// again instead of taking the next one. A comment holding only the
+// first line (as created by the playback install hooks) is valid.
+//
+// The forge has no compare-and-swap on comments, so the read-modify-write
+// in Run is not atomic. Two runs that read the same position at the same
+// time are served the same entry and both write the same next position,
+// though the later write can drop a served line the earlier one added. A
+// run that repeats a served one writes nothing, so it cannot clobber a
+// concurrent writer.
+type playbackState struct {
+	current int
+	served  []playbackServed
+}
+
+type playbackServed struct {
+	key      string
+	position int
+}
+
+// servedPosition returns the position recorded for key. An empty key
+// never matches.
+func (s playbackState) servedPosition(key string) (int, bool) {
+	if key == "" {
+		return 0, false
+	}
+	for _, e := range s.served {
+		if e.key == key {
+			return e.position, true
+		}
+	}
+	return 0, false
+}
+
+// body renders s as tracking-comment text. Without served entries it is
+// exactly "playback-current: N".
+func (s playbackState) body() string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s%d", playbackCurrentPrefix, s.current)
+	for _, e := range s.served {
+		fmt.Fprintf(&b, "\n%s%s %d", playbackServedPrefix, e.key, e.position)
+	}
+	return b.String()
+}
+
+// playbackClaimKeyRe bounds a claim key to the characters agent names and
+// commit SHAs use, so a key can never break the line-based comment format.
+var playbackClaimKeyRe = regexp.MustCompile(`^[A-Za-z0-9._-]+@[A-Za-z0-9]+$`)
+
+// playbackClaimKey identifies a run for idempotent serving: the agent name
+// plus the pull request head SHA the run was dispatched for
+// (PR_HEAD_SHA, from the triggering event). Two runs of the same agent on
+// the same head are repeats of one stage; the review after a fix runs on
+// the fix's new head, so it gets a key of its own. Runs without a head SHA
+// (e.g. triage and code, which are dispatched from issue events) get an
+// empty key and are served by position alone.
+func playbackClaimKey(agent, headSHA string) string {
+	agent = strings.TrimSpace(agent)
+	headSHA = strings.TrimSpace(headSHA)
+	if agent == "" || headSHA == "" {
+		return ""
+	}
+	key := agent + "@" + headSHA
+	if !playbackClaimKeyRe.MatchString(key) {
+		return ""
+	}
+	return key
+}
+
+// parsePlaybackState parses tracking-comment text. The first line must be
+// a valid "playback-current: N" with N >= 1. Malformed or unknown later
+// lines are skipped rather than rejecting the comment, which would drop
+// the runtime back to its local playlist position.
+func parsePlaybackState(body string) (playbackState, bool) {
+	lines := strings.Split(strings.TrimSpace(body), "\n")
+	first := strings.TrimSpace(lines[0])
+	if !strings.HasPrefix(first, playbackCurrentPrefix) {
+		return playbackState{}, false
+	}
+	val, err := strconv.Atoi(strings.TrimPrefix(first, playbackCurrentPrefix))
+	if err != nil || val < 1 {
+		return playbackState{}, false
+	}
+	state := playbackState{current: val}
+	for _, line := range lines[1:] {
+		rest, ok := strings.CutPrefix(strings.TrimSpace(line), playbackServedPrefix)
+		if !ok {
+			continue
+		}
+		key, posStr, ok := strings.Cut(rest, " ")
+		if !ok || !playbackClaimKeyRe.MatchString(key) {
+			continue
+		}
+		pos, err := strconv.Atoi(posStr)
+		if err != nil || pos < 1 {
+			continue
+		}
+		if _, dup := state.servedPosition(key); dup {
+			continue
+		}
+		state.served = append(state.served, playbackServed{key: key, position: pos})
+	}
+	return state, true
+}
+
+func readPlaybackComment(ctx context.Context, fullsendDir string, client forge.Client) (playbackState, playbackCommentRef, bool) {
 	data, err := os.ReadFile(filepath.Join(fullsendDir, playbackCommentFile))
 	if err != nil {
-		return 0, playbackCommentRef{}, false
+		return playbackState{}, playbackCommentRef{}, false
 	}
 	ref, ok := parsePlaybackCommentRef(string(data))
 	if !ok || client == nil {
-		return 0, playbackCommentRef{}, false
+		return playbackState{}, playbackCommentRef{}, false
 	}
 	apiCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	comment, err := fetchPlaybackComment(apiCtx, client, ref)
 	if err != nil {
-		return 0, playbackCommentRef{}, false
+		return playbackState{}, playbackCommentRef{}, false
 	}
-	body := strings.TrimSpace(comment.Body)
-	if !strings.HasPrefix(body, "playback-current: ") {
-		return 0, playbackCommentRef{}, false
+	state, ok := parsePlaybackState(comment.Body)
+	if !ok {
+		return playbackState{}, playbackCommentRef{}, false
 	}
-	val, err := strconv.Atoi(strings.TrimPrefix(body, "playback-current: "))
-	if err != nil {
-		return 0, playbackCommentRef{}, false
-	}
-	if val < 1 {
-		return 0, playbackCommentRef{}, false
-	}
-	return val, ref, true
+	return state, ref, true
 }
 
-func updatePlaybackComment(ctx context.Context, client forge.Client, ref playbackCommentRef, newValue int) error {
+func updatePlaybackComment(ctx context.Context, client forge.Client, ref playbackCommentRef, state playbackState) error {
 	if client == nil {
 		return fmt.Errorf("updating playback comment: no forge client available")
 	}
 	apiCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	body := fmt.Sprintf("playback-current: %d", newValue)
+	body := state.body()
 	if err := updatePlaybackCommentBody(apiCtx, client, ref, body); err != nil {
 		return fmt.Errorf("updating playback comment: %w", err)
 	}
