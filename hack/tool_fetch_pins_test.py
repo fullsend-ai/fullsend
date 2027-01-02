@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
-CHECKED_FILES = [ROOT / ".pre-commit-config.yaml", ROOT / "Makefile"]
+CHECKED_FILES = [ROOT / ".pre-commit-config.yaml", ROOT / "Makefile", ROOT / "hack/script-test.mk"]
 
 
 def hook_pattern() -> re.Pattern[str]:

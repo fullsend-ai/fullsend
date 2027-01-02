@@ -394,16 +394,16 @@ fi
 cat > "${SHIMS}/make" <<'SHIM'
 #!/usr/bin/env bash
 echo "suite a ok"
-echo "make: [Makefile:1: script-test] Error 1 (ignored)"
+echo "make[1]: [hack/script-test.mk:1: script-test] Error 1 (ignored)"
 echo "suite b: 2 cases (ignored) by filter"
 echo "suite c ok"
-echo "make: [Makefile:3: script-test] Error 1 (ignored)"
+echo "make[1]: [hack/script-test.mk:3: script-test] Error 1 (ignored)"
 echo "make[1]: [sub.mk:9: inner] Error 2 (ignored)"
 # GNU make 4.3's line when a recipe's own shell is killed by a signal.
-echo "make: [Makefile:5: script-test] Killed (ignored)"
+echo "make[1]: [hack/script-test.mk:5: script-test] Killed (ignored)"
 # A suite whose output lacks a trailing newline: make's line follows it directly.
 printf 'suite d: FAIL'
-echo "make: [Makefile:7: script-test] Error 1 (ignored)"
+echo "make[1]: [hack/script-test.mk:7: script-test] Error 1 (ignored)"
 exit 0
 SHIM
 chmod +x "${SHIMS}/make"
@@ -429,6 +429,20 @@ if [ "${RC}" -ne 0 ] && grep -q 'script-test: make did not run' <<< "${OUT}"; th
   pass "script-test fails when make itself cannot run"
 else
   fail "script-test with broken make must FAIL: rc=${RC} out=${OUT}"
+fi
+
+cat > "${SHIMS}/make" <<'SHIM'
+#!/usr/bin/env bash
+echo "make[1]: hack/script-test.mk: No such file or directory"
+echo "make: [Makefile:190: script-test] Error 2 (ignored)"
+exit 0
+SHIM
+PATH="${SHIMS}:${PATH}" STUB_EXEC=1 run_ci_local "${PODMAN}" script-test
+if [ "${RC}" -ne 0 ] && grep -q 'script-test: make did not run' <<< "${OUT}" &&
+  ! grep -q 'suite(s) failed' <<< "${OUT}"; then
+  pass "script-test reports a missing list as a make failure"
+else
+  fail "script-test with missing list must FAIL: rc=${RC} out=${OUT}"
 fi
 
 printf '#!/usr/bin/env bash\necho "main.go:3:1: expected declaration" >&2\nexit 2\n' > "${SHIMS}/gofmt"
