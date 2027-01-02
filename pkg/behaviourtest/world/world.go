@@ -3,6 +3,7 @@ package world
 import (
 	"context"
 	"net/http/httptest"
+	"path"
 	"path/filepath"
 	"time"
 
@@ -249,6 +250,14 @@ type World struct {
 	// does not inherit custom agent entries from the previous lessee.
 	AgentsOverridden bool
 	AgentsOriginal   []config.AgentEntry
+
+	// UseCommittedFiles allows built-in config steps to reuse scenario writes.
+	// Keep it off when external steps may write directly to the forge.
+	UseCommittedFiles bool
+
+	// committedFiles holds what this scenario last committed to each file.
+	// See RememberCommittedFile.
+	committedFiles map[string][]byte
 
 	// GatewayConfigOverridden records that this scenario committed an
 	// inference.gateway block into .fullsend/config.yaml;
@@ -647,4 +656,34 @@ func (w *World) BehaviourScriptPath() string {
 type VaultSecret struct {
 	Value string
 	Path  string
+}
+
+// RememberCommittedFile records what the scenario just committed to a file on
+// the default branch of owner/repo. When UseCommittedFiles is enabled,
+// built-in config steps build on that version, since a forge can serve
+// an older one right after a commit. Custom suites can opt in when every
+// writer records its successful commits.
+func (w *World) RememberCommittedFile(owner, repo, file string, content []byte) {
+	if w.committedFiles == nil {
+		w.committedFiles = map[string][]byte{}
+	}
+	w.committedFiles[committedFileKey(owner, repo, file)] = content
+}
+
+// CommittedFile returns what the scenario last committed to a file, and false
+// when it has not committed that file.
+func (w *World) CommittedFile(owner, repo, file string) ([]byte, bool) {
+	content, ok := w.committedFiles[committedFileKey(owner, repo, file)]
+	return content, ok
+}
+
+// ForgetCommittedFiles drops every remembered file, so the next read asks the
+// forge again. The suite calls it before each scenario.
+func (w *World) ForgetCommittedFiles() {
+	w.committedFiles = nil
+}
+
+// committedFileKey spells a file one way, however the caller joined its path.
+func committedFileKey(owner, repo, file string) string {
+	return owner + "/" + repo + "/" + path.Clean(filepath.ToSlash(file))
 }

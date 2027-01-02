@@ -625,7 +625,9 @@ make behaviour-test-unit
 
 The suite runs scenarios in parallel by default. The default concurrency
 equals the slots per org (12), not the total pool capacity, and
-`GODOG_CONCURRENCY` overrides it. Each scenario gets its own `World` clone
+`GODOG_CONCURRENCY` overrides it. Features with a long scenario start first
+(`slowFirst` in [`paths_test.go`](../../../e2e/behaviour/paths_test.go)). Each
+scenario gets its own `World` clone
 and leases a unique `(org, test-repo-NN)` slot from the pool, so no
 cross-scenario state is shared. The `behaviour-test` Make target includes `-race` to catch
 data races under concurrent execution.
@@ -2305,6 +2307,17 @@ suiteRunner := godog.TestSuite{
 **`scm.Driver.EnsureLabel` addition (breaking change):** The `scm.Driver` interface now includes `EnsureLabel(ctx, owner, repo, name string) error`, which creates a repository label and returns nil when the label already exists. The `the label "<label>" exists` step uses it instead of opening a throwaway issue that carries the label, because that issue's `issues.labeled` event started a real harness run that a later step counted ([#9350](https://github.com/fullsend-ai/fullsend/issues/9350)). The GitHub and GitLab reference implementations pass through to the new `forge.Client.EnsureLabel` method. This widens the required method set, so external `scm.Driver` implementations must add this method when upgrading past this release or they will no longer satisfy the interface.
 
 **`ci.RunLister` optional interface:** `ListRecentRuns(ctx, owner, repo string, limit int) ([]forge.WorkflowRun, error)` lists a repository's most recent workflow runs across all workflows. Failure log collection uses it to find runs that no step resolved. It is a separate interface, not a `ci.Driver` method, so external `ci.Driver` implementations keep compiling. Without it, failed scenarios still get a failure summary but only the run a step resolved has its logs collected. The GitHub Actions and GitLab CI reference drivers implement it.
+
+**`scm.FilesCommitter` optional interface and `scm.CommitFiles`:** `CommitFiles(ctx, owner, repo, message string, files []forge.TreeFile) error` commits several files to the default branch in one commit. The custom harness steps call it through `scm.CommitFiles`. It is a separate interface, not an `scm.Driver` method, so external `scm.Driver` implementations keep compiling. Without it, `scm.CommitFiles` makes one commit per file. When a path is listed twice, the last file wins on every driver. The GitHub and GitLab reference drivers implement it.
+
+**Config reads in custom suites.** The default World reads from the forge
+so a direct write by a custom step stays visible. The built-in runners set
+`world.World.UseCommittedFiles` to reuse each scenario's latest committed
+config while the forge catches up. A custom suite can opt in if every writer
+of `.fullsend/config.yaml` and `.fullsend/config.base.yaml` calls
+`RememberCommittedFile(owner, repo, file, content)` after each successful
+commit. `CommittedFile` returns the stored content and `ForgetCommittedFiles`
+clears it between scenarios.
 
 **`world.World.MintProbe` addition:** The new `MintProbe *world.MintProbe` field (with the `world.MintProbe` and `world.MintProbeResult` types) holds the state of the [GitHub mint scope scenarios](#github-mint-scope-scenarios). It is a non-breaking addition. The mint probe steps need a CI driver that implements the optional `ci.RunLister` interface, as the GitHub Actions driver does.
 

@@ -228,7 +228,7 @@ func commitInferenceGateway(w *world.World, gateway map[string]any) error {
 		return fmt.Errorf("no repo configured; call 'Given the enrolled test repository' before configuring the inference gateway")
 	}
 	cfgPath := filepath.Join(".fullsend", "config.yaml")
-	original, err := w.SCM.GetFileContent(context.Background(), w.Org, w.RepoName, cfgPath)
+	original, err := readRepoFile(context.Background(), w, cfgPath)
 	if err != nil {
 		return fmt.Errorf("reading config: %w", err)
 	}
@@ -241,7 +241,7 @@ func commitInferenceGateway(w *world.World, gateway map[string]any) error {
 		w.GatewayConfigOriginal = original
 		w.GatewayConfigOverridden = true
 	}
-	if err := w.SCM.CommitFile(context.Background(), w.Org, w.RepoName, cfgPath, "behaviour: configure test inference gateway", merged); err != nil {
+	if err := commitRepoFile(context.Background(), w, cfgPath, "behaviour: configure test inference gateway", merged); err != nil {
 		return fmt.Errorf("updating config: %w", err)
 	}
 	return nil
@@ -280,7 +280,7 @@ func restoreGatewayConfig(ctx context.Context, w *world.World) error {
 		return nil
 	}
 	cfgPath := filepath.Join(".fullsend", "config.yaml")
-	if err := w.SCM.CommitFile(mutationCtx(ctx, w), w.Org, w.RepoName, cfgPath, "behaviour: restore config after inference gateway scenario", w.GatewayConfigOriginal); err != nil {
+	if err := commitRepoFile(mutationCtx(ctx, w), w, cfgPath, "behaviour: restore config after inference gateway scenario", w.GatewayConfigOriginal); err != nil {
 		// Keep the original so a cleanupRetry attempt can commit it again.
 		return err
 	}

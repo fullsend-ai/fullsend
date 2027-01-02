@@ -63,9 +63,7 @@ func resolveActorLogin(w *world.World, actor string) (string, error) {
 }
 
 func commitFile(w *world.World, path, message, content string) error {
-	if err := w.SCM.CommitFile(context.Background(),
-		w.Org, w.RepoName,
-		path, message, []byte(content)); err != nil {
+	if err := commitRepoFile(context.Background(), w, path, message, []byte(content)); err != nil {
 		return fmt.Errorf("committing %s: %w", path, err)
 	}
 	return nil
@@ -116,8 +114,7 @@ func givenOwnersAliasesFile(w *world.World, alias, actor string) error {
 
 func givenOwnersAuthEnabled(w *world.World) error {
 	cfgPath := filepath.Join(".fullsend", "config.yaml")
-	cfgData, err := w.SCM.GetFileContent(context.Background(),
-		w.Org, w.RepoName, cfgPath)
+	cfgData, err := readRepoFile(context.Background(), w, cfgPath)
 	if err != nil {
 		return fmt.Errorf("reading config: %w", err)
 	}
@@ -130,10 +127,7 @@ func givenOwnersAuthEnabled(w *world.World) error {
 	if err != nil {
 		return err
 	}
-	if err := w.SCM.CommitFile(context.Background(),
-		w.Org, w.RepoName,
-		cfgPath, "behaviour: enable OWNERS authorization",
-		merged); err != nil {
+	if err := commitRepoFile(context.Background(), w, cfgPath, "behaviour: enable OWNERS authorization", merged); err != nil {
 		return fmt.Errorf("updating config: %w", err)
 	}
 	w.OwnersAuthActivated = true
@@ -270,8 +264,7 @@ func waitForDispatchRun(w *world.World) (*forge.WorkflowRun, error) {
 // at the cleanup ceiling instead of holding the After hook.
 func disableOwnersAuth(ctx context.Context, w *world.World) error {
 	cfgPath := filepath.Join(".fullsend", "config.yaml")
-	cfgData, err := w.SCM.GetFileContent(ctx,
-		w.Org, w.RepoName, cfgPath)
+	cfgData, err := readRepoFile(ctx, w, cfgPath)
 	if err != nil {
 		return fmt.Errorf("reading config: %w", err)
 	}
@@ -301,11 +294,11 @@ func cleanupOwnersAuth(ctx context.Context, w *world.World) {
 	}{
 		{"disable OWNERS auth", func() error { return disableOwnersAuth(ctx, w) }},
 		{"clear OWNERS file", func() error {
-			return w.SCM.CommitFile(mctx, owner, repo, "OWNERS",
+			return commitFileTo(mctx, w, owner, repo, "OWNERS",
 				"behaviour: clear OWNERS file", []byte("approvers: []\nreviewers: []\n"))
 		}},
 		{"clear OWNERS_ALIASES file", func() error {
-			return w.SCM.CommitFile(mctx, owner, repo, "OWNERS_ALIASES",
+			return commitFileTo(mctx, w, owner, repo, "OWNERS_ALIASES",
 				"behaviour: clear OWNERS_ALIASES file", []byte("aliases: {}\n"))
 		}},
 	}

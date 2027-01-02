@@ -167,7 +167,7 @@ func commitVerified(ctx context.Context, w *world.World, path, message string, c
 	if err := verifyLease(ctx, w); err != nil {
 		return err
 	}
-	return w.SCM.CommitFile(mutationCtx(ctx, w), w.Org, w.RepoName, path, message, content)
+	return commitRepoFile(mutationCtx(ctx, w), w, path, message, content)
 }
 
 // guardedCleanupRetry is cleanupRetry for a name-based mutation: every

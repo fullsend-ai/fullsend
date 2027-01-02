@@ -205,6 +205,7 @@ func TestResetScenarioWorld_ClearsSharedState(t *testing.T) {
 		BotRoleProbe:               &world.BotRoleProbe{Forge: "github"},
 		SandboxDNSPreflightFailed:  true,
 	}
+	w.RememberCommittedFile("org", "repo", ".fullsend/config.yaml", []byte("runtime: dummy\n"))
 	resetScenarioWorld(w)
 	assert.False(t, w.SandboxDNSPreflightFailed)
 	assert.Nil(t, w.MintProbe)
@@ -229,6 +230,8 @@ func TestResetScenarioWorld_ClearsSharedState(t *testing.T) {
 	assert.Nil(t, w.AllowedResourcesOriginal)
 	assert.False(t, w.AgentsOverridden)
 	assert.Nil(t, w.AgentsOriginal)
+	_, remembered := w.CommittedFile("org", "repo", ".fullsend/config.yaml")
+	assert.False(t, remembered)
 	assert.False(t, w.GatewayConfigOverridden)
 	assert.Nil(t, w.GatewayConfigOriginal)
 	assert.Nil(t, w.PlaybackEntries)

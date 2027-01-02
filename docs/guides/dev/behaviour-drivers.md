@@ -127,7 +127,9 @@ Each stub error is a `*drivers.NotImplementedError` (package `pkg/behaviourtest/
    `<pr_head_sha>` placeholder need it. If your forge can minimize
    comments, also implement `scm.CommentMinimizedReader`
    (`ListCommentMinimizedStates`). The minimized-comment assertion steps
-   require it.
+   require it. If it can commit several files at once, implement
+   `scm.FilesCommitter` (`CommitFiles`) too. Without it, `scm.CommitFiles`
+   makes one commit per file, which is slower and costs more API requests.
 2. Register the driver in `behaviourtest.RunSuite` when `BEHAVIOUR_SCM=<vendor>`.
 3. Document the env var value here.
 4. Add `@skip:<vendor>` tags on scenarios that cannot run until the driver is complete.
@@ -190,6 +192,15 @@ Use `forge.Client` for operations it already exposes; add REST helpers inside th
 Steps must **not** import forge-specific packages (`internal/forge/github`, `internal/forge/gitlab`) directly — only drivers. This keeps scenarios vendor-agnostic.
 
 Steps use `w.Org` and `w.RepoName` (the allocated repo name) plus per-repo constants from the `install` package (`PerRepoTriageWorkflow`, `PerRepoAgentWorkflow`, `PerRepoAgentArtifact`) for workflow and artifact paths.
+
+The built-in behaviour and playback runners enable
+`world.World.UseCommittedFiles`. Their steps commit through the helpers in
+`steps/repo_files.go` and reuse their latest writes when updating config.
+This preserves changes while a forge still serves an older revision.
+
+Custom suites read config from the forge by default. Opt in only if every
+step that writes `.fullsend/config.yaml` or `.fullsend/config.base.yaml`
+calls `World.RememberCommittedFile` after each successful write.
 
 ## Testing drivers
 

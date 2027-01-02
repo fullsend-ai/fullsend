@@ -477,7 +477,7 @@ func CleanupScenario(ctx context.Context, w *world.World) {
 		} else {
 			if err := guardedCleanupRetry(ctx, w, "clear dummy script", func() error {
 				empty := []byte("ops: []\n")
-				return w.SCM.CommitFile(mctx, w.Org, w.RepoName, w.BehaviourScriptPath(), "behaviour: clear dummy agent script", empty)
+				return commitRepoFile(mctx, w, w.BehaviourScriptPath(), "behaviour: clear dummy agent script", empty)
 			}); err != nil {
 				worldLogf(w, "behaviour cleanup: clear dummy script: %v", err)
 			}

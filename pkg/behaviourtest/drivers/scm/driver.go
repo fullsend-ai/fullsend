@@ -2,6 +2,7 @@ package scm
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/fullsend-ai/fullsend/internal/forge"
 )
@@ -120,4 +121,51 @@ type PullRequestHeadSHAReader interface {
 // forges that can minimize a comment implement it.
 type CommentMinimizedReader interface {
 	ListCommentMinimizedStates(ctx context.Context, owner, repo string, number int) (map[string]bool, error)
+}
+
+// FilesCommitter is an optional extension of Driver that commits several
+// files to the default branch in one commit. It is separate so external
+// Driver implementations keep compiling; use CommitFiles to call it.
+type FilesCommitter interface {
+	CommitFiles(ctx context.Context, owner, repo, message string, files []forge.TreeFile) error
+}
+
+// CommitFiles commits files in one commit when d can, and one by one, in
+// order, otherwise. On GitHub each commit costs four core API reads whatever
+// its size, so a scenario's setup files should share one. CommitFile writes
+// plain content only, so a driver that needs it refuses any other file before
+// it commits the first. When a path is listed twice, the last file wins on
+// every driver, as if each file were its own commit.
+func CommitFiles(ctx context.Context, d Driver, owner, repo, message string, files []forge.TreeFile) error {
+	files = lastPerPath(files)
+	if fc, ok := d.(FilesCommitter); ok {
+		return fc.CommitFiles(ctx, owner, repo, message, files)
+	}
+	for _, f := range files {
+		if f.LocalPath != "" || f.Delete || (f.Mode != "" && f.Mode != "100644") {
+			return fmt.Errorf("%s: %T cannot commit a file from disk, a deletion or a file mode", f.Path, d)
+		}
+	}
+	for _, f := range files {
+		if err := d.CommitFile(ctx, owner, repo, f.Path, message, f.Content); err != nil {
+			return fmt.Errorf("%s: %w", f.Path, err)
+		}
+	}
+	return nil
+}
+
+// lastPerPath keeps only the last file for each path. The GitHub client would
+// send both in one mutation, and the GitLab client would keep the first.
+func lastPerPath(files []forge.TreeFile) []forge.TreeFile {
+	last := make(map[string]int, len(files))
+	for i, f := range files {
+		last[f.Path] = i
+	}
+	kept := make([]forge.TreeFile, 0, len(last))
+	for i, f := range files {
+		if last[f.Path] == i {
+			kept = append(kept, f)
+		}
+	}
+	return kept
 }

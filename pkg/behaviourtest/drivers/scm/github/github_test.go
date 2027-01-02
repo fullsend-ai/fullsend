@@ -9,6 +9,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/fullsend-ai/fullsend/internal/forge"
+	"github.com/fullsend-ai/fullsend/pkg/behaviourtest/drivers/scm"
 )
 
 func TestCreateFork(t *testing.T) {
@@ -758,4 +759,14 @@ func TestListOpenIssues(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, issues, 1)
 	assert.Equal(t, 1, issues[0].Number)
+}
+
+func TestCommitFiles_OneCommit(t *testing.T) {
+	fc := forge.NewFakeClient()
+	d := New(fc)
+	require.Implements(t, (*scm.FilesCommitter)(nil), d)
+	files := []forge.TreeFile{{Path: "a", Content: []byte("1"), Mode: "100644"}, {Path: "b", Content: []byte("2"), Mode: "100644"}}
+	require.NoError(t, scm.CommitFiles(context.Background(), d, "org", "repo", "msg", files))
+	require.Len(t, fc.CommittedFiles, 1)
+	assert.Equal(t, files, fc.CommittedFiles[0].Files)
 }

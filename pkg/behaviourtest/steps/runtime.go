@@ -115,7 +115,7 @@ func givenRepositoryRuntime(w *world.World, name string) error {
 	if err != nil {
 		return err
 	}
-	if err := w.SCM.CommitFile(context.Background(), w.Org, w.RepoName, cfgPath, "behaviour: select runtime "+name, merged); err != nil {
+	if err := commitRepoFile(context.Background(), w, cfgPath, "behaviour: select runtime "+name, merged); err != nil {
 		return fmt.Errorf("updating config: %w", err)
 	}
 	w.RuntimeOverridden = true
@@ -170,7 +170,7 @@ func givenRuntimeAgent(w *world.World, name, doc string) error {
 		return expandErr
 	}
 	agentPath := filepath.Join(".fullsend", "agents", name+".md")
-	if err := w.SCM.CommitFile(context.Background(), w.Org, w.RepoName, agentPath, "behaviour: define agent "+name, []byte(body+"\n")); err != nil {
+	if err := commitRepoFile(context.Background(), w, agentPath, "behaviour: define agent "+name, []byte(body+"\n")); err != nil {
 		return fmt.Errorf("committing agent %s: %w", agentPath, err)
 	}
 	return nil
@@ -182,7 +182,7 @@ func givenRuntimeAgent(w *world.World, name, doc string) error {
 // read is cut at the cleanup ceiling instead of holding the After
 // hook, while step-time callers pass context.Background().
 func readPerRepoConfig(ctx context.Context, w *world.World, cfgPath string) (config.PerRepoConfigWriter, error) {
-	cfgData, err := w.SCM.GetFileContent(ctx, w.Org, w.RepoName, cfgPath)
+	cfgData, err := readRepoFile(ctx, w, cfgPath)
 	if err != nil {
 		return nil, fmt.Errorf("reading config: %w", err)
 	}
@@ -263,7 +263,7 @@ func givenRepositoryAgentSettings(w *world.World, doc string) error {
 	if err != nil {
 		return err
 	}
-	if err := w.SCM.CommitFile(context.Background(), w.Org, w.RepoName, cfgPath, "behaviour: set agent settings", merged); err != nil {
+	if err := commitRepoFile(context.Background(), w, cfgPath, "behaviour: set agent settings", merged); err != nil {
 		return fmt.Errorf("updating config: %w", err)
 	}
 	return nil

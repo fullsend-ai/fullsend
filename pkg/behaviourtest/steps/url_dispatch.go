@@ -70,7 +70,7 @@ func givenRepositoryAllowsRemoteResources(w *world.World, prefix string) error {
 	if err != nil {
 		return err
 	}
-	if err := w.SCM.CommitFile(context.Background(), w.Org, w.RepoName, cfgPath, fmt.Sprintf("behaviour: allow remote resources from %s", prefix), merged); err != nil {
+	if err := commitRepoFile(context.Background(), w, cfgPath, fmt.Sprintf("behaviour: allow remote resources from %s", prefix), merged); err != nil {
 		return fmt.Errorf("updating config: %w", err)
 	}
 	return nil
@@ -96,7 +96,7 @@ func snapshotAllowedResources(w *world.World) error {
 		return nil // already snapshotted this scenario
 	}
 	cfgPath := path.Join(".fullsend", "config.yaml")
-	cfgData, err := w.SCM.GetFileContent(context.Background(), w.Org, w.RepoName, cfgPath)
+	cfgData, err := readRepoFile(context.Background(), w, cfgPath)
 	if err != nil {
 		return fmt.Errorf("reading config for allowlist snapshot: %w", err)
 	}
@@ -117,15 +117,14 @@ func snapshotAllowedResources(w *world.World) error {
 // multiple harness steps in the same scenario do not overwrite the
 // original value with an already-modified copy.
 //
-// Called before any cfg.SetAgents() call (dispatch.go, url_dispatch.go,
-// base_dispatch.go). CleanupScenario uses the snapshot to restore the
-// original agents when the scenario is done.
+// Every step calls it before cfg.SetAgents(). CleanupScenario uses the
+// snapshot to restore the original agents when the scenario is done.
 func snapshotAgents(w *world.World) error {
 	if w.AgentsOverridden {
 		return nil // already snapshotted this scenario
 	}
 	cfgPath := path.Join(".fullsend", "config.yaml")
-	cfgData, err := w.SCM.GetFileContent(context.Background(), w.Org, w.RepoName, cfgPath)
+	cfgData, err := readRepoFile(context.Background(), w, cfgPath)
 	if err != nil {
 		return fmt.Errorf("reading config for agents snapshot: %w", err)
 	}
@@ -152,7 +151,7 @@ func RestoreAllowedResources(ctx context.Context, w *world.World) error {
 		return fmt.Errorf("no repo configured; call 'Given the enrolled test repository' before allowlist operations")
 	}
 	cfgPath := path.Join(".fullsend", "config.yaml")
-	cfgData, err := w.SCM.GetFileContent(ctx, w.Org, w.RepoName, cfgPath)
+	cfgData, err := readRepoFile(ctx, w, cfgPath)
 	if err != nil {
 		return fmt.Errorf("reading config: %w", err)
 	}
@@ -181,7 +180,7 @@ func RestoreAgents(ctx context.Context, w *world.World) error {
 		return fmt.Errorf("no repo configured; call 'Given the enrolled test repository' before agent operations")
 	}
 	cfgPath := path.Join(".fullsend", "config.yaml")
-	cfgData, err := w.SCM.GetFileContent(ctx, w.Org, w.RepoName, cfgPath)
+	cfgData, err := readRepoFile(ctx, w, cfgPath)
 	if err != nil {
 		return fmt.Errorf("reading config: %w", err)
 	}
@@ -288,7 +287,7 @@ func givenURLSourcedCustomHarness(w *world.World, name, doc string, opts urlHarn
 	harnessPath := path.Join("harness", name+".yaml")
 	content := []byte(doc)
 	ctx := context.Background()
-	if err := w.SCM.CommitFile(ctx, hostOwner, hostRepo, harnessPath, fmt.Sprintf("behaviour: add URL harness %s", name), content); err != nil {
+	if err := commitFileTo(ctx, w, hostOwner, hostRepo, harnessPath, fmt.Sprintf("behaviour: add URL harness %s", name), content); err != nil {
 		return fmt.Errorf("committing harness to hosting repo: %w", err)
 	}
 
@@ -365,10 +364,8 @@ func givenURLSourcedCustomHarness(w *world.World, name, doc string, opts urlHarn
 
 	// Update config.yaml on the enrolled test repo: register agent with URL
 	// source and update allowlist.
-	cfgOwner := w.Org
-	cfgRepo := w.RepoName
 	cfgPath := path.Join(".fullsend", "config.yaml")
-	cfgData, err := w.SCM.GetFileContent(ctx, cfgOwner, cfgRepo, cfgPath)
+	cfgData, err := readRepoFile(ctx, w, cfgPath)
 	if err != nil {
 		return fmt.Errorf("reading config: %w", err)
 	}
@@ -406,7 +403,7 @@ func givenURLSourcedCustomHarness(w *world.World, name, doc string, opts urlHarn
 	if err != nil {
 		return err
 	}
-	if err := w.SCM.CommitFile(ctx, cfgOwner, cfgRepo, cfgPath, fmt.Sprintf("behaviour: register URL harness %s", name), merged); err != nil {
+	if err := commitRepoFile(ctx, w, cfgPath, fmt.Sprintf("behaviour: register URL harness %s", name), merged); err != nil {
 		return fmt.Errorf("updating config: %w", err)
 	}
 	return nil
@@ -437,7 +434,7 @@ func commitRelativeResources(ctx context.Context, w *world.World, owner, repo, h
 
 	// Commit relative agent file if specified.
 	if h.Agent != "" && !strings.HasPrefix(h.Agent, "/") && !strings.HasPrefix(h.Agent, "https://") {
-		if err := w.SCM.CommitFile(ctx, owner, repo, h.Agent,
+		if err := commitFileTo(ctx, w, owner, repo, h.Agent,
 			fmt.Sprintf("behaviour: add agent resource for %s", harnessName),
 			[]byte(minimalAgentContent)); err != nil {
 			return nil, fmt.Errorf("committing agent resource %s: %w", h.Agent, err)
@@ -448,7 +445,7 @@ func commitRelativeResources(ctx context.Context, w *world.World, owner, repo, h
 	// Commit relative policy file if specified.
 	if h.Policy != "" && !strings.HasPrefix(h.Policy, "/") && !strings.HasPrefix(h.Policy, "https://") {
 		policy := agentnew.BasePolicy()
-		if err := w.SCM.CommitFile(ctx, owner, repo, h.Policy,
+		if err := commitFileTo(ctx, w, owner, repo, h.Policy,
 			fmt.Sprintf("behaviour: add policy resource for %s", harnessName),
 			policy); err != nil {
 			return nil, fmt.Errorf("committing policy resource %s: %w", h.Policy, err)

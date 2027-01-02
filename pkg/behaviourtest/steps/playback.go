@@ -190,7 +190,7 @@ func commitPlaylist(w *world.World, root, fixturesRoot string) error {
 	if err != nil {
 		return fmt.Errorf("marshaling playlist: %w", err)
 	}
-	if err := w.SCM.CommitFile(context.Background(), w.RepoOwner, w.RepoName,
+	if err := commitFileTo(context.Background(), w, w.RepoOwner, w.RepoName,
 		playlistRepoPath, "behaviour: commit playback playlist", data); err != nil {
 		return fmt.Errorf("committing playlist: %w", err)
 	}
@@ -297,7 +297,7 @@ func commitDirTree(w *world.World, localDir, repoPrefix string) error {
 			return err
 		}
 		dest := filepath.Join(repoPrefix, rel)
-		return w.SCM.CommitFile(ctx, w.RepoOwner, w.RepoName, dest,
+		return commitFileTo(ctx, w, w.RepoOwner, w.RepoName, dest,
 			fmt.Sprintf("behaviour: add fixture %s", dest), content)
 	})
 }
