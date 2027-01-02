@@ -69,11 +69,15 @@ func TestOpenCodeNativeHooks(t *testing.T) {
 	}
 }
 
+// openCodeHookProbeDeadline bounds one scenario so a hung OpenCode process
+// still fails the test. Passing scenarios have taken up to about 5.4 s on
+// arm64 CI runners, so the deadlines leave several times that as headroom
+// for slow runners (#10785).
 func openCodeHookProbeDeadline(scenario string) time.Duration {
 	if scenario == "repo-config-isolation" || scenario == "init-failure" || scenario == "load-failure" {
-		return 10 * time.Second
+		return 30 * time.Second
 	}
-	return 6 * time.Second
+	return 20 * time.Second
 }
 
 type openCodeProbeEvent struct {
