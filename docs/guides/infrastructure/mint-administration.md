@@ -860,9 +860,10 @@ fullsend mint deploy --platform cloudflare --custom-domain "mint.fullsend.sh" --
 ```
 
 In the manual **Deploy Mint** GitHub Actions workflow, `waf` defaults to
-`preserve`, which leaves the selected hostname's rules unchanged. Choose
-`reconcile` to pass `--waf`, or `remove` to pass `--no-waf`. Automatic
-promotion and direct CLI calls without either flag also preserve WAF state.
+`reconcile`, which passes `--waf` for the selected hostname. Choose `preserve`
+to leave its rules unchanged, or `remove` to pass `--no-waf`. Automatic
+promotions to production always pass `--waf`. Direct CLI calls without either
+flag still preserve WAF state.
 
 The workflow's `CLOUDFLARE_API_TOKEN` must include Zone → Zone WAF → Edit for
 the `fullsend.sh` zone. The workflow installs the pinned `cf` CLI before it

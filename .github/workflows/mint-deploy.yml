@@ -1,5 +1,6 @@
 # Deploys the public mint Worker only after the live STAGE behaviour suite
-# passes. Automatic runs promote to production; manual runs select a hostname.
+# passes. Automatic promotions always reconcile WAF; manual dispatches default
+# to reconcile and can select a different action.
 name: Deploy Mint
 
 on:
@@ -19,15 +20,15 @@ on:
         default: pre-prod-mint.fullsend.sh
       waf:
         description: >-
-          Choose preserve (default), reconcile, or remove for this hostname's
-          mint-owned WAF rules. Only reconcile and remove change the zone.
+          Manual deployments default to reconcile. Choose preserve or remove
+          for this hostname's rules; automatic promotions always reconcile WAF.
         required: true
         type: choice
         options:
           - preserve
           - reconcile
           - remove
-        default: preserve
+        default: reconcile
 
 permissions: {}
 
@@ -230,7 +231,9 @@ jobs:
           echo "Using the lockfile-pinned Wrangler version"
 
       - name: Install pinned Cloudflare cf CLI for WAF changes
-        if: steps.resolve_domain.outputs.deploy == 'true' && github.event_name == 'workflow_dispatch' && inputs.waf != 'preserve'
+        if: >-
+          steps.resolve_domain.outputs.deploy == 'true' &&
+          (github.event_name == 'workflow_run' || inputs.waf != 'preserve')
         run: |
           set -euo pipefail
           expected_version=1.4.0
@@ -266,8 +269,7 @@ jobs:
           FULLSEND_WRANGLER_BIN: ${{ github.workspace }}/internal/dispatch/cf/workersrc/node_modules/.bin/wrangler
           WORKER_NAME: ${{ steps.resolve_domain.outputs.worker_name }}
           CUSTOM_DOMAIN: ${{ steps.resolve_domain.outputs.domain }}
-          EVENT_NAME: ${{ github.event_name }}
-          WAF_ACTION: ${{ inputs.waf }}
+          WAF_ACTION: ${{ inputs.waf || 'reconcile' }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           FULLSEND_FULLSEND_APP_PRIVATE_KEY: ${{ secrets.FULLSEND_FULLSEND_APP_PRIVATE_KEY }}
@@ -355,19 +357,17 @@ jobs:
             --workflow-host-repos fullsend-ai/fullsend
             --allowed-workflow-files '*'
           )
-          # Manual deployments accept only the durable named hosts validated
-          # above. Automatic promotion and preserve mode leave WAF state alone.
-          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
-            case "$WAF_ACTION" in
-              preserve) ;;
-              reconcile) mint_deploy_args+=(--waf) ;;
-              remove) mint_deploy_args+=(--no-waf) ;;
-              *)
-                echo "::error::Manual deployment received an invalid WAF action"
-                exit 1
-                ;;
-            esac
-          fi
+          # Automatic promotions always reconcile WAF. Manual deployments use
+          # their selected action; preserve avoids zone WAF calls.
+          case "$WAF_ACTION" in
+            preserve) ;;
+            reconcile) mint_deploy_args+=(--waf) ;;
+            remove) mint_deploy_args+=(--no-waf) ;;
+            *)
+              echo "::error::Deployment received an invalid WAF action"
+              exit 1
+              ;;
+          esac
           # This workflow's hostname allowlist is the approval boundary. The
           # CLI replaces only exact-hostname records after Cloudflare's known
           # DNS-conflict response; ordinary CLI deploys remain fail-closed.
