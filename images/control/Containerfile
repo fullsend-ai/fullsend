@@ -56,7 +56,7 @@ FROM ${RUNNER_IMAGE} AS runner
 # install-fullsend-cli.sh can replace /usr/local/bin/fullsend when it
 # downloads a release CLI.
 # registry.access.redhat.com/ubi10/ubi-minimal:latest
-FROM registry.access.redhat.com/ubi10/ubi-minimal@sha256:029db6a61c7389158b92b24fd06664a8e3915bdf347bfcaf5603da12aad503e0
+FROM registry.access.redhat.com/ubi10/ubi-minimal@sha256:5d4c239582d5bb9e080ccc7f766330852edd66c3dc43dcb0f7c1d4ab39055b51
 
 # NOTE: no SHELL directive — podman's default OCI image format ignores it,
 # so all RUN steps below stay POSIX-sh compatible for docker AND podman.
