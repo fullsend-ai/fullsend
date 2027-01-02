@@ -2,6 +2,7 @@ package steps
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -438,17 +439,13 @@ func TestWhenBotActs_Failures(t *testing.T) {
 }
 
 // TestBotActorAuthorizationFeature_RowsMatchSteps expands every Examples
-// row of the bot actor feature and checks that each of its steps matches a
+// row of the bot actor features and checks that each of its steps matches a
 // step pattern the suite registers, so a typo in the table fails here
 // rather than after a lease.
 func TestBotActorAuthorizationFeature_RowsMatchSteps(t *testing.T) {
 	t.Parallel()
 
-	f, err := os.Open(filepath.Join("..", "..", "..", "e2e", "behaviour", "features", "platform", "bot-actor-authorization.feature"))
-	require.NoError(t, err)
-	defer f.Close()
-
-	// scenario is one Scenario or Scenario Outline of the feature. A plain
+	// scenario is one Scenario or Scenario Outline of the features. A plain
 	// scenario has no header or rows and is expanded once as written.
 	type scenario struct {
 		name   string
@@ -457,30 +454,44 @@ func TestBotActorAuthorizationFeature_RowsMatchSteps(t *testing.T) {
 		rows   [][]string
 	}
 	var scenarios []*scenario
-	var current *scenario
-	scanner := bufio.NewScanner(f)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		switch {
-		case strings.HasPrefix(line, "Scenario Outline:"), strings.HasPrefix(line, "Scenario:"):
-			current = &scenario{name: line}
-			scenarios = append(scenarios, current)
-		case current != nil && (strings.HasPrefix(line, "Given ") || strings.HasPrefix(line, "When ") ||
-			strings.HasPrefix(line, "Then ") || strings.HasPrefix(line, "And ")):
-			current.steps = append(current.steps, line[strings.Index(line, " ")+1:])
-		case current != nil && strings.HasPrefix(line, "|"):
-			var cells []string
-			for _, c := range strings.Split(strings.Trim(line, "|"), "|") {
-				cells = append(cells, strings.TrimSpace(c))
-			}
-			if current.header == nil {
-				current.header = cells
-			} else {
-				current.rows = append(current.rows, cells)
+	backgroundPattern := regexp.MustCompile(`(?m)^  Background:\n(?:^    [^\n]*\n|^\n)+`)
+	var background []byte
+	for _, name := range []string{"bot-actor-authorization", "bot-actor-no-role", "bot-actor-reviews"} {
+		data, err := os.ReadFile(filepath.Join("..", "..", "..", "e2e", "behaviour", "features", "platform", name+".feature"))
+		require.NoError(t, err)
+		match := backgroundPattern.Find(data)
+		require.NotEmpty(t, match, "%s must have a Background", name)
+		if background == nil {
+			background = match
+		} else {
+			require.Equal(t, string(background), string(match), "%s Background differs from bot-actor-authorization", name)
+		}
+
+		var current *scenario
+		scanner := bufio.NewScanner(bytes.NewReader(data))
+		for scanner.Scan() {
+			line := strings.TrimSpace(scanner.Text())
+			switch {
+			case strings.HasPrefix(line, "Scenario Outline:"), strings.HasPrefix(line, "Scenario:"):
+				current = &scenario{name: line}
+				scenarios = append(scenarios, current)
+			case current != nil && (strings.HasPrefix(line, "Given ") || strings.HasPrefix(line, "When ") ||
+				strings.HasPrefix(line, "Then ") || strings.HasPrefix(line, "And ")):
+				current.steps = append(current.steps, line[strings.Index(line, " ")+1:])
+			case current != nil && strings.HasPrefix(line, "|"):
+				var cells []string
+				for _, c := range strings.Split(strings.Trim(line, "|"), "|") {
+					cells = append(cells, strings.TrimSpace(c))
+				}
+				if current.header == nil {
+					current.header = cells
+				} else {
+					current.rows = append(current.rows, cells)
+				}
 			}
 		}
+		require.NoError(t, scanner.Err(), "%s", name)
 	}
-	require.NoError(t, scanner.Err())
 	require.Len(t, scenarios, 4, "the registered bot comment outline, the no-bot-role comment outline, the registered bot review outline and the e2e bot review scenario")
 
 	patterns := []*regexp.Regexp{

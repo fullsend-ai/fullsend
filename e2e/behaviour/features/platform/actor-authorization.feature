@@ -1,10 +1,10 @@
 Feature: Platform actor authorization
 
-  Human actors by permission level (ADR 0054). Bot actors are in
-  bot-actor-authorization.feature, a separate file on purpose: the bot
-  matrix needs role-bot workflows pushed to the leased repository and is
-  GitHub-only, while this matrix also runs on GitLab. Together the two
-  files are the platform authorization matrix of #8414. The mint-level
+  Human actors by permission level (ADR 0054). Bot actors are in the
+  bot-actor-*.feature files, separate on purpose: the bot matrix needs
+  role-bot workflows pushed to the leased repository and is GitHub-only,
+  while this matrix also runs on GitLab. Together these files are the
+  platform authorization matrix of #8414. The mint-level
   bot-role lookup stays in bot-role-lookup.feature, which probes the mint
   endpoint directly and does not exercise dispatch.
 

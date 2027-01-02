@@ -3,12 +3,15 @@ package behaviour_test
 import (
 	"bufio"
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -16,6 +19,7 @@ import (
 
 	gherkin "github.com/cucumber/gherkin/go/v42"
 	messages "github.com/cucumber/messages/go/v34"
+	"gopkg.in/yaml.v3"
 )
 
 // The shard files, relative to this directory. Their entries are relative to
@@ -28,8 +32,8 @@ const (
 
 // TestShardsCoverEveryScenario checks shards.txt, which lists the scenarios
 // that run on pull requests, against the feature files: every scenario must
-// be in exactly one shard or in not-sharded.txt, and every entry must point
-// at a scenario header.
+// be in exactly one shard or in not-sharded.txt, every entry must point at a
+// scenario header, and a feature file must not be on more than one shard.
 func TestShardsCoverEveryScenario(t *testing.T) {
 	problems, err := shardListProblems(".")
 	if err != nil {
@@ -37,6 +41,50 @@ func TestShardsCoverEveryScenario(t *testing.T) {
 	}
 	for _, p := range problems {
 		t.Error(p)
+	}
+}
+
+// TestShardsMatchWorkflowMatrix catches assignments to a shard the workflow
+// never starts, and workflow shards that have no assignment.
+func TestShardsMatchWorkflowMatrix(t *testing.T) {
+	data, err := os.ReadFile("../../.github/workflows/behaviour-github-emulator.yml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var workflow struct {
+		Jobs map[string]struct {
+			Strategy struct {
+				Matrix struct{ Shard string }
+			}
+		}
+	}
+	if err := yaml.Unmarshal(data, &workflow); err != nil {
+		t.Fatal(err)
+	}
+	// The last quoted argument to fromJSON is the normal PR and queue
+	// matrix. The other argument is the "custom" shard for manual runs.
+	expr := workflow.Jobs["behaviour-github-emulator"].Strategy.Matrix.Shard
+	parts := strings.Split(expr, "'")
+	if len(parts) != 5 {
+		t.Fatalf("unexpected emulator shard matrix: %q", expr)
+	}
+	var expected []string
+	if err := json.Unmarshal([]byte(parts[3]), &expected); err != nil {
+		t.Fatal(err)
+	}
+	list, err := os.ReadFile(shardsListFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var actual []string
+	for _, line := range strings.Split(string(list), "\n") {
+		line, _, _ = strings.Cut(line, "#")
+		if fields := strings.Fields(line); len(fields) > 0 {
+			actual = append(actual, fields[0])
+		}
+	}
+	if !slices.Equal(slices.Sorted(slices.Values(expected)), slices.Sorted(slices.Values(actual))) {
+		t.Errorf("workflow matrix %v differs from shards.txt %v", expected, actual)
 	}
 }
 
@@ -67,9 +115,9 @@ func TestShardListProblems(t *testing.T) {
 			"  Scenario: four\n" +
 			"    Given w\n",
 		shardsListFile: "# <shard> <workers> <runners> <feature[:line]>...\n" +
-			"x 2 4 features/a.feature:3 features/outline.feature:3\n" +
+			"x 2 4 features/a.feature:3 features/a.feature:6\n" +
 			"\n" +
-			"y 1 1 features/a.feature:6\n",
+			"y 1 1 features/outline.feature:3\n",
 		notShardedListFile: "# not sharded\n" +
 			"features/sub/c.feature # whole feature, Rule included\n",
 	}
@@ -81,6 +129,13 @@ func TestShardListProblems(t *testing.T) {
 	}{
 		{
 			name: "valid layout",
+		},
+		{
+			name: "duplicate shard name with different files",
+			files: map[string]string{
+				shardsListFile: strings.Replace(base[shardsListFile], "y 1 1", "x 1 1", 1),
+			},
+			want: []string{"shards.txt:4 (shard x): duplicate shard name"},
 		},
 		{
 			name: "unlisted scenario",
@@ -106,7 +161,7 @@ func TestShardListProblems(t *testing.T) {
 			},
 			want: []string{
 				"shards.txt:2 (shard x): features/a.feature:3 matches no Scenario or Scenario Outline header (next header: line 4)",
-				"shards.txt:4 (shard y): features/a.feature:6 matches no Scenario or Scenario Outline header (next header: line 7)",
+				"shards.txt:2 (shard x): features/a.feature:6 matches no Scenario or Scenario Outline header (next header: line 7)",
 				"features/a.feature:4 is in neither",
 				"features/a.feature:7 is in neither",
 			},
@@ -114,17 +169,35 @@ func TestShardListProblems(t *testing.T) {
 		{
 			name: "scenario in two shards",
 			files: map[string]string{
-				shardsListFile: "x 2 4 features/a.feature:3 features/outline.feature:3\n" +
-					"y 1 1 features/a.feature:6 features/a.feature:3\n",
+				shardsListFile: "x 2 4 features/a.feature:3 features/a.feature:6 features/outline.feature:3\n" +
+					"y 1 1 features/outline.feature:3\n",
 			},
-			want: []string{"features/a.feature:3 is listed more than once: shards.txt:1 (shard x), shards.txt:2 (shard y)"},
+			want: []string{
+				"features/outline.feature:3 is listed more than once: shards.txt:1 (shard x), shards.txt:2 (shard y)",
+				"features/outline.feature is on more than one shard",
+			},
+		},
+		{
+			name: "feature file on two shards",
+			files: map[string]string{
+				shardsListFile: "x 2 4 features/a.feature:3 features/outline.feature:3\n" +
+					"y 1 1 features/a.feature:6\n",
+			},
+			want: []string{"features/a.feature is on more than one shard: shards.txt:1 (shard x), shards.txt:2 (shard y)"},
+		},
+		{
+			name: "feature file partly in not-sharded.txt",
+			files: map[string]string{
+				shardsListFile:     "x 2 4 features/a.feature:3 features/outline.feature:3\n",
+				notShardedListFile: base[notShardedListFile] + "features/a.feature:6 # needs a capability\n",
+			},
 		},
 		{
 			name: "scenario in a shard and in not-sharded.txt",
 			files: map[string]string{
 				notShardedListFile: base[notShardedListFile] + "features/a.feature:6 # also sharded\n",
 			},
-			want: []string{"features/a.feature:6 is listed more than once: shards.txt:4 (shard y), not-sharded.txt:3"},
+			want: []string{"features/a.feature:6 is listed more than once: shards.txt:2 (shard x), not-sharded.txt:3"},
 		},
 		{
 			name: "bare feature entry overlaps a line entry",
@@ -150,8 +223,7 @@ func TestShardListProblems(t *testing.T) {
 		{
 			name: "Scenario Outline counts once, at its own line",
 			files: map[string]string{
-				shardsListFile: "x 2 4 features/a.feature:3 features/outline.feature:8\n" +
-					"y 1 1 features/a.feature:6\n",
+				shardsListFile: "x 2 4 features/a.feature:3 features/a.feature:6 features/outline.feature:8\n",
 			},
 			want: []string{
 				"shards.txt:1 (shard x): features/outline.feature:8 matches no Scenario or Scenario Outline header",
@@ -270,13 +342,25 @@ func shardListProblems(root string) ([]string, error) {
 		}
 		return scenarios[i].line < scenarios[j].line
 	})
+	shardsOf := map[string][]string{} // the shards of a feature file, in scenario order
 	for _, s := range scenarios {
+		for _, where := range listed[s] {
+			if strings.HasPrefix(where, path.Base(shardsListFile)+":") && !slices.Contains(shardsOf[s.feature], where) {
+				shardsOf[s.feature] = append(shardsOf[s.feature], where)
+			}
+		}
 		switch where := listed[s]; {
 		case len(where) == 0:
 			problems = append(problems, fmt.Sprintf("%s is in neither %s nor %s: add it to a shard, or to %s with the reason it cannot run on the emulator",
 				s, path.Base(shardsListFile), path.Base(notShardedListFile), path.Base(notShardedListFile)))
 		case len(where) > 1:
 			problems = append(problems, fmt.Sprintf("%s is listed more than once: %s", s, strings.Join(where, ", ")))
+		}
+	}
+	for _, feature := range slices.Sorted(maps.Keys(shardsOf)) {
+		if shards := shardsOf[feature]; len(shards) > 1 {
+			problems = append(problems, fmt.Sprintf("%s is on more than one shard: %s: keep its scenarios together, or split the file by topic if it is too long for one shard",
+				feature, strings.Join(shards, ", ")))
 		}
 	}
 	return problems, nil
@@ -289,6 +373,7 @@ func shardListProblems(root string) ([]string, error) {
 // without ":line" covers every scenario in its feature.
 func checkShardList(name string, data []byte, sharded bool, headers map[string][]int, listed map[shardScenario][]string) []string {
 	var problems []string
+	seenShards := map[string]bool{}
 	scanner := bufio.NewScanner(bytes.NewReader(data))
 	for n := 1; scanner.Scan(); n++ {
 		text := scanner.Text()
@@ -307,6 +392,10 @@ func checkShardList(name string, data []byte, sharded bool, headers map[string][
 				continue
 			}
 			where = fmt.Sprintf("%s (shard %s)", where, fields[0])
+			if seenShards[fields[0]] {
+				problems = append(problems, fmt.Sprintf("%s: duplicate shard name", where))
+			}
+			seenShards[fields[0]] = true
 			entries = fields[3:]
 		}
 		for _, entry := range entries {
