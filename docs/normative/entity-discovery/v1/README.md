@@ -13,6 +13,23 @@ conforming implementations.
 > scheduled execution, entity-driven dispatch, or resident eventless runs.
 > Those still require their separate authorization, scope, runtime, and
 > implementation gates, as listed in [Activation](#activation).
+>
+> **Implementation status:** The combined discovery coordinator
+> (`internal/entitydiscovery`) and a GitHub change-proposal adapter
+> (`DiscoveryAdapter` in `internal/forge/github`) implement this contract for
+> GitHub pull requests only. No command invokes them yet; `fullsend poll`
+> composition is tracked in
+> [#9588](https://github.com/fullsend-ai/fullsend/issues/9588). Other
+> providers and kinds report `unsupported`.
+>
+> **Known GitHub adapter limitation (DC-18):** GitHub search reaches only
+> 1,000 results per query and orders by creation time at one-second
+> resolution. A single creation second holding more than 1,000 matching
+> entities cannot be subdivided, and the adapter reads only its first and
+> last 1,000 results, so some matches in that second may never be
+> rediscovered. The adapter reports such a range as incomplete, never as
+> covered. An uncapped repository-list reconciliation path for these ranges
+> is not implemented.
 
 This contract composes with these decisions and contracts:
 
