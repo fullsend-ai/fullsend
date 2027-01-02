@@ -123,6 +123,13 @@ type Options struct {
 	// Dispatcher: without one, a later workflow step sends the dispatch
 	// file, and the failed run would stop that step.
 	Credentials map[string]string
+
+	// SharedJira turns on the coordination of repositories that share a
+	// Jira project (ADR 0186). With it, coordination labels (candidate:,
+	// lead:, retry:, target:, force-target:) produce no event, are left out
+	// of dispatched state.labels, and do not count toward the ADR 0172
+	// limit on bot label additions. False keeps today's behaviour.
+	SharedJira bool
 }
 
 // Values of Authorization.Labels. They match the config package's
