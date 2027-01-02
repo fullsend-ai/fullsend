@@ -166,7 +166,7 @@ jobs:
     # 100m: one infra-classified retry via scripts/run-with-infra-retry.sh
     # (each go test attempt keeps its own 45m -timeout) plus redaction and
     # upload overhead. The retry reruns only the failed scenarios, and
-    # INFRA_RETRY_MAX_ATTEMPT1_SECONDS refuses it after a 50m attempt 1.
+    # INFRA_RETRY_MAX_ATTEMPT1_SECONDS caps attempt 1 at 50m minus any runner warmup.
     timeout-minutes: 100
     permissions:
       contents: read
@@ -244,6 +244,33 @@ jobs:
         with:
           go-version-file: go.mod
 
+      # Every dev scenario vendors a runner built from this checkout, and the
+      # first wave of them builds at the same moment. One build beforehand
+      # leaves the packages in the Go cache, so those builds only link. The
+      # flags match crossCompileArgs (internal/binary); if they drift apart,
+      # this step stops helping and nothing else changes. On trial: it runs only
+      # in the merge queue, and only while the repository variable
+      # E2E_RUNNER_WARMUP is "true", so runs with and without it can be compared.
+      - name: Fill the Go cache for the vendored runner
+        id: runner-warmup
+        if: steps.changes.outputs.relevant != 'false' && github.event_name == 'merge_group' && vars.E2E_RUNNER_WARMUP == 'true'
+        continue-on-error: true
+        timeout-minutes: 5
+        env:
+          GOOS: linux
+          GOARCH: amd64
+          CGO_ENABLED: "0"
+          GOTOOLCHAIN: auto
+        shell: bash
+        run: |
+          start=$SECONDS
+          status=0
+          go build -trimpath -tags fullsend_runner -ldflags "-s -w" -o /dev/null ./cmd/fullsend/ || status=$?
+          elapsed=$((SECONDS - start))
+          if (( elapsed < 0 || elapsed > 300 )); then elapsed=300; fi
+          printf 'retry_limit=%s\n' "$((3000 - elapsed))" >> "$GITHUB_OUTPUT"
+          exit "$status"
+
       - name: Authenticate to GCP
         if: steps.changes.outputs.relevant != 'false'
         uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
@@ -262,9 +289,9 @@ jobs:
           BEHAVIOUR_CI: githubactions
           BEHAVIOUR_INSTALL_MODE: per-repo
           BEHAVIOUR_ARTIFACT_DIR: ${{ runner.temp }}/behaviour-artifacts
-          # Refuse the infra retry after a 50m attempt 1, so attempt 2 (up to
-          # its own 45m -timeout) still finishes inside timeout-minutes.
-          INFRA_RETRY_MAX_ATTEMPT1_SECONDS: "3000"
+          # Deduct the measured warmup from the usual 50m attempt-1 budget.
+          # If the step timed out before writing its output, deduct its full cap.
+          INFRA_RETRY_MAX_ATTEMPT1_SECONDS: ${{ steps.runner-warmup.outputs.retry_limit || (steps.runner-warmup.outcome == 'skipped' && '3000') || '2700' }}
           E2E_GCP_PROJECT_ID: ${{ secrets.E2E_GCP_PROJECT_ID }}
           E2E_GCP_WIF_PROVIDER: ${{ secrets.E2E_GCP_WIF_PROVIDER }}
           # Inference gateway BTs (#8280): the E2E test gateway URL (embeds
@@ -481,7 +508,7 @@ jobs:
     # 100m: one infra-classified retry via scripts/run-with-infra-retry.sh
     # (each go test attempt keeps its own 45m -timeout) plus redaction and
     # upload overhead. The retry reruns only the failed scenarios, and
-    # INFRA_RETRY_MAX_ATTEMPT1_SECONDS refuses it after a 50m attempt 1.
+    # INFRA_RETRY_MAX_ATTEMPT1_SECONDS caps attempt 1 at 50m minus any runner warmup.
     timeout-minutes: 100
     permissions:
       contents: read
