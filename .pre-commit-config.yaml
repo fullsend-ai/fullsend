@@ -34,7 +34,11 @@ repos:
     hooks:
       - id: ty
         name: ty check
-        entry: uvx ty@0.0.115 check --ignore import-not-found --ignore missing-attribute --ignore missing-union-attribute
+        # hack/run-ty uses the image's installed ty (FULLSEND_TY) and, on a
+        # local checkout, falls back to the pinned fetch in that script.
+        # The fallback pin must match ARG TY_VERSION
+        # (hack/lint-precommit-seed-sync).
+        entry: ./hack/run-ty check --ignore import-not-found --ignore missing-attribute --ignore missing-union-attribute
         language: system
         types: [python]
 
@@ -129,6 +133,14 @@ repos:
         entry: ./hack/lint-mint-embed-sync
         language: script
         files: ^(internal/mint/|internal/mintcore/|internal/dispatch/gcf/mintsrc/)
+        pass_filenames: false
+
+      - id: lint-precommit-seed-sync
+        name: lint pre-commit seed sync
+        entry: ./hack/lint-precommit-seed-sync
+        language: python
+        additional_dependencies: ["pyyaml>=6.0"]
+        files: ^(\.pre-commit-config\.yaml|images/code/pre-commit-seed\.yaml|images/code/Containerfile|Makefile|hack/run-ty)$
         pass_filenames: false
 
       - id: lint-interface-doc-sync

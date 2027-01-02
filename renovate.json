@@ -233,10 +233,39 @@
       "automerge": false
     },
     {
-      "description": "ty 0.0.x releases rename and split rules (0.0.98 renamed unresolved-import, #9133; 0.0.100 renamed unresolved-attribute and added missing-union-attribute, #9226), so a pin bump must re-check the ty hook's --ignore list in .pre-commit-config.yaml and the Makefile check target before it lands, even for patch/pin updates.",
+      "description": "ty 0.0.x releases rename and split rules (0.0.98 renamed unresolved-import, #9133; 0.0.100 renamed unresolved-attribute and added missing-union-attribute, #9226), so a pin bump must re-check the ty hook's --ignore list in .pre-commit-config.yaml and the Makefile check target before it lands, even for patch/pin updates. Group the pypi pin with ARG TY_VERSION so the image install and the local uvx fallback move together (#7344).",
       "matchDatasources": ["pypi"],
       "matchPackageNames": ["ty"],
+      "groupName": "ty",
       "automerge": false
+    },
+    {
+      "description": "After a golangci-lint bump, refresh GOLANGCI_LINT_SHA256_{AMD64,ARM64} in the code Containerfile from the GitHub release asset digests (#7344).",
+      "matchPackageNames": ["golangci/golangci-lint"],
+      "automerge": false,
+      "postUpgradeTasks": {
+        "commands": ["bash scripts/renovate/update-golangci-lint-checksums.sh"],
+        "fileFilters": ["images/code/Containerfile"],
+        "executionMode": "branch"
+      }
+    },
+    {
+      "description": "After a uv bump, refresh UV_SHA256_{AMD64,ARM64} in the code Containerfile from the GitHub release asset digests (#7344). Release tags have no v prefix.",
+      "matchPackageNames": ["astral-sh/uv"],
+      "postUpgradeTasks": {
+        "commands": ["bash scripts/renovate/update-uv-checksums.sh"],
+        "fileFilters": ["images/code/Containerfile"],
+        "executionMode": "branch"
+      }
+    },
+    {
+      "description": "After a pinact bump, refresh PINACT_SHA256_{AMD64,ARM64} in the code Containerfile from the GitHub release asset digests (#7344).",
+      "matchPackageNames": ["suzuki-shunsuke/pinact"],
+      "postUpgradeTasks": {
+        "commands": ["bash scripts/renovate/update-pinact-checksums.sh"],
+        "fileFilters": ["images/code/Containerfile"],
+        "executionMode": "branch"
+      }
     },
     {
       "description": "Keep the npx lint-staged pin in .pre-commit-config.yaml equal to the package-lock.json version, so one PR moves both (#9226). npx uses the local install only on an exact version match.",
@@ -260,8 +289,13 @@
     "enabled": true
   },
   "pre-commit": {
-    "enabled": true
+    "enabled": true,
+    "managerFilePatterns": [
+      "/(^|/)\\.pre-commit-config\\.ya?ml$/",
+      "/^images/code/pre-commit-seed\\.yaml$/"
+    ]
   },
+
   "github-actions": {
     "managerFilePatterns": [
       "/^internal/scaffold/.*\\.github/workflows/[^/]+\\.ya?ml$/"
@@ -435,7 +469,11 @@
     {
       "customType": "regex",
       "description": "Track version-pinned uvx (PyPI) tool fetches in pre-commit hook entries and Makefile targets, e.g. `uvx ty@0.0.99`, `uvx ruff@0.15.7` (#9226). Unpinned fetches pick up each new release the moment it ships.",
-      "managerFilePatterns": ["/^\\.pre-commit-config\\.yaml$/", "/^Makefile$/"],
+      "managerFilePatterns": [
+        "/^\\.pre-commit-config\\.yaml$/",
+        "/^Makefile$/",
+        "/^hack/run-ty$/"
+      ],
       "matchStrings": [
         "\\buvx\\s+(?<depName>[A-Za-z0-9][A-Za-z0-9._-]*)@(?<currentValue>[^\\s'\"]+)"
       ],
@@ -539,6 +577,50 @@
         "ARG MYPY_VERSION=(?<currentValue>\\d+\\.\\d+\\.\\d+)"
       ],
       "depNameTemplate": "mypy",
+      "datasourceTemplate": "pypi",
+      "versioningTemplate": "pep440"
+    },
+    {
+      "customType": "regex",
+      "description": "Track the golangci-lint v2 pin in the code image (#7344). GOLANGCI_LINT_SHA256_{AMD64,ARM64} are updated automatically by postUpgradeTasks (scripts/renovate/update-golangci-lint-checksums.sh).",
+      "managerFilePatterns": ["/^images/code/Containerfile$/"],
+      "matchStrings": [
+        "ARG GOLANGCI_LINT_VERSION=(?<currentValue>\\d+\\.\\d+\\.\\d+)"
+      ],
+      "depNameTemplate": "golangci/golangci-lint",
+      "datasourceTemplate": "github-releases",
+      "extractVersionTemplate": "^v(?<version>\\d+\\.\\d+\\.\\d+)$"
+    },
+    {
+      "customType": "regex",
+      "description": "Track the uv pin in the code image (#7344). Release tags have no v prefix. UV_SHA256_{AMD64,ARM64} are updated automatically by postUpgradeTasks (scripts/renovate/update-uv-checksums.sh).",
+      "managerFilePatterns": ["/^images/code/Containerfile$/"],
+      "matchStrings": [
+        "ARG UV_VERSION=(?<currentValue>\\d+\\.\\d+\\.\\d+)"
+      ],
+      "depNameTemplate": "astral-sh/uv",
+      "datasourceTemplate": "github-releases",
+      "extractVersionTemplate": "^(?<version>\\d+\\.\\d+\\.\\d+)$"
+    },
+    {
+      "customType": "regex",
+      "description": "Track the pinact pin in the code image (#7344). PINACT_SHA256_{AMD64,ARM64} are updated automatically by postUpgradeTasks (scripts/renovate/update-pinact-checksums.sh).",
+      "managerFilePatterns": ["/^images/code/Containerfile$/"],
+      "matchStrings": [
+        "ARG PINACT_VERSION=(?<currentValue>\\d+\\.\\d+\\.\\d+)"
+      ],
+      "depNameTemplate": "suzuki-shunsuke/pinact",
+      "datasourceTemplate": "github-releases",
+      "extractVersionTemplate": "^v(?<version>\\d+\\.\\d+\\.\\d+)$"
+    },
+    {
+      "customType": "regex",
+      "description": "Track the ty pin installed into the code image (#7344). Same pypi package as the uvx fallback in hack/run-ty and the Makefile, so the ty packageRule groups them into one PR. There is no checksum ARG: ty is installed with uv tool install.",
+      "managerFilePatterns": ["/^images/code/Containerfile$/"],
+      "matchStrings": [
+        "ARG TY_VERSION=(?<currentValue>\\d+\\.\\d+\\.\\d+)"
+      ],
+      "depNameTemplate": "ty",
       "datasourceTemplate": "pypi",
       "versioningTemplate": "pep440"
     }

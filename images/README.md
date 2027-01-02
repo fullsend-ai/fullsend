@@ -209,7 +209,7 @@ the tools before it.
 |-------|-----------------------|
 | `fullsend-runner` | ProtectAI model, dnf base packages, gcloud, gh, gitleaks, Go, pip tools, ONNX Runtime, OpenShell CLI, `fullsend` binary |
 | `fullsend-sandbox` | apt base packages, pip tools, gitleaks, acli, ripgrep + fd, tirith, Codex, OpenCode + SDK, pi, pi extensions, Claude Code |
-| `fullsend-code` | CA bundle and git config, Go, lychee, gitsign, scan-secrets, gopls |
+| `fullsend-code` | CA bundle and git config, Go, lychee, gitsign, golangci-lint, uv, pinact, ruff + mypy, scan-secrets, gopls, pre-commit cache, ty |
 
 The order follows how often each pin has been bumped (Claude Code and
 OpenShell most often). When you add a step, put it after the steps that
