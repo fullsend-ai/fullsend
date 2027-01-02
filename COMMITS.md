@@ -117,6 +117,51 @@ BREAKING CHANGE: Add `role: <rolename>` to any harness file that
 lacks it. The lint warning has been active since v0.17.0.
 ```
 
+## Version bumps
+
+Commit prefixes also decide the version number of the next release. This
+section is the single source of truth for that mapping; the `cutting-releases`
+skill applies it. It says which version a release gets, not when a release is
+cut.
+
+To pick the next version, read the subject of every non-merge commit since the
+last final tag (one without a `-rc.N`, `-alpha.N` or `-beta.N` suffix). Each
+subject calls for one of the bumps below, and the highest bump wins.
+
+| Commit subjects in the release range | While the major version is 0 (current) | From `v1.0.0` on |
+|---|---|---|
+| Any type with the `!` marker (`feat!:`, `fix(scaffold)!:`, `docs(jira)!:`) | minor | major |
+| `feat` (without `!`) | minor | minor |
+| `fix`, `refactor`, `perf` | patch | patch |
+| Only `docs`, `test`, `chore`, `ci`, `build`, `style` | no release | no release |
+
+- **Breaking changes bump the minor version while the major version is 0.**
+  [Semantic Versioning](https://semver.org/#spec-item-4) treats `0.y.z` as
+  initial development, so `v0.12.3` with a breaking change becomes `v0.13.0`,
+  not `v1.0.0`. The `!` marker still matters: it puts the commit under
+  **Breaking Changes** in the release notes.
+- **Moving to `v1.0.0` is a maintainer decision**, not something a commit
+  triggers. After `v1.0.0`, any `!` commit bumps the major version.
+- **`!` overrides the type.** A breaking commit calls for a release even when
+  its type would not, such as `docs(jira)!:`.
+- **No-release types are the ones left out of the release notes** (see
+  [Types](#types)). On their own, they do not call for a release.
+
+### What the policy covers
+
+The rules apply to the **fullsend CLI binary**, released by pushing a `vX.Y.Z`
+tag on this repository. Artifacts that the release workflow builds or tags with
+the same version, such as the container images and the `fullsend-ai/agents`
+tag, follow the CLI version and get no bump of their own.
+
+**Scaffold templates** (`internal/scaffold/`) have no release or version of
+their own. They ship inside the CLI binary, and `fullsend repos install`
+commits them to each repository it installs into, so each copy is versioned by
+the history of the repository it is pushed to. A repository picks up template
+changes when its `fullsend_ref` moves to a newer CLI release. Classify a
+scaffold change like any other commit: a template change that breaks installed
+repositories carries `!`.
+
 ## Examples
 
 ```

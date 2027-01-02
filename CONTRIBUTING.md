@@ -18,6 +18,11 @@ This project uses a **vouch system**. AI tools make it trivial to generate plaus
 
 This project uses [Conventional Commits](https://www.conventionalcommits.org/). See [COMMITS.md](COMMITS.md) for the full specification, type selection rules, and examples.
 
+Commit types and the `!` breaking-change marker also decide the next release's
+version number. See [COMMITS.md § Version bumps](COMMITS.md#version-bumps) for
+which commits call for a major, minor, or patch bump, or for no release, and
+how the policy applies to the CLI binary and to scaffold templates.
+
 ## DCO (Developer Certificate of Origin)
 
 This project uses the [Probot DCO app](https://github.com/apps/dco) to enforce sign-off on commits. Add `Signed-off-by` to your commits with `git commit -s`.
