@@ -747,7 +747,8 @@ func TestRunWebhook_MalformedIssueLabelUpdateFailsClosed(t *testing.T) {
 	}{
 		{"empty diff", labelChange([]string{"ready-to-code"}, []string{"ready-to-code"}), "does not resolve"},
 		{"label without title", map[string]any{"previous": []any{}, "current": []any{map[string]any{"name": "ready-to-code"}}}, "no title"},
-		{"contradicts re-fetch", labelChange([]string{"ready-to-code"}, nil), "contradicts current labels"},
+		{"contradicts re-fetch", labelChange(nil, []string{"ready-for-review"}), "contradicts current labels"},
+		{"removal without remove event", labelChange([]string{"ready-to-code"}, nil), "no remove resource label event"},
 		{"actor not bound", labelChange(nil, []string{"ready-to-code"}), "does not match the payload user"},
 	}
 	for _, tt := range tests {
