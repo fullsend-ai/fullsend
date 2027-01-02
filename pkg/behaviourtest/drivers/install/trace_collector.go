@@ -202,9 +202,15 @@ var quickTunnelHostRe = regexp.MustCompile(`^[a-z0-9-]+(\.[a-z0-9-]+)*\.trycloud
 // environment, and returns combined output.
 type commandRunner func(ctx context.Context, extraEnv []string, name string, args ...string) ([]byte, error)
 
+// commandWaitDelay bounds how long a command may keep its output open
+// after it exits or is killed. A child that inherited the output would
+// otherwise hold the caller past its deadline.
+const commandWaitDelay = 5 * time.Second
+
 func execCommandRunner(ctx context.Context, extraEnv []string, name string, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Env = append(os.Environ(), extraEnv...)
+	cmd.WaitDelay = commandWaitDelay
 	return cmd.CombinedOutput()
 }
 
@@ -346,13 +352,14 @@ type traceCollector struct {
 var _ traceSink = (*traceCollector)(nil)
 
 // traceCollectorEnabled decides from the environment whether to run the
-// collector. A non-nil error means the configuration is unusable; the
+// collector. skipAuto turns off only the automatic start; an explicit
+// setting wins. A non-nil error means the configuration is unusable; the
 // caller logs it and runs without the collector.
-func traceCollectorEnabled(getenv func(string) string) (bool, error) {
+func traceCollectorEnabled(getenv func(string) string, skipAuto bool) (bool, error) {
 	artifactDir := strings.TrimSpace(getenv("BEHAVIOUR_ARTIFACT_DIR"))
 	switch v := strings.ToLower(strings.TrimSpace(getenv(envTraceCollector))); v {
 	case "":
-		return getenv("GITHUB_ACTIONS") == "true" && artifactDir != "", nil
+		return !skipAuto && getenv("GITHUB_ACTIONS") == "true" && artifactDir != "", nil
 	case "1", "true", "on":
 		if artifactDir == "" {
 			return false, fmt.Errorf("%s=%s requires BEHAVIOUR_ARTIFACT_DIR", envTraceCollector, v)
@@ -394,13 +401,16 @@ type traceStart struct {
 // startTraceCollector starts the collector when the environment enables
 // it. Failures are logged and leave started nil: trace collection is
 // diagnostic and must not fail the suite.
-func startTraceCollector(logf func(string, ...any)) traceStart {
-	enabled, err := traceCollectorEnabled(os.Getenv)
+func startTraceCollector(logf func(string, ...any), skipAuto bool) traceStart {
+	enabled, err := traceCollectorEnabled(os.Getenv, skipAuto)
 	if err != nil {
 		logf("[trace-collector] WARNING: not collecting traces: %v", err)
 		return traceStart{}
 	}
 	if !enabled {
+		if skipAuto {
+			logf("[trace-collector] not collecting traces: no feature in this retry uses a trace step")
+		}
 		return traceStart{}
 	}
 	if _, err := exec.LookPath("podman"); err != nil {

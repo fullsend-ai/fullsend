@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -35,6 +36,7 @@ func TestTraceCollectorEnabled(t *testing.T) {
 	tests := []struct {
 		name    string
 		env     map[string]string
+		skip    bool
 		want    bool
 		wantErr string
 	}{
@@ -43,12 +45,15 @@ func TestTraceCollectorEnabled(t *testing.T) {
 		{name: "auto on in actions with artifact dir", env: map[string]string{"GITHUB_ACTIONS": "true", "BEHAVIOUR_ARTIFACT_DIR": "/tmp/a"}, want: true},
 		{name: "forced on", env: map[string]string{envTraceCollector: "TRUE", "BEHAVIOUR_ARTIFACT_DIR": "/tmp/a"}, want: true},
 		{name: "forced on needs artifact dir", env: map[string]string{envTraceCollector: "on"}, wantErr: "requires BEHAVIOUR_ARTIFACT_DIR"},
+		{name: "auto skipped", env: map[string]string{"GITHUB_ACTIONS": "true", "BEHAVIOUR_ARTIFACT_DIR": "/tmp/a"}, skip: true},
+		{name: "blank setting skipped", env: map[string]string{envTraceCollector: " ", "GITHUB_ACTIONS": "true", "BEHAVIOUR_ARTIFACT_DIR": "/tmp/a"}, skip: true},
+		{name: "forced on wins over skip", env: map[string]string{envTraceCollector: "true", "BEHAVIOUR_ARTIFACT_DIR": "/tmp/a"}, skip: true, want: true},
 		{name: "forced off", env: map[string]string{envTraceCollector: "0", "GITHUB_ACTIONS": "true", "BEHAVIOUR_ARTIFACT_DIR": "/tmp/a"}},
 		{name: "invalid", env: map[string]string{envTraceCollector: "maybe"}, wantErr: "unsupported value"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := traceCollectorEnabled(func(k string) string { return tt.env[k] })
+			got, err := traceCollectorEnabled(func(k string) string { return tt.env[k] }, tt.skip)
 			if tt.wantErr != "" {
 				require.Error(t, err)
 				assert.Contains(t, err.Error(), tt.wantErr)
@@ -842,6 +847,20 @@ func TestTraceCollector_ReplacementSharesDNSBudget(t *testing.T) {
 	assert.Equal(t, tc.readyTimeout/6, limits[1].Sub(limits[0]))
 }
 
+// TestExecCommandRunner_ChildHoldingOutput kills a shell whose child still
+// holds the output: the call must end near its deadline, not with the child.
+func TestExecCommandRunner_ChildHoldingOutput(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err := execCommandRunner(ctx, nil, "sh", "-c", "sleep 20; true")
+	var exit *exec.ExitError
+	require.ErrorAs(t, err, &exit, "replacementError recognizes a killed command by its exit error")
+	assert.Equal(t, -1, exit.ExitCode())
+	assert.Less(t, time.Since(start), 15*time.Second)
+}
+
 func TestTraceCollector_ReplacementErrors(t *testing.T) {
 	for _, tc := range []struct {
 		name, action string
@@ -1406,7 +1425,7 @@ func TestComposedDriver_FinalizeRetriesFailedStartCleanup(t *testing.T) {
 func TestStartTraceCollector_NotStarted(t *testing.T) {
 	attach := func(t *testing.T) *composedDriver {
 		td := newTestPoolDriver(t, StagePoolLayout(1))
-		return startTraceCollector(t.Logf).attach(td.composedDriver).(*composedDriver)
+		return startTraceCollector(t.Logf, false).attach(td.composedDriver).(*composedDriver)
 	}
 
 	t.Run("disabled", func(t *testing.T) {

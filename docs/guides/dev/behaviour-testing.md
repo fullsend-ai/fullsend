@@ -1343,10 +1343,11 @@ The tested fullsend workflows run on separate GitHub-hosted runners, so the suit
    its hostname resolves at the `trycloudflare.com` authoritative nameservers.
    The suite bypasses the worker's caching resolver, so the worker cannot cache
    an early "no such host" answer. Cloudflare can take minutes to publish a
-   registered tunnel's hostname. The collector allows three minutes from
-   registration for DNS. If the name still does not resolve after 150 seconds,
-   the remaining 30 seconds cover removal, registration of one replacement
-   and its DNS check. The suite publishes only a resolved endpoint. If the worker cannot
+   registered tunnel's hostname. The collector allows up to three minutes from
+   registration for DNS, within its overall 10-minute startup limit. If the
+   name still does not resolve after 150 seconds, the rest of that time (at
+   most 30 seconds) covers removal, registration of one replacement and its
+   DNS check. The suite publishes only a resolved endpoint. If the worker cannot
    reach the nameservers (for example, outbound DNS is blocked), the suite logs
    that and checks the hostname with the system resolver instead.
 5. On every `AllocateLease`, set the leased repository's `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` variable to the tunnel endpoint (path `/v1/traces`) and its `OTEL_EXPORTER_OTLP_TRACES_HEADERS` secret to `Authorization=Bearer%20<token>`. The reusable workflows already forward both to `fullsend`. Deleting the repository at deallocation removes both.
@@ -1361,10 +1362,12 @@ to run the collector locally (requires Podman and `BEHAVIOUR_ARTIFACT_DIR`), or
 `false` to turn it off. Trace collection is diagnostic: if the collector cannot
 start (no Podman, image pull or tunnel failure, including a tunnel hostname
 that does not resolve), the suite logs a warning and runs without it. On a
-targeted behaviour retry, automatic startup is omitted only if all selected
-feature files can be parsed and none uses either trace step. Explicit settings
-take precedence. If a
-repository cannot be configured, the suite logs that and continues. A suite
+targeted behaviour retry, automatic startup is omitted only if every selected
+feature file can be parsed and none of them uses a trace step. Those are
+`the Vault test server holds the trace collector headers as ...` and
+`the trace collector received a trace from the harness ...`. The whole file
+counts, not only the scenarios that run again. Explicit settings take
+precedence. If a repository cannot be configured, the suite logs that and continues. A suite
 killed by the `go test` timeout skips `t.Cleanup`, so no trace files are saved
 for that run.
 

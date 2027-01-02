@@ -55,7 +55,7 @@ func RunPlaybackSuite(t *testing.T, opts SuiteOptions) {
 	if err := opts.validate(); err != nil {
 		failRun(t, nil, playbackSuiteName, fmt.Errorf("invalid suite options: %w", err))
 	}
-	featurePaths := suiteFeaturePaths(t, playbackSuiteName, opts.FeaturePaths)
+	featurePaths, _ := suiteFeaturePaths(t, playbackSuiteName, opts.FeaturePaths)
 
 	// Causes the install factories (NewRepoPoolCFMintPreviews /
 	// NewRepoPoolCFMintStage) to install pool repos with the

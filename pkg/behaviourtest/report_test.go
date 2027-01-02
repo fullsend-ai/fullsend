@@ -441,9 +441,9 @@ func TestBootstrapFailureMessageNeutralizesWorkflowCommands(t *testing.T) {
 
 func TestSuiteFeaturePathsNotARetry(t *testing.T) {
 	t.Setenv("BEHAVIOUR_RETRY_FROM", "")
-	t.Setenv("BEHAVIOUR_TRACE_COLLECTOR", "")
-	assert.Equal(t, []string{"features"}, suiteFeaturePaths(t, "behaviour", []string{"features"}))
-	assert.Empty(t, os.Getenv("BEHAVIOUR_TRACE_COLLECTOR"))
+	paths, skipCollector := suiteFeaturePaths(t, "behaviour", []string{"features"})
+	assert.Equal(t, []string{"features"}, paths)
+	assert.False(t, skipCollector)
 }
 
 func TestTargetedRetryTraceCollector(t *testing.T) {
@@ -459,19 +459,20 @@ func TestTargetedRetryTraceCollector(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile("first.json", data, 0o600))
 	t.Setenv("BEHAVIOUR_RETRY_FROM", "first.json")
-	for _, tc := range []struct{ name, suite, setting, step, want string }{
-		{"unrelated", "behaviour", "", "a plain step", "false"},
-		{"forced", "behaviour", "true", "a plain step", "true"},
-		{"playback", "playback", "", "a plain step", ""},
-		{"headers", "behaviour", "", `the Vault test server holds the trace collector headers as "OTEL_EXPORTER_OTLP_TRACES_HEADERS"`, ""},
-		{"trace", "behaviour", "", `the trace collector received a trace from the harness "example" run`, ""},
+	for _, tc := range []struct {
+		name, step string
+		want       bool
+	}{
+		{"unrelated", "a plain step", true},
+		{"headers", `the Vault test server holds the trace collector headers as "OTEL_EXPORTER_OTLP_TRACES_HEADERS"`, false},
+		{"trace", `the trace collector received a trace from the harness "example" run`, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv("BEHAVIOUR_TRACE_COLLECTOR", tc.setting)
 			body := "Feature: collector\n  Background:\n    Given " + tc.step + "\n  Scenario: retry\n    Then it passes\n"
 			require.NoError(t, os.WriteFile(feature, []byte(body), 0o600))
-			assert.Equal(t, []string{feature + ":4"}, suiteFeaturePaths(t, tc.suite, []string{feature}))
-			assert.Equal(t, tc.want, os.Getenv("BEHAVIOUR_TRACE_COLLECTOR"))
+			paths, skipCollector := suiteFeaturePaths(t, "behaviour", []string{feature})
+			assert.Equal(t, []string{feature + ":4"}, paths)
+			assert.Equal(t, tc.want, skipCollector)
 		})
 	}
 }
@@ -490,5 +491,7 @@ func TestSuiteFeaturePathsRetryAfterBootstrapRunsWholeSuite(t *testing.T) {
 	require.NoError(t, os.WriteFile(p, data, 0o600))
 	t.Setenv("BEHAVIOUR_RETRY_FROM", p)
 
-	assert.Equal(t, []string{"features"}, suiteFeaturePaths(t, "behaviour", []string{"features"}))
+	paths, skipCollector := suiteFeaturePaths(t, "behaviour", []string{"features"})
+	assert.Equal(t, []string{"features"}, paths)
+	assert.False(t, skipCollector, "a whole-suite retry may need traces")
 }
